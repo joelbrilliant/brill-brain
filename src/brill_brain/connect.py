@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -155,8 +156,54 @@ def _owns_json_entry(raw_entry, instance: Path) -> bool:
     return found is not None and found == str(instance.resolve())
 
 
+def _extract_entry_command_args(raw_entry) -> tuple[str | None, list[str] | None]:
+    if not isinstance(raw_entry, dict):
+        return None, None
+    cmd = raw_entry.get("command")
+    args = raw_entry.get("args")
+    if cmd is None and isinstance(raw_entry.get("transport"), dict):
+        cmd = raw_entry["transport"].get("command")
+        args = raw_entry["transport"].get("args")
+    return (cmd if isinstance(cmd, str) else None), (args if isinstance(args, list) else None)
+
+
+def _command_is_executable(cmd: str | None) -> bool:
+    if not cmd:
+        return False
+    p = Path(cmd).expanduser()
+    if "/" in cmd or p.is_absolute():
+        return p.is_file() and os.access(p, os.X_OK)
+    return shutil.which(cmd) is not None
+
+
+def _stdout_owns_instance(stdout: str, instance: Path) -> bool:
+    """Exact token/boundary match for `--instance <path>` so `personal` never matches `personal-archive`."""
+    inst_str = str(instance.resolve())
+    # Match `--instance <path>` or `--instance=<path>` or JSON-style `"--instance", "<path>"`
+    # bounded cleanly by whitespace, comma, bracket, quote, or end-of-line.
+    pat = re.compile(
+        rf"""--instance(?:["']?\s*,\s*["']?|\s*=?\s*["']?){re.escape(inst_str)}(?=["']?(?:\s|,|\]|\)|$))"""
+    )
+    if pat.search(stdout):
+        return True
+    # Also handle raw line/token lists where args appear on separate tokens
+    try:
+        tokens = shlex.split(stdout)
+        for i, tok in enumerate(tokens):
+            if tok == "--instance" and i + 1 < len(tokens):
+                if str(Path(tokens[i + 1]).expanduser().resolve()) == inst_str:
+                    return True
+            elif tok.startswith("--instance="):
+                val = tok.split("=", 1)[1]
+                if str(Path(val).expanduser().resolve()) == inst_str:
+                    return True
+    except ValueError:
+        pass
+    return False
+
+
 def inspect_json_harnesses(entry: McpEntry) -> list[dict]:
-    """Read back configured JSON harness files for doctor verification (detects missing entries or broken JSON)."""
+    """Read back configured JSON harness files for doctor verification (checks JSON, instance, executable command & args)."""
     checks: list[dict] = []
     home = Path.home()
     candidates = [
@@ -165,6 +212,7 @@ def inspect_json_harnesses(entry: McpEntry) -> list[dict]:
         ("cursor", (home / ".cursor").is_dir(), _cursor_mcp_path()),
         ("gemini", bool(shutil.which("gemini")), _gemini_settings_path()),
     ]
+    expected_args = ["serve", "--instance", str(entry.instance.resolve())]
     for harness, installed, path in candidates:
         if not installed:
             continue
@@ -189,7 +237,48 @@ def inspect_json_harnesses(entry: McpEntry) -> list[dict]:
                 "detail": f"points to different instance ({_extract_entry_instance(stored)})",
             })
             continue
-        checks.append({"harness": harness, "status": "configured", "path": str(path), "detail": f"mcpServers.{entry.name} matches instance"})
+        cmd, args = _extract_entry_command_args(stored)
+        if not _command_is_executable(cmd):
+            checks.append({
+                "harness": harness,
+                "status": "broken",
+                "path": str(path),
+                "detail": f"configured command is missing or not executable ({cmd!r})",
+            })
+            continue
+        if args != expected_args:
+            checks.append({
+                "harness": harness,
+                "status": "broken",
+                "path": str(path),
+                "detail": f"configured args {args!r} do not match expected {expected_args!r}",
+            })
+            continue
+        checks.append({"harness": harness, "status": "configured", "path": str(path), "detail": f"mcpServers.{entry.name} verified (command + instance)"})
+    return checks
+
+
+def inspect_cli_harnesses(entry: McpEntry) -> list[dict]:
+    """Inspect CLI-managed harnesses (codex, claude, hermes, grok) honestly for doctor."""
+    checks: list[dict] = []
+    home = Path.home()
+    for harness in ("codex", "claude", "hermes", "grok"):
+        exe = shutil.which(harness)
+        dir_exists = (home / f".{harness}").is_dir()
+        if not exe and not dir_exists:
+            continue
+        if not exe:
+            checks.append({"harness": harness, "status": "unchecked", "detail": f"~/.{harness} exists but `{harness}` CLI not on PATH"})
+            continue
+        state = _cli_entry_state(harness, exe, entry)
+        if state == "owned":
+            checks.append({"harness": harness, "status": "configured", "detail": f"{entry.name} registered for this instance"})
+        elif state == "other":
+            checks.append({"harness": harness, "status": "mismatch", "detail": f"{entry.name} points to a different brain instance"})
+        elif state == "absent":
+            checks.append({"harness": harness, "status": "missing", "detail": f"{entry.name} not registered in {harness}"})
+        else:
+            checks.append({"harness": harness, "status": "unchecked", "detail": f"could not inspect {harness} MCP config"})
     return checks
 
 
@@ -334,25 +423,38 @@ def _merge_json_server(
     return {"action": "removed" if remove else "written", "path": str(path), "message": change_desc}
 
 
-def _cli_entry_state(harness: str, exe: str, entry: McpEntry) -> tuple[bool, bool]:
-    """Return (exists_under_name, belongs_to_this_instance) for a CLI-managed harness."""
+def _cli_entry_state(harness: str, exe: str, entry: McpEntry) -> str:
+    """Return 'owned', 'other', 'absent', or 'error' for a CLI-managed harness."""
     if harness == "gemini":
         gpath = _gemini_settings_path()
+        if not gpath.is_file():
+            return "absent"
         try:
-            stored = json.loads(gpath.read_text(encoding="utf-8"))["mcpServers"][entry.name]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False, False
-        return True, _owns_json_entry(stored, entry.instance)
+            data = json.loads(gpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "error"
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if not isinstance(servers, dict) or entry.name not in servers:
+            return "absent"
+        return "owned" if _owns_json_entry(servers[entry.name], entry.instance) else "other"
+
     if harness == "grok":
         res = _run_cmd([exe, "mcp", "doctor", entry.name, "--json"])
         if res.returncode != 0:
-            return False, False
-        return entry.name in res.stdout, str(entry.instance) in res.stdout
+            err = (res.stderr + res.stdout).lower()
+            return "absent" if ("not found" in err or "unknown" in err or "no server" in err) else "error"
+        if entry.name not in res.stdout:
+            return "absent"
+        return "owned" if _stdout_owns_instance(res.stdout, entry.instance) else "other"
+
     probe = [exe, "mcp", "get", entry.name] if harness in ("claude", "codex") else [exe, "mcp", "list"]
     res = _run_cmd(probe)
-    if res.returncode != 0 or entry.name not in res.stdout:
-        return False, False
-    return True, str(entry.instance) in res.stdout
+    if res.returncode != 0:
+        err = (res.stderr + res.stdout).lower()
+        return "absent" if ("not found" in err or "no mcp server" in err or "does not exist" in err) else "error"
+    if entry.name not in res.stdout:
+        return "absent"
+    return "owned" if _stdout_owns_instance(res.stdout, entry.instance) else "other"
 
 
 def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) -> dict:
@@ -402,11 +504,18 @@ def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) 
             "message": f"would run `{harness} {cmd_preview}`",
         }
 
-    exists, owns = _cli_entry_state(harness, exe, entry)
+    state = _cli_entry_state(harness, exe, entry)
     if remove:
-        if not exists:
+        if state == "error":
+            return {
+                "harness": harness,
+                "status": "failed",
+                "method": "cli",
+                "message": f"could not inspect {harness} MCP config before removal; aborting removal safely",
+            }
+        if state == "absent":
             return {"harness": harness, "status": "unchanged", "method": "cli", "message": "not configured"}
-        if not owns:
+        if state == "other":
             return {
                 "harness": harness,
                 "status": "unchanged",
@@ -423,14 +532,14 @@ def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) 
             "message": f"{harness} mcp remove failed: {(done.stderr or done.stdout).strip()[:160]}",
         }
 
-    if exists and not owns:
+    if state == "other":
         return {
             "harness": harness,
             "status": "conflict",
             "method": "cli",
             "message": f"refused to overwrite {entry.name} in {harness} belonging to a different brain instance; use a distinct --name",
         }
-    if exists and owns:
+    if state == "owned":
         _run_cmd([exe, *rm_args])
 
     done = _run_cmd([exe, *add_args])
@@ -556,7 +665,7 @@ def connect_all(
     if dry_run:
         overall = "planned"
     elif remove:
-        overall = "incomplete" if any(r["status"] == "failed" for r in results) else "removed"
+        overall = "incomplete" if any(r["status"] in ("failed", "incomplete") for r in results) else "removed"
     elif not chosen or connected_count == 0:
         overall = "incomplete"
     elif any(r["status"] in ("incomplete", "conflict", "failed") for r in results):

@@ -346,6 +346,7 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
         return (" AND " if req_all else " OR ").join(clauses)
 
     grouped: dict[str, dict] = {}
+    suppressed = _ledger_forgotten_sessions(instance_dir)
     try:
         passes = [True] + ([False] if len(groups) > 1 else [])
         for req_all in passes:
@@ -372,6 +373,8 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
                 rows = []
             for r in rows:
                 sid = r["session_fk"]
+                if sid in suppressed:
+                    continue
                 entry = grouped.get(sid)
                 if entry is None:
                     if len(grouped) >= limit:
@@ -395,6 +398,8 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
 
 def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int = 100) -> dict:
     sid = session_id.split("#", 1)[0].strip()
+    if sid in _ledger_forgotten_sessions(instance_dir):
+        return {"entity": "session", "found": False, "item": None}
     con = _connect_ro(instance_dir)
     if con is None:
         return {"entity": "session", "found": False, "item": None}
@@ -441,8 +446,14 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
     con = _connect_ro(instance_dir)
     if con is None:
         return {"rows": [], "count": 0}
+    suppressed = _ledger_forgotten_sessions(instance_dir)
     try:
         rows = [dict(r) for r in con.execute(q.rstrip(";")).fetchmany(max(1, min(int(limit), 200)))]
     finally:
         con.close()
+    if suppressed:
+        rows = [
+            r for r in rows
+            if r.get("id") not in suppressed and r.get("session_fk") not in suppressed
+        ]
     return {"rows": rows, "count": len(rows)}

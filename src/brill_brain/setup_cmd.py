@@ -11,7 +11,7 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
-from brill_brain.config import local_timezone, sanitize_name
+from brill_brain.config import ConfigError, load_config, local_timezone, sanitize_name
 from brill_brain.connect import (
     ConnectError,
     McpEntry,
@@ -56,6 +56,14 @@ def run_setup(
     chosen_targets = targets if targets is not None else detected
     planned_changes = _preview_harness_changes(inst, clean_name, chosen_targets, command) if connect else []
 
+    existing_record = False
+    if (inst / "brain.toml").is_file():
+        try:
+            existing_record = load_config(inst).sessions.record
+        except ConfigError:
+            existing_record = False
+    effective_import_sessions = bool(import_sessions) or existing_record
+
     undo_cmd = format_undo_command(command or "brill-brain", inst)
     plan = {
         "instance": str(inst),
@@ -65,7 +73,7 @@ def run_setup(
         "connect_harnesses": chosen_targets if connect else [],
         "detected_harnesses": detected,
         "planned_config_changes": planned_changes,
-        "import_past_sessions": bool(import_sessions),
+        "import_past_sessions": effective_import_sessions,
         "undo": {
             "disconnect": undo_cmd,
             "note": f"Your SQLite brain files stay at {shlex.quote(str(inst))} until you delete them yourself.",

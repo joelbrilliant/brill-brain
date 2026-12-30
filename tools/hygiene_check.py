@@ -24,6 +24,20 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from bundle import PACKAGE_ALLOWLIST  # noqa: E402
+
+ALLOWED_WHEEL_PKG_FILES = frozenset(PACKAGE_ALLOWLIST)
+ALLOWED_DIST_INFO_SUFFIXES = (
+    "/METADATA",
+    "/WHEEL",
+    "/entry_points.txt",
+    "/RECORD",
+    "/licenses/LICENSE",
+    "/licenses/NOTICE",
+)
 
 SECRET_PATTERNS = (
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
@@ -87,10 +101,10 @@ def _scan_text(label: str, text: str, deny_pats: list[re.Pattern[str]], *, check
 def _expected_wheel_member(name: str) -> bool:
     if name.endswith(FORBIDDEN_WHEEL_EXTENSIONS):
         return False
-    if name.startswith("brill_brain/") and (name.endswith(".py") or name.endswith(".sql")):
+    if name in ALLOWED_WHEEL_PKG_FILES:
         return True
-    if ".dist-info/" in name:
-        return True
+    if name.startswith("brill_brain-") and ".dist-info/" in name:
+        return any(name.endswith(sfx) for sfx in ALLOWED_DIST_INFO_SUFFIXES)
     return False
 
 

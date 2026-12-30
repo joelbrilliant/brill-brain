@@ -236,7 +236,14 @@ def remember(
                 raise LedgerError("fact value cannot be empty")
             src_body = (source_text or text or f"{fkey} = {fval} {funit}".strip()).strip()
 
-            existing = con.execute("SELECT * FROM facts WHERE key = ?", (fkey,)).fetchone()
+            existing = con.execute(
+                """
+                SELECT f.*, s.author AS source_author, s.content AS source_content
+                FROM facts f JOIN sources s ON s.id = f.source_id
+                WHERE f.key = ?
+                """,
+                (fkey,),
+            ).fetchone()
             if (
                 existing is not None
                 and existing["status"] == "current"
@@ -244,6 +251,8 @@ def remember(
                 and existing["unit"] == funit
                 and existing["confidence"] == confidence
                 and existing["project_id"] == pid
+                and existing["source_content"] == src_body
+                and existing["source_author"] == src_author
             ):
                 # True current-state idempotency (same live state already stored)
                 last = con.execute(
@@ -298,7 +307,7 @@ def remember(
                         INSERT INTO fact_history (fact_key, version, old_value, new_value, reason, source_id, changed_by, changed_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (fkey, version, existing["value"], fval, "updated via remember", src_id, agent, now),
+                        (fkey, version, existing["value"], fval, "updated via remember", existing["source_id"], agent, now),
                     )
                     action_label = "superseded"
                 else:
@@ -662,10 +671,10 @@ def correct(
                 project_id=rec["project_id"],
                 now=now,
             )
-            # Refresh auto-generated titles when body changes so stale titles never linger in search!
+            # Refresh auto-generated titles when body changes, while preserving explicit custom titles!
             if title is not None:
                 new_title = _one_line(title)
-            elif rec["title"] == _one_line(rec["body"]) or rec["kind"] in ("note", "preference"):
+            elif rec["title"] == _one_line(rec["body"]):
                 new_title = _one_line(new_val)
             else:
                 new_title = rec["title"]
@@ -804,8 +813,14 @@ def forget(
         finally:
             con.close()
 
-        # Now purge session rows + write local tombstone in sessions.sqlite3
-        forget_session(instance_dir, sid)
+        # Now purge session rows + write local tombstone in sessions.sqlite3.
+        # Even if sessions.sqlite3 is temporarily locked, reads immediately suppress ledger-tombstoned sessions.
+        try:
+            forget_session(instance_dir, sid)
+            out["archive_purged"] = True
+        except sqlite3.OperationalError as exc:
+            out["archive_purged"] = False
+            out["purge_warning"] = f"session tombstoned in ledger and hidden from reads, but sessions.sqlite3 purge deferred ({exc})"
         return out
 
     now = utc_now()
@@ -1053,6 +1068,18 @@ def checkpoint(
         if act_row is not None:
             act_ver = int(act_row["version"]) + 1
             new_st = action_status or act_row["status"]
+            act_src_id = _unique_source_id()
+            _insert_source(
+                con,
+                source_id=act_src_id,
+                kind="agent",
+                author=agent,
+                title=f"Action update for {act_row['id']}",
+                content=f"{summ}\nNext step: {nxt}",
+                location=where.strip(),
+                project_id=pid,
+                now=now,
+            )
             con.execute(
                 """
                 INSERT INTO record_history (record_id, version, old_title, old_body, reason, source_id, changed_by, changed_at)
@@ -1066,7 +1093,7 @@ def checkpoint(
                 SET body = ?, status = ?, next_step = ?, source_id = ?, version = ?, updated_at = ?, updated_by = ?
                 WHERE id = ?
                 """,
-                (summ, new_st, nxt, src_id, act_ver, now, agent, act_row["id"]),
+                (summ, new_st, nxt, act_src_id, act_ver, now, agent, act_row["id"]),
             )
             _upsert_fts(
                 con,

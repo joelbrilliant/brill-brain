@@ -11,6 +11,7 @@ from brill_brain.connect import (
     ConnectError,
     call_mcp_stdio,
     detect_harnesses,
+    inspect_cli_harnesses,
     inspect_json_harnesses,
     make_entry,
     smoke_test_mcp,
@@ -74,12 +75,12 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
     except ConnectError as exc:
         checks.append({"name": "mcp_stdio_handshake", "status": "warn", "detail": str(exc)})
 
-    # 5. Inspect actual harness config files (detect broken JSON, missing entries, or instance mismatches!)
+    # 5. Inspect actual JSON and CLI harness configs (never silently verify missing/broken/unchecked entries!)
     harnesses = detect_harnesses()
     if entry is not None:
-        cfg_checks = inspect_json_harnesses(entry)
+        cfg_checks = inspect_json_harnesses(entry) + inspect_cli_harnesses(entry)
         broken = [c for c in cfg_checks if c["status"] == "broken"]
-        missing_or_mismatch = [c for c in cfg_checks if c["status"] in ("missing", "mismatch")]
+        warn_items = [c for c in cfg_checks if c["status"] in ("missing", "mismatch", "unchecked")]
         configured = [c for c in cfg_checks if c["status"] == "configured"]
         if broken:
             checks.append({
@@ -87,7 +88,7 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                 "status": "fail",
                 "detail": "; ".join(f"{c['harness']} ({c['detail']})" for c in broken),
             })
-        elif missing_or_mismatch:
+        elif warn_items:
             checks.append({
                 "name": "harness_configs",
                 "status": "warn",
@@ -102,8 +103,8 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
         else:
             checks.append({
                 "name": "harness_configs",
-                "status": "warn" if not harnesses else "pass",
-                "detail": f"detected={harnesses or 'none'} (no JSON config files checked)",
+                "status": "warn",
+                "detail": "no configured harnesses found",
             })
     else:
         checks.append({

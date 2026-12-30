@@ -516,8 +516,19 @@ def search(
                         ).fetchone()
                         if srow is None:
                             continue
+                        is_current = (
+                            con.execute(
+                                "SELECT 1 FROM facts WHERE source_id = ? AND status = 'current' LIMIT 1",
+                                (row["ref_id"],),
+                            ).fetchone() is not None
+                            or con.execute(
+                                "SELECT 1 FROM records WHERE source_id = ? AND status != 'forgotten' LIMIT 1",
+                                (row["ref_id"],),
+                            ).fetchone() is not None
+                        )
                         item["author"] = srow["author"]
                         item["created_at"] = srow["created_at"]
+                        item["historical"] = not is_current
                     hits.append(item)
                     if len(hits) >= cap:
                         break
