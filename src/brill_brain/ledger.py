@@ -31,6 +31,8 @@ def _validate_record_id(raw_id: str) -> str:
         raise LedgerError(f"invalid record id {rid!r}: ':' is reserved for session IDs (harness:session_id)")
     if "." in rid or FACT_KEY_RE.match(rid):
         raise LedgerError(f"invalid record id {rid!r}: '.' is reserved for dotted fact keys (e.g. app.region)")
+    if rid.lower().startswith("rec-cp-"):
+        raise LedgerError(f"invalid record id {rid!r}: 'rec-cp-' prefix is reserved for project checkpoints")
     if not RECORD_ID_RE.match(rid):
         raise LedgerError(f"invalid record id {rid!r}: use letters, digits, hyphens, or underscores only")
     return rid
@@ -42,6 +44,15 @@ def _validate_writable_status(status: str) -> str:
     if status not in WRITABLE_RECORD_STATUSES:
         raise LedgerError(f"invalid status {status!r}; choose from {', '.join(WRITABLE_RECORD_STATUSES)}")
     return status
+
+
+def _validate_fact_status(status: str | None) -> None:
+    if status is None:
+        return
+    if status == "forgotten":
+        raise LedgerError("status 'forgotten' is reserved for `brill-brain forget` so redaction and audit logs run")
+    if status != "current":
+        raise LedgerError(f"invalid fact status {status!r}; facts only support 'current' (use `brill-brain forget` to redact)")
 
 
 class LedgerError(Exception):
@@ -229,6 +240,11 @@ def remember(
         raise LedgerError("writes are disabled in brain.toml (allow_agent_writes = false)")
 
     is_fact = key is not None or kind == "fact"
+    # L1: Validate status consistently BEFORE branching into fact vs record!
+    if is_fact:
+        _validate_fact_status(status)
+    elif status is not None:
+        _validate_writable_status(status)
     confidence = "user_confirmed" if confirmed else "agent_observed"
     src_author = (author or (cfg.principal if confirmed and cfg.principal else agent)).strip() or agent
     src_kind = source_kind or ("user" if confirmed else "agent")
@@ -604,6 +620,8 @@ def correct(
     new_val = new_value.strip()
     if not target or not new_val:
         raise LedgerError("target and new value are required")
+    if status == "forgotten":
+        raise LedgerError("status 'forgotten' is reserved for `brill-brain forget` so redaction and audit logs run")
 
     now = utc_now()
     src_author = (author or (cfg.principal if confirmed and cfg.principal else agent)).strip() or agent
@@ -619,6 +637,7 @@ def correct(
         if fact is not None and rec is not None:
             raise LedgerError(f"ambiguous target {target!r}: matches both a fact key and a record id")
         if fact is not None:
+            _validate_fact_status(status)
             if fact["status"] == "forgotten":
                 raise LedgerError(f"fact {target!r} was forgotten; use remember to store a fresh fact")
             if expected_version is not None and int(fact["version"]) != expected_version:
@@ -911,6 +930,7 @@ def forget(
                 (json.dumps({"status": "redacted", "entity": "fact", "id": target}), target),
             )
             _delete_fts(con, "fact", target)
+            con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at) VALUES ('fact', ?, ?, ?, ?)",
                 (target, reason.strip(), agent, now),
@@ -931,6 +951,11 @@ def forget(
                 now=now,
             )
             con.commit()
+            try:
+                con.execute("VACUUM")
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
             return out
 
         if rec is not None:
@@ -959,6 +984,7 @@ def forget(
                 (json.dumps({"status": "redacted", "entity": "record", "id": target}), target),
             )
             _delete_fts(con, "record", target)
+            con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at) VALUES ('record', ?, ?, ?, ?)",
                 (target, reason.strip(), agent, now),
@@ -986,6 +1012,11 @@ def forget(
                 now=now,
             )
             con.commit()
+            try:
+                con.execute("VACUUM")
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
             return out
 
         raise LedgerError(f"no fact, record, or session found with id/key {target!r}")
@@ -1051,6 +1082,11 @@ def checkpoint(
                 )
 
         existing = con.execute("SELECT * FROM records WHERE id = ?", (rec_id,)).fetchone()
+        # H5: Never overwrite an unrelated legacy record sharing rec-cp-<project> with a different kind or project!
+        if existing is not None and (existing["kind"] != "checkpoint" or existing["project_id"] != pid):
+            raise LedgerError(
+                f"checkpoint id {rec_id!r} collides with existing {existing['kind']} record in project {existing['project_id']!r}"
+            )
         cp_unchanged = (
             existing is not None
             and existing["status"] == "active"
@@ -1116,7 +1152,7 @@ def checkpoint(
             con.execute(
                 """
                 UPDATE records
-                SET title = ?, body = ?, status = 'active', source_id = ?, next_step = ?,
+                SET title = ?, body = ?, status = 'active', confidence = 'agent_observed', source_id = ?, next_step = ?,
                     version = ?, updated_at = ?, updated_by = ?
                 WHERE id = ?
                 """,

@@ -60,9 +60,9 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
     except Exception as exc:
         checks.append({"name": "deterministic_toc", "status": "fail", "detail": str(exc)})
 
-    # 3. Sessions status & integrity (M8: structured failure on corrupt sessions.sqlite3, never uncaught exception)
+    # 3. Sessions status & integrity (M5 & M8: full PRAGMA integrity_check lives strictly in doctor, never TOC!)
     try:
-        sess = sessions_status(inst)
+        sess = sessions_status(inst, check_integrity=True)
         sess_ok = sess.get("integrity") in ("absent", "ok")
         checks.append({
             "name": "sessions_archive",
@@ -72,14 +72,14 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
     except Exception as exc:
         checks.append({"name": "sessions_archive", "status": "fail", "detail": f"corrupt or unreadable sessions.sqlite3: {exc}"})
 
-    # 4. MCP stdio handshake + real harness config readback (with live verification of each registered executable)
+    # 4. MCP stdio handshake + real harness config readback (with live verification of each registered executable, env & cwd)
     entry = None
-    smoke_cache: dict[tuple[str, tuple[str, ...]], dict] = {}
+    smoke_cache: dict[tuple, dict] = {}
     try:
         entry = make_entry(inst, command=command)
         mcp = smoke_test_mcp(entry)
         try:
-            smoke_cache[(str(Path(entry.command).resolve()), tuple(entry.args))] = mcp
+            smoke_cache[(str(Path(entry.command).resolve()), tuple(entry.args), (), "")] = mcp
         except OSError:
             pass
         checks.append({

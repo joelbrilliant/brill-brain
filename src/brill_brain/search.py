@@ -4,6 +4,7 @@ and full item lookup with explicit truncation disclosure.
 """
 from __future__ import annotations
 
+import shlex
 import sqlite3
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -53,8 +54,14 @@ def _phrase_in(folded_text: str, terms: tuple[str, ...]) -> bool:
     return any(f" {p} " in folded_text for t in terms if (p := wording.phrase(t)))
 
 
-def _expand_query_acronyms(con: sqlite3.Connection, query: str, groups: list[tuple[tuple[str, ...], tuple[str, ...]]]) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
-    """Expand uppercase 2-5 letter query acronyms against project titles and stored title initials."""
+def _expand_query_acronyms(
+    con: sqlite3.Connection,
+    query: str,
+    groups: list[tuple[tuple[str, ...], tuple[str, ...]]],
+    *,
+    project: str | None = None,
+) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Expand uppercase 2-5 letter query acronyms strictly within the active project scope."""
     raw_acronyms = {
         tok.word
         for tok in wording.tokens(query[:500])
@@ -63,12 +70,19 @@ def _expand_query_acronyms(con: sqlite3.Connection, query: str, groups: list[tup
     if not raw_acronyms:
         return groups
 
-    # Collect short candidate expansions strictly from stored project/record titles (zero external deps, bounded)
+    # M4: Scope acronym title discovery strictly to `project` when set so other spaces never leak into expanded_terms!
     acronym_phrases: dict[str, list[str]] = defaultdict(list)
-    title_rows = con.execute(
-        "SELECT title FROM projects WHERE status = 'active' "
-        "UNION ALL SELECT title FROM records WHERE status != 'forgotten' ORDER BY 1 LIMIT 1000"
-    ).fetchall()
+    if project:
+        title_rows = con.execute(
+            "SELECT title FROM projects WHERE id = ? AND status = 'active' "
+            "UNION ALL SELECT title FROM records WHERE project_id = ? AND status != 'forgotten' ORDER BY 1 LIMIT 1000",
+            (project, project),
+        ).fetchall()
+    else:
+        title_rows = con.execute(
+            "SELECT title FROM projects WHERE status = 'active' "
+            "UNION ALL SELECT title FROM records WHERE status != 'forgotten' ORDER BY 1 LIMIT 1000"
+        ).fetchall()
     for row in title_rows:
         title = str(row[0] or "")
         words = [w for w in wording.words(title) if w not in {"the", "of", "and", "for", "to", "in", "on", "at", "a", "an"}]
@@ -138,6 +152,7 @@ def build_toc(instance_dir: str | Path) -> str:
         sess_line = f"Sessions: {st.get('sessions', 0)} sessions, {st.get('messages', 0)} messages ({by_h})."
 
     if not facts and not records:
+        inst_q = shlex.quote(str(Path(instance_dir).expanduser().resolve()))
         return _trim_utf8_bytes(
             "\n".join([
                 f"# {cfg.name} — Brain Table of Contents (empty brain)",
@@ -146,11 +161,11 @@ def build_toc(instance_dir: str | Path) -> str:
                 sess_line,
                 "",
                 "## Day-1 Quick Start for Agents",
-                "- Save a user preference: `brill-brain remember \"<preference>\" --kind preference --project personal`",
-                "- Save a confirmed fact: `brill-brain remember --key \"app.region\" --value \"us-west-2\" --confirmed`",
-                "- Save a project checkpoint: `brill-brain checkpoint --project <id> --summary \"...\" --next \"...\"`",
-                "- Correct or supersede later: `brill-brain correct <key-or-id> \"<new value>\" --reason \"...\"`",
-                "- Forget and redact: `brill-brain forget <key-or-id>`",
+                f'- Save a user preference: `brill-brain remember "<preference>" --kind preference --project personal --instance {inst_q}`',
+                f'- Save a confirmed fact: `brill-brain remember --key "app.region" --value "us-west-2" --project work --confirmed --instance {inst_q}`',
+                f'- Save a project checkpoint: `brill-brain checkpoint --project work --summary "..." --next "..." --instance {inst_q}`',
+                f'- Correct or supersede later: `brill-brain correct <key-or-id> "<new value>" --reason "..." --instance {inst_q}`',
+                f"- Forget and redact: `brill-brain forget <key-or-id> --instance {inst_q}`",
                 "",
                 "Tools available over MCP: `toc`, `brief`, `search`, `fact_get`, `records_query`, `get`, `sessions_query`.",
             ]) + "\n",
@@ -512,7 +527,7 @@ def search(
     if ledger_entities:
         con = connect_ro(instance_dir)
         try:
-            groups = _expand_query_acronyms(con, q, groups)
+            groups = _expand_query_acronyms(con, q, groups, project=project)
             expanded_preview = [list(lit[:2] + syns[:2]) for lit, syns in groups]
             asks_recent = bool(wording.RECENT.search(q))
             ent_marks = ",".join("?" for _ in ledger_entities)

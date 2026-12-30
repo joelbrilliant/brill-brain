@@ -5,6 +5,7 @@ Zero third-party dependencies. Speaks MCP 2024-11-05 through 2025-11-25 over std
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 import traceback
 from pathlib import Path
@@ -113,6 +114,7 @@ def _err(ident, code: int, message: str) -> dict:
 
 
 def _server_instructions(instance_dir: Path) -> str:
+    inst_q = shlex.quote(str(instance_dir.resolve()))
     try:
         name = load_config(instance_dir).name
     except Exception:
@@ -122,7 +124,8 @@ def _server_instructions(instance_dir: Path) -> str:
         "Call `toc` or `brief` once per session to see active projects, fact namespaces and records. "
         "Pull with `search`, `fact_get`, or `records_query` only when the user's request touches personal preferences, "
         "projects, facts or past chats. Skip brain calls on generic coding questions. "
-        "This MCP server is read-only; save or update memories via the CLI (`brill-brain remember`, `correct`, `forget`, `checkpoint`)."
+        "This MCP server is read-only; save or update memories via the CLI "
+        f"(`brill-brain remember|correct|forget|checkpoint --instance {inst_q}`)."
     )
 
 

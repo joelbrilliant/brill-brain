@@ -21,7 +21,7 @@ from brill_brain.sessions.adapters import (
     load_messages,
     single_line,
 )
-from brill_brain.store import SESSIONS_FILENAME, connect_ro as connect_ledger_ro, utc_now
+from brill_brain.store import SESSIONS_FILENAME, StoreError, connect_ro as connect_ledger_ro, utc_now
 
 _SESSIONS_SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -81,6 +81,7 @@ def _connect_rw(instance_dir: str | Path, *, timeout: float = 5.0) -> sqlite3.Co
     con = sqlite3.connect(str(path), timeout=timeout)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA secure_delete = ON")
     con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
     con.execute("PRAGMA journal_mode = WAL")
     con.executescript(_SESSIONS_SCHEMA)
@@ -107,18 +108,34 @@ def _connect_ro(instance_dir: str | Path) -> sqlite3.Connection | None:
 
 
 def _ledger_forgotten_sessions(instance_dir: str | Path) -> set[str]:
-    """Read durable session tombstones from brain.sqlite3 so restored backups never re-import forgotten chats."""
+    """Read durable session tombstones from brain.sqlite3.
+
+    B1: Fails closed if brain.sqlite3 cannot be opened or queried so forgotten sessions can
+    NEVER become readable or re-imported when the ledger is unreadable or corrupt.
+    """
     try:
         lcon = connect_ledger_ro(instance_dir)
-    except Exception:
-        return set()
+    except Exception as exc:
+        raise StoreError(f"cannot verify session tombstones in brain.sqlite3: {exc}") from exc
     try:
         rows = lcon.execute("SELECT target_id FROM redactions WHERE target_type = 'session'").fetchall()
         return {r["target_id"] for r in rows}
-    except sqlite3.Error:
-        return set()
+    except sqlite3.Error as exc:
+        raise StoreError(f"cannot read session tombstones from brain.sqlite3: {exc}") from exc
     finally:
         lcon.close()
+
+
+def _scrub_sessions_fts_and_vacuum(con: sqlite3.Connection) -> None:
+    """Physically purge deleted tokens from FTS5 shadow tables (`messages_fts_data`) and WAL/DB pages."""
+    con.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+    con.commit()
+    try:
+        con.execute("VACUUM")
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        # FTS5 rebuild already committed; VACUUM may retry on next forget/sync if another reader holds a snapshot.
+        pass
 
 
 def session_exists(instance_dir: str | Path, session_id: str) -> bool:
@@ -187,12 +204,23 @@ def sync_sessions(
         ledger_fgt = _ledger_forgotten_sessions(instance_dir)
         if ledger_fgt:
             now = utc_now()
+            purged_any = False
             for fsid in ledger_fgt:
+                had_rows = (
+                    con.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (fsid,)).fetchone() is not None
+                    or con.execute("SELECT 1 FROM messages WHERE session_fk = ? LIMIT 1", (fsid,)).fetchone() is not None
+                    or con.execute("SELECT 1 FROM messages_fts WHERE session_fk = ? LIMIT 1", (fsid,)).fetchone() is not None
+                )
                 con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (fsid, now))
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (fsid,))
                 con.execute("DELETE FROM messages WHERE session_fk = ?", (fsid,))
                 con.execute("DELETE FROM sessions WHERE id = ?", (fsid,))
-            con.commit()
+                if had_rows:
+                    purged_any = True
+            if purged_any:
+                _scrub_sessions_fts_and_vacuum(con)
+            else:
+                con.commit()
 
         # Key cache by full_id (per-session!) AND by source_path for single-session transcript files.
         known_by_id: dict[str, SessionDescriptor] = {}
@@ -295,12 +323,14 @@ def sync_sessions(
     }
 
 
-def sessions_status(instance_dir: str | Path) -> dict:
+def sessions_status(instance_dir: str | Path, *, check_integrity: bool = False) -> dict:
+    """Return fast O(1) session counts for TOC/status, with optional full PRAGMA integrity_check for doctor."""
+    fgt_ledger = len(_ledger_forgotten_sessions(instance_dir))
     con = _connect_ro(instance_dir)
     if con is None:
-        return {"sessions": 0, "messages": 0, "forgotten": len(_ledger_forgotten_sessions(instance_dir)), "by_harness": {}, "integrity": "absent"}
+        return {"sessions": 0, "messages": 0, "forgotten": fgt_ledger, "by_harness": {}, "integrity": "absent"}
     try:
-        integ = str(con.execute("PRAGMA integrity_check").fetchone()[0])
+        integ = str(con.execute("PRAGMA integrity_check").fetchone()[0]) if check_integrity else "skipped"
         sess_n = int(con.execute("SELECT count(*) FROM sessions").fetchone()[0])
         msg_n = int(con.execute("SELECT count(*) FROM messages").fetchone()[0])
         fgt_n = int(con.execute("SELECT count(*) FROM forgotten_sessions").fetchone()[0])
@@ -341,6 +371,8 @@ def _match_terms_in(text: str, terms: tuple[str, ...]) -> bool:
 
 
 def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> list[dict]:
+    # B1: verify ledger tombstones first (fails closed if brain.sqlite3 is inaccessible)
+    suppressed = _ledger_forgotten_sessions(instance_dir)
     con = _connect_ro(instance_dir)
     if con is None:
         return []
@@ -355,14 +387,14 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
     def _expr(req_all: bool, *, literal_only: bool = False) -> str:
         clauses = []
         for lit, syns in groups:
-            pool = lit[:4] if literal_only else (*lit[:4], *syns[:3])
+            # M6: preserve full bounded forms & synonyms (do not slice away camel_split, deck, preserve, or organise!)
+            pool = lit if literal_only else (*lit, *syns)
             terms = [f'"{t.replace(chr(34), "")}"' for t in pool if t]
             if terms:
                 clauses.append("(" + " OR ".join(terms) + ")" if len(terms) > 1 else terms[0])
         return (" AND " if req_all else " OR ").join(clauses)
 
     grouped: dict[str, dict] = {}
-    suppressed = _ledger_forgotten_sessions(instance_dir)
     try:
         passes: list[tuple[bool, bool]] = [(True, True), (True, False)]
         if len(groups) > 1:
@@ -461,7 +493,7 @@ def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int 
 
 
 def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float = 5.0) -> dict:
-    """Remove a session and tombstone it in sessions.sqlite3 (called after ledger tombstone commits)."""
+    """Remove a session, tombstone it, and physically rebuild FTS5 + VACUUM so zero tokens survive in shadow blocks."""
     sid = session_id.split("#", 1)[0].strip()
     con = _connect_rw(instance_dir, timeout=timeout)
     try:
@@ -473,48 +505,112 @@ def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float 
             "INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)",
             (sid, utc_now()),
         )
-        con.commit()
+        _scrub_sessions_fts_and_vacuum(con)
     finally:
         con.close()
     return {"status": "forgotten", "id": sid}
 
 
+_ALLOWED_SESSION_TABLES = frozenset({"sessions", "messages", "messages_fts", "forgotten_sessions"})
+_FTS_SHADOW_TABLES = frozenset({
+    "messages_fts_config",
+    "messages_fts_data",
+    "messages_fts_idx",
+    "messages_fts_content",
+    "messages_fts_docsize",
+})
+_FORBIDDEN_SQL_IDENT_RE = re.compile(
+    r"\b(?:messages_fts_(?:data|idx|content|docsize|config)|sqlite_(?:temp_)?(?:master|schema)|pragma_[A-Za-z0-9_]+)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_sql_literals_and_comments(sql: str) -> str:
+    """Replace single-quoted string literals and SQL comments with spaces for safe identifier scanning."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(" ")
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            out.append(" ")
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            out.append(" ")
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> dict:
+    """Strictly read-only SQL query over approved logical session tables.
+
+    B1: Fails closed if brain.sqlite3 tombstones cannot be read.
+    H3: Performs ZERO writes (never mutates sessions.sqlite3 on MCP read).
+    H4: Restricts SQL strictly to logical tables (`sessions`, `messages`, `messages_fts`, `forgotten_sessions`),
+        blocking FTS5 shadow tables (`messages_fts_data`, etc.) and catalog tables.
+    """
     q = str(sql or "").strip()
     if not q or not re.match(r"^(?:SELECT|WITH)\b", q, re.IGNORECASE) or ";" in q.rstrip(";"):
         raise ValueError("sessions_query allows a single read-only SELECT or WITH statement")
+
+    stripped_sql = _strip_sql_literals_and_comments(q.rstrip(";"))
+    if _FORBIDDEN_SQL_IDENT_RE.search(stripped_sql):
+        raise ValueError(
+            "sessions_query only allows logical tables (sessions, messages, messages_fts, forgotten_sessions); "
+            "shadow and catalog tables are not permitted"
+        )
+    uses_fts = bool(re.search(r"\bmessages_fts\b", stripped_sql, re.IGNORECASE))
+
+    # B1: verify ledger tombstones BEFORE touching archive (fails closed on unreadable brain.sqlite3)
+    suppressed = _ledger_forgotten_sessions(instance_dir)
+
     con = _connect_ro(instance_dir)
     if con is None:
         return {"rows": [], "count": 0}
     try:
-        pending = _unpurged_forgotten_sessions(instance_dir, con)
-    finally:
-        con.close()
-
-    # B1: Never execute arbitrary SQL projections while unpurged forgotten sessions remain in sessions.sqlite3.
-    # Try a quick opportunistic purge first (succeeds immediately once any transient lock clears).
-    if pending:
-        for sid in pending:
-            try:
-                forget_session(instance_dir, sid, timeout=0.25)
-            except sqlite3.Error:
-                pass
-        con_check = _connect_ro(instance_dir)
-        if con_check is not None:
-            try:
-                still_pending = _unpurged_forgotten_sessions(instance_dir, con_check)
-            finally:
-                con_check.close()
-            if still_pending:
+        if suppressed:
+            pending = _unpurged_forgotten_sessions(instance_dir, con)
+            if pending:
                 raise RuntimeError(
-                    "sessions_query is temporarily blocked while forgotten session purge is pending "
-                    f"({len(still_pending)} session(s)); retry once sessions.sqlite3 unlocks or run `brill-brain sessions sync`"
+                    "sessions_query is blocked while forgotten session purge is pending "
+                    f"({len(pending)} session(s)); run `brill-brain sessions sync` or `brill-brain forget` to finish purging"
                 )
 
-    con = _connect_ro(instance_dir)
-    if con is None:
-        return {"rows": [], "count": 0}
-    try:
+        def _authorizer(action, arg1, arg2, dbname, source):
+            if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version":
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_READ:
+                if arg1 in _ALLOWED_SESSION_TABLES:
+                    return sqlite3.SQLITE_OK
+                if uses_fts and arg1 in _FTS_SHADOW_TABLES:
+                    return sqlite3.SQLITE_OK
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_DENY
+
+        con.set_authorizer(_authorizer)
         rows = [dict(r) for r in con.execute(q.rstrip(";")).fetchmany(max(1, min(int(limit), 200)))]
     finally:
         con.close()

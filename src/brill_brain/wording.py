@@ -297,6 +297,8 @@ def forms(word: str) -> tuple[str, ...]:
         said = [word, *(f"{first} {other}" for other in _spellings(rest))]
         return tuple(dict.fromkeys((*said, *(j for item in said if (j := item.replace(" ", "")) in _APART))))
     out = [word]
+    # M6: Keep primary spelling variants (e.g. organized -> organised, organise) near the front so caps never drop them!
+    out += _spellings(word)
     if word in _APART:
         out.append(_APART[word])
     if word in _FAMILY_OF:
@@ -304,10 +306,12 @@ def forms(word: str) -> tuple[str, ...]:
     elif word.isalpha() and word.isascii() and len(word) >= 3 and word not in _NO_MORE:
         bases = _bases(word)
         for base in bases:
+            out.append(base)
+            out += _spellings(base)
+        for base in bases:
             if base == bases[-1] and len(bases) > 1:
                 out += [base] + ([base + "s"] if base.endswith("ing") else [])
                 continue
-            out.append(base)
             if base.endswith("e"):
                 out += [base + "s", base + "d", base[:-1] + "ing"]
             elif base.endswith("y") and base[-2:-1] not in tuple("aeiou"):
@@ -393,8 +397,8 @@ def query_groups(query: str, max_groups: int = 8) -> list[tuple[tuple[str, ...],
             continue
         lit_items = list(forms(term))
         if split_camel and split_camel not in lit_items:
-            lit_items.append(split_camel)
-        lit = tuple(dict.fromkeys(p for f in lit_items if (p := phrase(f))))[:8]
+            lit_items.insert(1, split_camel)
+        lit = tuple(dict.fromkeys(p for f in lit_items if (p := phrase(f))))[:14]
         syn_items = list(synonyms(term))
         if split_camel:
             for s in synonyms(split_camel):
@@ -403,7 +407,7 @@ def query_groups(query: str, max_groups: int = 8) -> list[tuple[tuple[str, ...],
         for nk in nicknames(term, capitalized=is_cap):
             if nk not in syn_items:
                 syn_items.append(nk)
-        syns = tuple(dict.fromkeys(p for s in syn_items if (p := phrase(s)) and p not in lit))[:8]
+        syns = tuple(dict.fromkeys(p for s in syn_items if (p := phrase(s)) and p not in lit))[:10]
         seen.add(term)
         if not lit:
             continue

@@ -4,9 +4,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from brill_brain import __version__, doctor, ledger, mcp_server, search, setup_cmd
-from brill_brain.config import ConfigError, resolve_instance
+from brill_brain.config import ConfigError, default_ledger_name, resolve_instance, sanitize_name
 from brill_brain.connect import HARNESSES, ConnectError, connect_all
 from brill_brain.sessions.store import search_sessions, sessions_status, sync_sessions
 from brill_brain.store import StoreError, backup_instance, init_instance
@@ -188,10 +189,15 @@ def main(argv: list[str] | None = None) -> int:
             return mcp_server.serve(resolve_instance(ns.instance))
 
         if ns.cmd == "init":
-            inst = resolve_instance(ns.instance)
+            if ns.instance:
+                inst = resolve_instance(ns.instance)
+                init_name = ns.name
+            else:
+                init_name = sanitize_name(ns.name) if ns.name else default_ledger_name(ns.principal)
+                inst = (Path.home() / "Brains" / init_name).resolve()
             res = init_instance(
                 inst,
-                name=ns.name,
+                name=init_name,
                 principal=ns.principal,
                 timezone_name=ns.timezone,
                 record_sessions=ns.import_sessions,

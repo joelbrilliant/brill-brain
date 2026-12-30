@@ -54,6 +54,7 @@ def connect_rw(instance_dir: str | Path) -> sqlite3.Connection:
     con = sqlite3.connect(str(path), timeout=5.0)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA secure_delete = ON")
     con.execute("PRAGMA busy_timeout = 5000")
     con.execute("PRAGMA journal_mode = WAL")
     return con

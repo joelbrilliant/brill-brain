@@ -16,6 +16,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -75,6 +76,9 @@ class RegisteredServer:
     transport: str | None = None
     enabled: bool = True
     instance: str | None = None
+    env: dict[str, str] | None = None
+    cwd: str | None = None
+    env_error: str = ""
     detail: str = ""
 
 
@@ -326,64 +330,141 @@ def _parse_yaml_flow_list(raw: str) -> list[str] | None:
 
 
 def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
-    """Parse the top-level `mcp_servers:` mapping from Hermes config.yaml using stdlib only."""
+    """Parse the top-level `mcp_servers:` mapping from Hermes config.yaml strictly using stdlib only.
+
+    H1: Raises ValueError on unsupported or ambiguous YAML shapes (quoted/duplicate top-level `mcp_servers`
+    keys with inline mappings, inline server mappings, anchors/aliases, block scalars, tabs) so callers
+    fail closed instead of producing duplicate keys or hiding unrelated servers.
+    """
     lines = yaml_text.splitlines()
     servers: dict[str, dict] = {}
+    mcp_key_count = 0
     in_mcp = False
     srv_indent: int | None = None
     cur_name: str | None = None
     cur_srv: dict | None = None
     in_args_indent: int | None = None
+    in_env_indent: int | None = None
 
     for raw_line in lines:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        if not in_mcp:
-            if indent == 0 and re.match(r"^mcp_servers\s*:\s*(?:#.*)?$", stripped):
-                in_mcp = True
-            elif indent == 0 and re.match(r"^mcp_servers\s*:\s*\{\s*\}\s*(?:#.*)?$", stripped):
-                return {}
+        leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in leading:
+            if in_mcp or "mcp_servers" in stripped:
+                raise ValueError("tab indentation inside YAML mcp_servers is unsupported")
             continue
+        indent = len(leading)
 
         if indent == 0:
-            break
+            if in_mcp:
+                in_mcp = False
+                in_args_indent = None
+                in_env_indent = None
+                cur_srv = None
+            if ":" in stripped:
+                key_part, _, val_part = stripped.partition(":")
+                key_name = _parse_yaml_scalar(key_part)
+                if key_name == "mcp_servers":
+                    mcp_key_count += 1
+                    if mcp_key_count > 1:
+                        raise ValueError("duplicate top-level mcp_servers key in config.yaml")
+                    val_clean = re.sub(r"\s+#.*$", "", val_part.strip()).strip()
+                    if val_clean in ("", "null", "~"):
+                        in_mcp = True
+                        srv_indent = None
+                    elif re.match(r"^\{\s*\}$", val_clean):
+                        in_mcp = False
+                    else:
+                        raise ValueError(f"unsupported inline YAML value for mcp_servers ({val_clean[:40]!r})")
+            continue
+
+        if not in_mcp:
+            continue
+
+        # Reject YAML anchors, aliases, merge keys, and block scalars inside mcp_servers
+        if re.match(r"^(?:<<\s*:|[&*])", stripped):
+            raise ValueError(f"unsupported YAML anchor/alias/merge inside mcp_servers: {stripped[:40]!r}")
 
         if in_args_indent is not None and indent >= in_args_indent and stripped.startswith("- "):
+            item_raw = stripped[2:].strip()
+            if item_raw.startswith(("{", "[", "|", ">", "&", "*")):
+                raise ValueError(f"unsupported YAML list item inside args: {item_raw[:40]!r}")
             if cur_srv is not None and isinstance(cur_srv.get("args"), list):
-                cur_srv["args"].append(_parse_yaml_scalar(stripped[2:]))
+                cur_srv["args"].append(_parse_yaml_scalar(item_raw))
             continue
-        if in_args_indent is not None and indent < in_args_indent:
+        if in_args_indent is not None and indent <= in_args_indent:
             in_args_indent = None
+
+        if in_env_indent is not None and indent > in_env_indent and ":" in stripped and not stripped.startswith("- "):
+            ek_raw, _, ev_raw = stripped.partition(":")
+            ek = _parse_yaml_scalar(ek_raw)
+            ev_clean = re.sub(r"\s+#.*$", "", ev_raw.strip()).strip()
+            if ev_clean.startswith(("{", "[", "|", ">", "&", "*")):
+                raise ValueError(f"unsupported YAML env value for {ek!r}")
+            if cur_srv is not None and isinstance(cur_srv.get("env"), dict):
+                cur_srv["env"][ek] = _parse_yaml_scalar(ev_raw)
+            continue
+        if in_env_indent is not None and indent <= in_env_indent:
+            in_env_indent = None
 
         if srv_indent is None:
             srv_indent = indent
+        if indent < srv_indent:
+            raise ValueError("inconsistent indentation inside mcp_servers")
 
-        if indent == srv_indent and ":" in stripped:
+        if indent == srv_indent:
+            if stripped.startswith("- ") or ":" not in stripped:
+                raise ValueError(f"unsupported non-mapping entry inside mcp_servers: {stripped[:40]!r}")
             key_part, _, val_part = stripped.partition(":")
             cur_name = _parse_yaml_scalar(key_part)
+            if cur_name in servers:
+                raise ValueError(f"duplicate server entry {cur_name!r} inside mcp_servers")
+            val_clean = re.sub(r"\s+#.*$", "", val_part.strip()).strip()
+            if val_clean and not re.match(r"^\{\s*\}$", val_clean):
+                raise ValueError(f"unsupported inline YAML mapping/scalar for mcp_servers.{cur_name}")
             cur_srv = {}
             servers[cur_name] = cur_srv
             in_args_indent = None
-            val_clean = val_part.strip()
-            if val_clean and not val_clean.startswith("#") and val_clean != "{}":
-                # Unexpected inline scalar for server block; keep dict empty so caller sees incomplete fields.
-                pass
+            in_env_indent = None
             continue
 
         if cur_srv is not None and indent > srv_indent and ":" in stripped and not stripped.startswith("- "):
             key_part, _, val_part = stripped.partition(":")
             k = _parse_yaml_scalar(key_part)
             v_raw = val_part.strip()
+            v_clean = re.sub(r"\s+#.*$", "", v_raw).strip()
+            if v_clean.startswith(("&", "*", "|", ">")):
+                raise ValueError(f"unsupported YAML construct for mcp_servers.{cur_name}.{k}")
             if k == "args":
-                if not v_raw or v_raw.startswith("#"):
+                if not v_clean:
                     cur_srv["args"] = []
                     in_args_indent = indent
-                else:
-                    fl = _parse_yaml_flow_list(v_raw)
-                    cur_srv["args"] = fl if fl is not None else []
+                elif v_clean.startswith("[") and v_clean.endswith("]"):
+                    fl = _parse_yaml_flow_list(v_clean)
+                    if fl is None:
+                        raise ValueError(f"invalid YAML args list for mcp_servers.{cur_name}")
+                    cur_srv["args"] = fl
                     in_args_indent = None
+                else:
+                    raise ValueError(f"unsupported YAML args value for mcp_servers.{cur_name}")
+            elif k == "env":
+                if not v_clean:
+                    cur_srv["env"] = {}
+                    in_env_indent = indent
+                elif re.match(r"^\{\s*\}$", v_clean):
+                    cur_srv["env"] = {}
+                    in_env_indent = None
+                else:
+                    try:
+                        parsed_env = json.loads(v_clean)
+                        if not isinstance(parsed_env, dict):
+                            raise ValueError("env is not a mapping")
+                        cur_srv["env"] = parsed_env
+                    except ValueError as exc:
+                        raise ValueError(f"unsupported inline YAML env for mcp_servers.{cur_name}") from exc
+                    in_env_indent = None
             elif k in ("enabled", "disabled"):
                 vs = _parse_yaml_scalar(v_raw).lower()
                 if vs == "true":
@@ -393,10 +474,29 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
                 else:
                     cur_srv[k] = vs
                 in_args_indent = None
+                in_env_indent = None
             else:
+                if v_clean.startswith(("{", "[")):
+                    raise ValueError(f"unsupported inline collection for mcp_servers.{cur_name}.{k}")
                 cur_srv[k] = _parse_yaml_scalar(v_raw)
                 in_args_indent = None
+                in_env_indent = None
     return servers
+
+
+def _normalize_env_cwd(raw_env, raw_cwd) -> tuple[dict[str, str] | None, str | None, str]:
+    """Validate optional server env mapping and working directory."""
+    env_out: dict[str, str] | None = None
+    if raw_env is not None:
+        if not isinstance(raw_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()):
+            return None, None, "configured env must map string keys to string values"
+        env_out = dict(raw_env)
+    cwd_out: str | None = None
+    if raw_cwd is not None and raw_cwd != "":
+        if not isinstance(raw_cwd, str):
+            return env_out, None, "configured cwd must be a string path"
+        cwd_out = str(Path(raw_cwd).expanduser())
+    return env_out, cwd_out, ""
 
 
 def _build_registered(
@@ -406,10 +506,13 @@ def _build_registered(
     args: list[str] | None,
     transport: str | None,
     enabled: bool,
+    raw_env=None,
+    raw_cwd=None,
     detail: str = "",
 ) -> RegisteredServer:
     found_inst = _extract_instance_from_args(args)
     state = "owned" if (found_inst is not None and found_inst == str(entry.instance.resolve())) else "other"
+    env_map, cwd_val, env_err = _normalize_env_cwd(raw_env, raw_cwd)
     return RegisteredServer(
         state=state,
         command=command,
@@ -417,6 +520,9 @@ def _build_registered(
         transport=transport,
         enabled=enabled,
         instance=found_inst,
+        env=env_map,
+        cwd=cwd_val,
+        env_error=env_err,
         detail=detail,
     )
 
@@ -452,7 +558,15 @@ def _inspect_json_entry(harness: str, path: Path, entry: McpEntry) -> Registered
         tr_type = tr.get("type") if isinstance(tr.get("type"), str) else None
         cmd = tr.get("command") if isinstance(tr.get("command"), str) else None
         args = tr.get("args") if isinstance(tr.get("args"), list) and all(isinstance(x, str) for x in tr.get("args")) else None
-        return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+        return _build_registered(
+            entry=entry,
+            command=cmd,
+            args=args,
+            transport=tr_type,
+            enabled=enabled,
+            raw_env=tr.get("env"),
+            raw_cwd=tr.get("cwd"),
+        )
 
     enabled = stored.get("disabled") is not True and stored.get("enabled", True) is not False
     cmd = stored.get("command") if isinstance(stored.get("command"), str) else None
@@ -464,7 +578,15 @@ def _inspect_json_entry(harness: str, path: Path, entry: McpEntry) -> Registered
         tr_type = "http"
     else:
         tr_type = "stdio"
-    return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+    return _build_registered(
+        entry=entry,
+        command=cmd,
+        args=args,
+        transport=tr_type,
+        enabled=enabled,
+        raw_env=stored.get("env"),
+        raw_cwd=stored.get("cwd"),
+    )
 
 
 def _inspect_toml_server(path: Path, entry: McpEntry) -> RegisteredServer:
@@ -489,7 +611,15 @@ def _inspect_toml_server(path: Path, entry: McpEntry) -> RegisteredServer:
     raw_args = srv.get("args")
     args = list(raw_args) if isinstance(raw_args, list) and all(isinstance(x, str) for x in raw_args) else None
     tr_type = "http" if (srv.get("url") and not cmd) else (srv.get("type") if isinstance(srv.get("type"), str) else "stdio")
-    return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+    return _build_registered(
+        entry=entry,
+        command=cmd,
+        args=args,
+        transport=tr_type,
+        enabled=enabled,
+        raw_env=srv.get("env"),
+        raw_cwd=srv.get("cwd"),
+    )
 
 
 def _inspect_cli_registration(harness: str, exe: str | None, entry: McpEntry) -> RegisteredServer:
@@ -503,12 +633,14 @@ def _inspect_cli_registration(harness: str, exe: str | None, entry: McpEntry) ->
 
     if harness == "hermes":
         hpath = _hermes_config_path()
+        if hpath.is_symlink():
+            return RegisteredServer(state="error", detail=f"{hpath} is a symlink")
         if not hpath.is_file():
             return RegisteredServer(state="absent", detail=f"{hpath} not found")
         try:
             servers = _parse_hermes_mcp_servers(hpath.read_text(encoding="utf-8"))
-        except OSError as exc:
-            return RegisteredServer(state="error", detail=f"cannot read {hpath}: {exc}")
+        except (OSError, ValueError) as exc:
+            return RegisteredServer(state="error", detail=f"cannot parse {hpath}: {exc}")
         srv = servers.get(entry.name)
         if srv is None:
             return RegisteredServer(state="absent", detail=f"{entry.name} absent from {hpath}")
@@ -517,7 +649,15 @@ def _inspect_cli_registration(harness: str, exe: str | None, entry: McpEntry) ->
         raw_args = srv.get("args")
         args = list(raw_args) if isinstance(raw_args, list) and all(isinstance(x, str) for x in raw_args) else None
         tr_type = "http" if (srv.get("url") and not cmd) else "stdio"
-        return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+        return _build_registered(
+            entry=entry,
+            command=cmd,
+            args=args,
+            transport=tr_type,
+            enabled=enabled,
+            raw_env=srv.get("env"),
+            raw_cwd=srv.get("cwd"),
+        )
 
     if harness == "codex":
         cpath = _codex_config_path()
@@ -541,7 +681,15 @@ def _inspect_cli_registration(harness: str, exe: str | None, entry: McpEntry) ->
             cmd = tr.get("command") if isinstance(tr.get("command"), str) else None
             raw_args = tr.get("args")
             args = list(raw_args) if isinstance(raw_args, list) and all(isinstance(x, str) for x in raw_args) else None
-            return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+            return _build_registered(
+                entry=entry,
+                command=cmd,
+                args=args,
+                transport=tr_type,
+                enabled=enabled,
+                raw_env=tr.get("env"),
+                raw_cwd=tr.get("cwd"),
+            )
         err = (res.stderr + "\n" + res.stdout).strip()
         if re.search(r"\bno mcp server named\b", err, re.IGNORECASE) and not re.search(
             r"\b(?:unknown option|unrecognized|configuration file|invalid|parse error)\b", err, re.IGNORECASE
@@ -586,9 +734,9 @@ def _validate_registered_server(
     entry: McpEntry,
     *,
     path: Path | None = None,
-    smoke_cache: dict[tuple[str, tuple[str, ...]], dict] | None = None,
+    smoke_cache: dict[tuple, dict] | None = None,
 ) -> dict:
-    """Validate ownership, enabled state, stdio transport, exact args, and real MCP handshake of the registered command."""
+    """Validate ownership, enabled state, stdio transport, exact args, env/cwd, and real MCP handshake."""
     base = {"harness": harness, **({"path": str(path)} if path else {})}
     if reg.state == "absent":
         return {**base, "status": "missing", "detail": reg.detail or f"{entry.name} not registered"}
@@ -601,22 +749,30 @@ def _validate_registered_server(
         return {**base, "status": "broken", "detail": f"{entry.name} is disabled in {harness}"}
     if reg.transport not in (None, "stdio"):
         return {**base, "status": "broken", "detail": f"unexpected transport {reg.transport!r} (expected 'stdio')"}
+    if reg.env_error:
+        return {**base, "status": "broken", "detail": reg.env_error}
+    if reg.cwd and not Path(reg.cwd).is_dir():
+        return {**base, "status": "broken", "detail": f"configured cwd does not exist ({reg.cwd!r})"}
     expected_args = ["serve", "--instance", str(entry.instance.resolve())]
     if reg.args != expected_args:
         return {**base, "status": "broken", "detail": f"configured args {reg.args!r} do not match expected {expected_args!r}"}
     if not _command_is_executable(reg.command):
         return {**base, "status": "broken", "detail": f"configured command is missing or not executable ({reg.command!r})"}
 
-    # Verify the ACTUAL registered executable speaks brill-brain MCP stdio (catches /usr/bin/false and symlinks!).
+    # M3: Verify the ACTUAL registered executable with its effective env & cwd!
     resolved_cmd = _resolve_executable_path(reg.command)
     if not resolved_cmd:
         return {**base, "status": "broken", "detail": f"cannot resolve executable {reg.command!r}"}
+    env_items = tuple(sorted((reg.env or {}).items()))
+    cwd_key = reg.cwd or ""
     cache = smoke_cache if smoke_cache is not None else {}
-    cache_key = (resolved_cmd, tuple(expected_args))
+    cache_key = (resolved_cmd, tuple(expected_args), env_items, cwd_key)
     smoke_res = cache.get(cache_key)
     if smoke_res is None:
         smoke_res = smoke_test_mcp(
-            McpEntry(name=entry.name, command=resolved_cmd, args=tuple(expected_args), instance=entry.instance)
+            McpEntry(name=entry.name, command=resolved_cmd, args=tuple(expected_args), instance=entry.instance),
+            extra_env=reg.env,
+            cwd=reg.cwd,
         )
         cache[cache_key] = smoke_res
     if not smoke_res.get("ok"):
@@ -631,7 +787,7 @@ def _validate_registered_server(
 def inspect_json_harnesses(
     entry: McpEntry,
     *,
-    smoke_cache: dict[tuple[str, tuple[str, ...]], dict] | None = None,
+    smoke_cache: dict[tuple, dict] | None = None,
 ) -> list[dict]:
     """Read back configured JSON harness files for doctor verification."""
     checks: list[dict] = []
@@ -654,7 +810,7 @@ def inspect_json_harnesses(
 def inspect_cli_harnesses(
     entry: McpEntry,
     *,
-    smoke_cache: dict[tuple[str, tuple[str, ...]], dict] | None = None,
+    smoke_cache: dict[tuple, dict] | None = None,
 ) -> list[dict]:
     """Inspect CLI-managed harnesses (codex, claude, hermes, grok) honestly for doctor."""
     checks: list[dict] = []
@@ -679,8 +835,15 @@ def inspect_cli_harnesses(
     return checks
 
 
-def call_mcp_stdio(entry: McpEntry, calls: list[tuple[str, dict]], *, timeout: float = 15.0) -> dict:
-    """Spawn the configured MCP server binary over stdio and execute initialize + tools/list + requested tool calls."""
+def call_mcp_stdio(
+    entry: McpEntry,
+    calls: list[tuple[str, dict]],
+    *,
+    timeout: float = 15.0,
+    extra_env: dict[str, str] | None = None,
+    cwd: str | None = None,
+) -> dict:
+    """Spawn the configured MCP server binary over stdio (with registered env & cwd) and run tool calls."""
     requests: list[dict] = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "brill-brain-smoke", "version": "0.1"}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -690,6 +853,7 @@ def call_mcp_stdio(entry: McpEntry, calls: list[tuple[str, dict]], *, timeout: f
         requests.append({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tname, "arguments": targs}})
 
     stdin_payload = "".join(json.dumps(r) + "\n" for r in requests)
+    run_env = {**os.environ, **extra_env} if extra_env else None
     try:
         proc = subprocess.run(
             [entry.command, *entry.args],
@@ -698,6 +862,8 @@ def call_mcp_stdio(entry: McpEntry, calls: list[tuple[str, dict]], *, timeout: f
             text=True,
             timeout=timeout,
             check=False,
+            env=run_env,
+            cwd=cwd or None,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "results": []}
@@ -736,8 +902,14 @@ def call_mcp_stdio(entry: McpEntry, calls: list[tuple[str, dict]], *, timeout: f
     }
 
 
-def smoke_test_mcp(entry: McpEntry, *, timeout: float = 15.0) -> dict:
-    res = call_mcp_stdio(entry, [("toc", {})], timeout=timeout)
+def smoke_test_mcp(
+    entry: McpEntry,
+    *,
+    timeout: float = 15.0,
+    extra_env: dict[str, str] | None = None,
+    cwd: str | None = None,
+) -> dict:
+    res = call_mcp_stdio(entry, [("toc", {})], timeout=timeout, extra_env=extra_env, cwd=cwd)
     toc_text = res["results"][0]["text"] if res.get("results") else ""
     return {
         "ok": res["ok"],
@@ -810,7 +982,7 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
     existing_text = path.read_text(encoding="utf-8") if path.is_file() else ""
     lines = existing_text.splitlines()
 
-    # Locate top-level `mcp_servers:` block bounds [mcp_start, mcp_end)
+    # Locate top-level `mcp_servers` key bounds [mcp_start, mcp_end) matching unquoted or quoted keys!
     mcp_start: int | None = None
     mcp_inline_empty = False
     mcp_end: int = len(lines)
@@ -820,13 +992,15 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
             continue
         ind = len(raw) - len(raw.lstrip(" "))
         if mcp_start is None:
-            if ind == 0 and re.match(r"^mcp_servers\s*:\s*(?:#.*)?$", s):
-                mcp_start = i
-            elif ind == 0 and re.match(r"^mcp_servers\s*:\s*\{\s*\}\s*(?:#.*)?$", s):
-                mcp_start = i
-                mcp_inline_empty = True
-                mcp_end = i + 1
-                break
+            if ind == 0 and ":" in s:
+                kp, _, vp = s.partition(":")
+                if _parse_yaml_scalar(kp) == "mcp_servers":
+                    v_clean = re.sub(r"\s+#.*$", "", vp.strip()).strip()
+                    mcp_start = i
+                    if re.match(r"^(?:\{\s*\}|null|~)$", v_clean):
+                        mcp_inline_empty = True
+                        mcp_end = i + 1
+                        break
         elif ind == 0:
             mcp_end = i
             break
@@ -871,8 +1045,11 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
             new_lines = [*prefix, "mcp_servers:", *_hermes_server_block(entry)]
 
     rendered = "\n".join(new_lines).rstrip("\n") + "\n"
-    # Validate round-trip parse BEFORE touching disk!
-    parsed = _parse_hermes_mcp_servers(rendered)
+    # Validate strict round-trip parse BEFORE touching disk!
+    try:
+        parsed = _parse_hermes_mcp_servers(rendered)
+    except ValueError as exc:
+        return {"action": "incomplete", "path": str(path), "message": f"rendered {path} failed YAML verification ({exc})"}
     if remove:
         if entry.name in parsed:
             return {"action": "incomplete", "path": str(path), "message": f"failed to remove {entry.name} cleanly from {path}"}
@@ -881,6 +1058,8 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
         if not (isinstance(got, dict) and got.get("command") == entry.command and got.get("args") == list(entry.args)):
             return {"action": "incomplete", "path": str(path), "message": f"rendered {path} failed round-trip verification"}
 
+    # M1: Preserve private file permissions on atomic replacement (default 0600 for new Hermes config.yaml).
+    orig_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     if path.exists():
         stamp = utc_now().replace(":", "").replace("-", "")
         backup = path.with_name(f"{path.name}.brill-brain-bak-{stamp}-{secrets.token_hex(3)}")
@@ -888,6 +1067,7 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp")
     tmp.write_text(rendered, encoding="utf-8")
+    os.chmod(tmp, orig_mode)
     os.replace(tmp, path)
     return {"action": "removed" if remove else "written", "path": str(path), "message": change_desc}
 
@@ -947,6 +1127,7 @@ def _merge_json_server(
         return {"action": "planned", "path": str(path), "message": change_desc}
 
     after = {**data, "mcpServers": after_servers}
+    orig_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
     if path.exists():
         stamp = utc_now().replace(":", "").replace("-", "")
         backup = path.with_name(f"{path.name}.brill-brain-bak-{stamp}-{secrets.token_hex(3)}")
@@ -954,6 +1135,8 @@ def _merge_json_server(
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp")
     tmp.write_text(json.dumps(after, indent=2) + "\n", encoding="utf-8")
+    if orig_mode is not None:
+        os.chmod(tmp, orig_mode)
     os.replace(tmp, path)
     return {"action": "removed" if remove else "written", "path": str(path), "message": change_desc}
 
@@ -1030,12 +1213,13 @@ def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) 
         done = _run_cmd([exe, *rm_args])
         if done.returncode == 0:
             after = _inspect_cli_registration(harness, exe, entry)
-            if after.state == "owned":
+            # M2: Require confirmed absence (fail if post-remove readback errors or still sees an entry!)
+            if after.state != "absent":
                 return {
                     "harness": harness,
                     "status": "failed",
                     "method": "cli",
-                    "message": f"{harness} mcp remove exited 0 but {entry.name} is still registered",
+                    "message": f"{harness} mcp remove exited 0 but post-remove check returned {after.state} ({after.detail})",
                 }
             return {"harness": harness, "status": "removed", "method": "cli", "message": f"removed from {harness}"}
         return {

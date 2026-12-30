@@ -102,7 +102,13 @@ def test_pass3_b1_locked_archive_blocks_sessions_query_and_records_warning_in_re
         lock_con.execute("ROLLBACK")
         lock_con.close()
 
-    # Once unlocked, sessions_query opportunistically purges pending tombstones and only returns s-keep!
+    # H3: Even after unlocking, MCP sessions_query stays strictly read-only (blocks without mutating sessions.sqlite3)
+    # until an audited CLI sync/forget completes the purge!
+    with pytest.raises(RuntimeError, match="blocked while forgotten session purge is pending"):
+        sessions_query(inst, "SELECT content FROM messages")
+
+    # Now complete purge via audited CLI sync -> sessions_query succeeds and only returns s-keep!
+    sync_sessions(inst, roots=roots)
     q_after = sessions_query(inst, "SELECT content FROM messages")
     blob = json.dumps(q_after)
     assert "KeepMeChatToken" in blob
