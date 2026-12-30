@@ -143,16 +143,17 @@ def _ledger_forgotten_sessions(instance_dir: str | Path) -> set[str]:
 def _scrub_sessions_fts_and_vacuum(con: sqlite3.Connection, *, rebuild_fts: bool = True) -> tuple[bool, str]:
     """Physically purge deleted tokens from FTS5 shadow tables (`messages_fts_data`) and WAL/DB pages.
 
-    H4 (crash-safe): Persists `pending_physical_scrub` INSIDE the commit transaction BEFORE compaction,
-    then clears it ONLY AFTER VACUUM + `PRAGMA wal_checkpoint(TRUNCATE)` verify clean.
+    H1/H4 (crash-safe & CAS-guarded): Persists a unique `pending_physical_scrub` generation INSIDE the commit
+    transaction BEFORE compaction, then clears ONLY that exact generation after verified VACUUM + checkpoint.
     """
+    gen: str | None = None
     if rebuild_fts:
-        mark_pending_physical_scrub_in_tx(con, "pending session physical scrub")
+        gen = mark_pending_physical_scrub_in_tx(con, "pending session physical scrub")
         con.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
         con.commit()
     elif con.in_transaction:
         con.commit()
-    return complete_pending_physical_scrub(con)
+    return complete_pending_physical_scrub(con, expected_gen=gen)
 
 
 def session_exists(instance_dir: str | Path, session_id: str) -> bool:

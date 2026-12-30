@@ -825,9 +825,10 @@ def _finish_ledger_forget_scrub(
     change_id: str,
     base_receipt: dict,
     out: dict,
+    expected_gen: str,
 ) -> dict:
-    """Run crash-safe physical VACUUM + WAL checkpoint after forget commit (pending flag already committed in tx!)."""
-    ok, detail = complete_pending_physical_scrub(con)
+    """Run crash-safe, CAS-guarded physical VACUUM + WAL checkpoint after forget commit."""
+    ok, detail = complete_pending_physical_scrub(con, expected_gen=expected_gen)
     out["physical_scrub_complete"] = ok
     if not ok:
         warning = f"logical deletion committed, but physical compaction deferred: {detail}"
@@ -1001,7 +1002,7 @@ def forget(
                 (json.dumps({"status": "redacted", "entity": "fact", "id": target}), target),
             )
             _delete_fts(con, "fact", target)
-            mark_pending_physical_scrub_in_tx(con, "pending fact physical scrub")
+            scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending fact physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at) VALUES ('fact', ?, ?, ?, ?)",
@@ -1023,7 +1024,7 @@ def forget(
                 now=now,
             )
             con.commit()
-            return _finish_ledger_forget_scrub(con, change_id=cid, base_receipt=receipt, out=out)
+            return _finish_ledger_forget_scrub(con, change_id=cid, base_receipt=receipt, out=out, expected_gen=scrub_gen)
 
         if rec is not None:
             hist_sources = {
@@ -1051,7 +1052,7 @@ def forget(
                 (json.dumps({"status": "redacted", "entity": "record", "id": target}), target),
             )
             _delete_fts(con, "record", target)
-            mark_pending_physical_scrub_in_tx(con, "pending record physical scrub")
+            scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending record physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at) VALUES ('record', ?, ?, ?, ?)",
@@ -1080,7 +1081,7 @@ def forget(
                 now=now,
             )
             con.commit()
-            return _finish_ledger_forget_scrub(con, change_id=cid, base_receipt=receipt, out=out)
+            return _finish_ledger_forget_scrub(con, change_id=cid, base_receipt=receipt, out=out, expected_gen=scrub_gen)
 
         raise LedgerError(f"no fact, record, or session found with id/key {target!r}")
     except Exception:

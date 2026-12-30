@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import tarfile
 import tempfile
@@ -78,54 +79,126 @@ def has_pending_physical_scrub(con: sqlite3.Connection) -> str | None:
         row = con.execute(
             "SELECT value FROM maintenance_state WHERE key = 'pending_physical_scrub'"
         ).fetchone()
-        return str(row[0]) if row else None
+        if not row:
+            return None
+        raw = str(row[0])
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("reason"), str):
+                return parsed["reason"]
+        except ValueError:
+            pass
+        return raw
     except sqlite3.OperationalError:
         return None
 
 
-def mark_pending_physical_scrub_in_tx(con: sqlite3.Connection, reason: str = "pending") -> None:
-    """Record durable pending physical-scrub intent INSIDE the caller's write transaction BEFORE compaction (H4)."""
+def _read_pending_scrub_gen(con: sqlite3.Connection) -> str | None:
+    try:
+        row = con.execute(
+            "SELECT value FROM maintenance_state WHERE key = 'pending_physical_scrub'"
+        ).fetchone()
+        if not row:
+            return None
+        raw = str(row[0])
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("gen"), str):
+                return parsed["gen"]
+        except ValueError:
+            pass
+        return raw
+    except sqlite3.OperationalError:
+        return None
+
+
+def mark_pending_physical_scrub_in_tx(con: sqlite3.Connection, reason: str = "pending") -> str:
+    """Record durable pending physical-scrub intent with a unique CAS generation INSIDE the caller's transaction (H1/H4)."""
     ensure_maintenance_table(con)
+    gen = secrets.token_hex(12)
+    payload = json.dumps({"gen": gen, "reason": reason}, sort_keys=True)
     con.execute(
         """
         INSERT OR REPLACE INTO maintenance_state (key, value, updated_at)
         VALUES ('pending_physical_scrub', ?, ?)
         """,
-        (reason, utc_now()),
+        (payload, utc_now()),
     )
+    return gen
 
 
-def set_pending_physical_scrub(con: sqlite3.Connection, reason: str) -> None:
+def set_pending_physical_scrub(con: sqlite3.Connection, reason: str, *, expected_gen: str | None = None) -> None:
+    """Update pending_physical_scrub reason without overwriting a newer concurrent writer's generation."""
     ensure_maintenance_table(con)
+    now = utc_now()
+    if expected_gen:
+        payload = json.dumps({"gen": expected_gen, "reason": reason}, sort_keys=True)
+        con.execute("BEGIN IMMEDIATE")
+        cur = con.execute(
+            """
+            UPDATE maintenance_state
+            SET value = ?, updated_at = ?
+            WHERE key = 'pending_physical_scrub'
+              AND (json_extract(value, '$.gen') = ? OR value = ?)
+            """,
+            (payload, now, expected_gen, expected_gen),
+        )
+        if cur.rowcount == 0:
+            # Either cleared or superseded by a newer generation; only insert if absent.
+            con.execute(
+                """
+                INSERT OR IGNORE INTO maintenance_state (key, value, updated_at)
+                VALUES ('pending_physical_scrub', ?, ?)
+                """,
+                (payload, now),
+            )
+        con.commit()
+        return
+    gen = secrets.token_hex(12)
+    payload = json.dumps({"gen": gen, "reason": reason}, sort_keys=True)
+    con.execute("BEGIN IMMEDIATE")
     con.execute(
         """
         INSERT OR REPLACE INTO maintenance_state (key, value, updated_at)
         VALUES ('pending_physical_scrub', ?, ?)
         """,
-        (reason, utc_now()),
+        (payload, now),
     )
     con.commit()
 
 
-def clear_pending_physical_scrub_after_verified_scrub(con: sqlite3.Connection) -> None:
-    """Clear pending_physical_scrub ONLY AFTER VACUUM + wal_checkpoint(TRUNCATE) verified zero dirty frames."""
+def clear_pending_physical_scrub_after_verified_scrub(con: sqlite3.Connection, expected_gen: str) -> bool:
+    """CAS-clear pending_physical_scrub ONLY if its generation still matches the one that completed compaction (H1)."""
     con.execute("BEGIN IMMEDIATE")
     ensure_maintenance_table(con)
-    con.execute("DELETE FROM maintenance_state WHERE key = 'pending_physical_scrub'")
+    cur = con.execute(
+        """
+        DELETE FROM maintenance_state
+        WHERE key = 'pending_physical_scrub'
+          AND (json_extract(value, '$.gen') = ? OR value = ?)
+        """,
+        (expected_gen, expected_gen),
+    )
     con.commit()
-    try:
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    except sqlite3.OperationalError:
-        pass
+    cleared = cur.rowcount > 0
+    if cleared:
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+    return cleared
 
 
-def complete_pending_physical_scrub(con: sqlite3.Connection) -> tuple[bool, str]:
-    """Crash-safe physical cleanup: keep pending_physical_scrub durable UNTIL compaction + checkpoint verify clean!"""
+def complete_pending_physical_scrub(con: sqlite3.Connection, *, expected_gen: str | None = None) -> tuple[bool, str]:
+    """Crash-safe, CAS-guarded physical cleanup: never erases a newer concurrent writer's pending scrub generation!"""
+    target_gen = expected_gen if expected_gen is not None else _read_pending_scrub_gen(con)
+    if target_gen is None:
+        return True, "scrubbed"
     ok, detail = run_physical_vacuum_and_checkpoint(con)
     if ok:
-        clear_pending_physical_scrub_after_verified_scrub(con)
+        clear_pending_physical_scrub_after_verified_scrub(con, target_gen)
         return True, "scrubbed"
-    set_pending_physical_scrub(con, detail)
+    set_pending_physical_scrub(con, detail, expected_gen=target_gen)
     return False, detail
 
 
