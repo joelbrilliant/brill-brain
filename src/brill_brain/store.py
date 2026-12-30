@@ -128,30 +128,25 @@ def mark_pending_physical_scrub_in_tx(con: sqlite3.Connection, reason: str = "pe
 
 
 def set_pending_physical_scrub(con: sqlite3.Connection, reason: str, *, expected_gen: str | None = None) -> None:
-    """Update pending_physical_scrub reason without overwriting a newer concurrent writer's generation."""
+    """Update pending_physical_scrub reason without overwriting a newer writer or resurrecting cleared state (M1/L1)."""
     ensure_maintenance_table(con)
     now = utc_now()
-    if expected_gen:
+    if expected_gen is not None:
         payload = json.dumps({"gen": expected_gen, "reason": reason}, sort_keys=True)
         con.execute("BEGIN IMMEDIATE")
-        cur = con.execute(
+        con.execute(
             """
             UPDATE maintenance_state
             SET value = ?, updated_at = ?
             WHERE key = 'pending_physical_scrub'
-              AND (json_extract(value, '$.gen') = ? OR value = ?)
+              AND (
+                CASE WHEN json_valid(value) AND json_type(value) = 'object'
+                     THEN json_extract(value, '$.gen') END = ?
+                OR value = ?
+              )
             """,
             (payload, now, expected_gen, expected_gen),
         )
-        if cur.rowcount == 0:
-            # Either cleared or superseded by a newer generation; only insert if absent.
-            con.execute(
-                """
-                INSERT OR IGNORE INTO maintenance_state (key, value, updated_at)
-                VALUES ('pending_physical_scrub', ?, ?)
-                """,
-                (payload, now),
-            )
         con.commit()
         return
     gen = secrets.token_hex(12)
@@ -168,14 +163,18 @@ def set_pending_physical_scrub(con: sqlite3.Connection, reason: str, *, expected
 
 
 def clear_pending_physical_scrub_after_verified_scrub(con: sqlite3.Connection, expected_gen: str) -> bool:
-    """CAS-clear pending_physical_scrub ONLY if its generation still matches the one that completed compaction (H1)."""
+    """CAS-clear pending_physical_scrub ONLY if its generation still matches the one that completed compaction (H1/M1)."""
     con.execute("BEGIN IMMEDIATE")
     ensure_maintenance_table(con)
     cur = con.execute(
         """
         DELETE FROM maintenance_state
         WHERE key = 'pending_physical_scrub'
-          AND (json_extract(value, '$.gen') = ? OR value = ?)
+          AND (
+            CASE WHEN json_valid(value) AND json_type(value) = 'object'
+                 THEN json_extract(value, '$.gen') END = ?
+            OR value = ?
+          )
         """,
         (expected_gen, expected_gen),
     )
