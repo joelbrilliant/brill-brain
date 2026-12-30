@@ -289,7 +289,16 @@ def _resolve_registered_executable(
             return str(candidate.resolve()), ""
         except OSError as exc:
             return None, f"cannot access configured command {cmd!r}: {exc}"
-    found = shutil.which(cmd, path=eff_env.get("PATH", ""))
+    # Resolve relative PATH entries strictly against eff_cwd (M3)!
+    raw_path = eff_env.get("PATH", "")
+    resolved_dirs: list[str] = []
+    for part in raw_path.split(os.pathsep):
+        if not part:
+            resolved_dirs.append(str(eff_cwd))
+        else:
+            dp = Path(part).expanduser()
+            resolved_dirs.append(str(dp if dp.is_absolute() else (eff_cwd / dp)))
+    found = shutil.which(cmd, path=os.pathsep.join(resolved_dirs))
     if not found:
         return None, f"configured command {cmd!r} not found on effective PATH"
     try:
@@ -337,16 +346,47 @@ def _parse_yaml_scalar(raw: str) -> str:
     return s
 
 
+def _extract_yaml_comment(raw: str) -> str:
+    """Return any trailing unquoted `# ...` comment (with leading space) so edits preserve comments."""
+    body = _strip_yaml_comment(raw)
+    tail = raw[len(body) :].strip()
+    if tail.startswith("#"):
+        return f" {tail}"
+    return ""
+
+
+def _optional_pyyaml_load(yaml_text: str):
+    """When PyYAML is available in the environment, parse independently to cross-verify YAML semantics.
+
+    Returns (available, parsed_obj, error_str). Zero hard third-party runtime dependency.
+    """
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        return False, None, ""
+    try:
+        docs = list(yaml.safe_load_all(yaml_text))
+    except Exception as exc:
+        return True, None, str(exc)
+    if len(docs) > 1:
+        return True, None, "multi-document YAML is unsupported"
+    return True, (docs[0] if docs else {}), ""
+
+
 def _validate_hermes_yaml_document(yaml_text: str) -> None:
     """Enforce a strict block-mapping YAML document boundary before reading or mutating Hermes config.yaml (H1).
 
-    Rejects root flow/JSON documents (`{"mcp_servers": ...}`), top-level YAML merges (`<<: *...`),
-    multi-document markers (`---`/`...`), YAML directives (`%YAML`), top-level tags/anchors/aliases,
-    and tab indentation on root/mcp_servers lines so ambiguous YAML files are NEVER corrupted or shadowed.
+    - Strips UTF-8 BOM safely during inspection (never misparsing `\\ufeffmcp_servers` as a distinct key).
+    - Rejects root flow/JSON documents even when indented or preceded by `--- ` (`  {...}`, `--- {...}`).
+    - Rejects top-level YAML merges (`<<:`), directives (`%`), multi-document markers, and root sequences.
+    - Allows standard PyYAML unindented block sequences under mapping keys (`toolsets:\\n- terminal`).
     """
-    lines = yaml_text.splitlines()
+    body_text = yaml_text[1:] if yaml_text.startswith("\ufeff") else yaml_text
+    lines = body_text.splitlines()
     saw_content = False
     in_mcp = False
+    root_key_allows_seq = False
+
     for raw_line in lines:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
@@ -355,17 +395,33 @@ def _validate_hermes_yaml_document(yaml_text: str) -> None:
         if "\t" in leading and (len(leading) == 0 or in_mcp or "mcp_servers" in stripped):
             raise ValueError("tab indentation in YAML config is unsupported; edit Hermes config.yaml manually")
         indent = len(leading)
-        if indent == 0:
+
+        # Check document-start markers and root flow/JSON at ANY indentation BEFORE content!
+        if not saw_content:
             if stripped.startswith("%"):
                 raise ValueError("YAML directives (%YAML/%TAG) are unsupported; edit Hermes config.yaml manually")
-            if stripped in ("---", "...") or stripped.startswith(("--- ", "... ")):
-                if saw_content or stripped.startswith("..."):
-                    raise ValueError("multi-document YAML is unsupported; edit Hermes config.yaml manually")
+            if stripped == "---" or re.match(r"^---\s+#", stripped):
                 continue
-            if not saw_content and stripped.startswith(("{", "[")):
+            if stripped.startswith("---"):
+                # e.g. `--- {"mcp_servers": ...}` or inline document payload on `---` line
+                raise ValueError("inline content on YAML document start marker (---) is unsupported; edit Hermes config.yaml manually")
+            if stripped.startswith("..."):
+                raise ValueError("empty/multi-document YAML marker (...) is unsupported; edit Hermes config.yaml manually")
+            if stripped.startswith(("{", "[")):
                 raise ValueError("root flow/JSON YAML document is unsupported; edit Hermes config.yaml manually")
+            if indent > 0:
+                raise ValueError("indented root YAML document is unsupported; edit Hermes config.yaml manually")
+
+        if indent == 0:
+            if stripped in ("---", "...") or stripped.startswith(("--- ", "... ")):
+                raise ValueError("multi-document YAML is unsupported; edit Hermes config.yaml manually")
             saw_content = True
-            if stripped.startswith(("-", "?", "!", "&", "*")):
+            # Standard PyYAML `yaml.safe_dump` emits sequence items at indent 0 right under `key:` (e.g. `toolsets:\n- terminal`)!
+            if stripped == "-" or stripped.startswith("- "):
+                if root_key_allows_seq and not in_mcp:
+                    continue
+                raise ValueError("root YAML sequence or sequence under mcp_servers is unsupported; edit Hermes config.yaml manually")
+            if stripped.startswith(("?", "!", "&", "*", "{", "[")):
                 raise ValueError(f"unsupported top-level YAML construct ({stripped[:32]!r}); edit Hermes config.yaml manually")
             if ":" not in stripped:
                 raise ValueError(f"unsupported non-mapping top-level YAML line ({stripped[:32]!r}); edit Hermes config.yaml manually")
@@ -375,12 +431,10 @@ def _validate_hermes_yaml_document(yaml_text: str) -> None:
             if key_name == "<<":
                 raise ValueError("top-level YAML merge key (<<:) is unsupported; edit Hermes config.yaml manually")
             if val_clean.startswith(("&", "*", "!")):
-                if key_name == "mcp_servers":
-                    raise ValueError("YAML anchor/alias/tag on mcp_servers is unsupported")
-                # Also reject anchors at root if they might later be merged into root, or any alias at root
-                if val_clean.startswith("*"):
-                    raise ValueError("top-level YAML alias is unsupported; edit Hermes config.yaml manually")
+                if key_name == "mcp_servers" or val_clean.startswith("*"):
+                    raise ValueError("YAML anchor/alias/tag at root is unsupported; edit Hermes config.yaml manually")
             in_mcp = (key_name == "mcp_servers" and val_clean in ("", "null", "~"))
+            root_key_allows_seq = (key_name != "mcp_servers" and val_clean == "")
         else:
             saw_content = True
             if stripped.startswith("<<:"):
@@ -436,7 +490,8 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
     scalars, tabs) while cleanly preserving comments like `mcp_servers: # available tools`.
     """
     _validate_hermes_yaml_document(yaml_text)
-    lines = yaml_text.splitlines()
+    body_text = yaml_text[1:] if yaml_text.startswith("\ufeff") else yaml_text
+    lines = body_text.splitlines()
     servers: dict[str, dict] = {}
     mcp_key_count = 0
     in_mcp = False
@@ -581,6 +636,21 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
                 cur_srv[k] = _parse_yaml_scalar(v_raw)
                 in_args_indent = None
                 in_env_indent = None
+    # Cross-verify against PyYAML when available in the environment so subtle YAML constructs can never disagree!
+    has_yaml, py_doc, py_err = _optional_pyyaml_load(yaml_text)
+    if has_yaml:
+        if py_err:
+            raise ValueError(f"invalid YAML: {py_err}")
+        if py_doc is not None and not isinstance(py_doc, dict):
+            raise ValueError("YAML root is not a mapping")
+        py_mcp = (py_doc or {}).get("mcp_servers")
+        if py_mcp is not None and not isinstance(py_mcp, dict):
+            raise ValueError("mcp_servers is not a YAML mapping")
+        py_keys = set((py_mcp or {}).keys())
+        if py_keys != set(servers.keys()):
+            raise ValueError(
+                f"YAML parser disagreement on mcp_servers keys (expected {sorted(py_keys)}, parsed {sorted(servers.keys())})"
+            )
     return servers
 
 
@@ -1078,11 +1148,17 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
         return {"action": "planned", "path": str(path), "message": change_desc}
 
     existing_text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    lines = existing_text.splitlines()
+    has_bom = existing_text.startswith("\ufeff")
+    body_text = existing_text[1:] if has_bom else existing_text
+    before_yaml_ok, before_py_doc, before_py_err = _optional_pyyaml_load(existing_text) if existing_text.strip() else (False, {}, "")
+    if before_yaml_ok and before_py_err:
+        return {"action": "incomplete", "path": str(path), "message": f"invalid YAML in {path}: {before_py_err}"}
+    lines = body_text.splitlines()
 
     # Locate top-level `mcp_servers` key bounds [mcp_start, mcp_end) matching unquoted or quoted keys!
     mcp_start: int | None = None
     mcp_inline_empty = False
+    mcp_comment = ""
     mcp_end: int = len(lines)
     for i, raw in enumerate(lines):
         s = raw.strip()
@@ -1090,10 +1166,11 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
             continue
         ind = len(raw) - len(raw.lstrip(" "))
         if mcp_start is None:
-            if ind == 0 and ":" in s:
+            if ind == 0 and ":" in s and not s.startswith("- "):
                 kp, _, vp = s.partition(":")
                 if _parse_yaml_scalar(kp) == "mcp_servers":
                     v_clean = _strip_yaml_comment(vp)
+                    mcp_comment = _extract_yaml_comment(vp)
                     mcp_start = i
                     if re.match(r"^(?:\{\s*\}|null|~)$", v_clean):
                         mcp_inline_empty = True
@@ -1127,14 +1204,15 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
             new_body.extend(_hermes_server_block(entry, indent=ind_str))
         has_children = any(b.strip() and not b.strip().startswith("#") for b in new_body)
         if remove and not has_children:
-            new_lines = lines[:mcp_start] + ["mcp_servers: {}"] + lines[mcp_end:]
+            # Low: Preserve original inline comment (e.g. `mcp_servers: {} # available tools`)!
+            new_lines = lines[:mcp_start] + [f"mcp_servers: {{}}{mcp_comment}"] + lines[mcp_end:]
         else:
             new_lines = lines[: mcp_start + 1] + new_body + lines[mcp_end:]
     elif mcp_start is not None and mcp_inline_empty:
         if remove:
             new_lines = lines
         else:
-            new_lines = lines[:mcp_start] + ["mcp_servers:", *_hermes_server_block(entry)] + lines[mcp_end:]
+            new_lines = lines[:mcp_start] + [f"mcp_servers:{mcp_comment}", *_hermes_server_block(entry)] + lines[mcp_end:]
     else:
         if remove:
             new_lines = lines
@@ -1142,12 +1220,27 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
             prefix = [*lines, ""] if lines and lines[-1].strip() else list(lines)
             new_lines = [*prefix, "mcp_servers:", *_hermes_server_block(entry)]
 
-    rendered = "\n".join(new_lines).rstrip("\n") + "\n"
-    # Validate strict round-trip parse BEFORE touching disk!
+    rendered = ("\ufeff" if has_bom else "") + "\n".join(new_lines).rstrip("\n") + "\n"
+    # Validate strict round-trip parse AND independent PyYAML check (when installed) BEFORE touching disk!
     try:
         parsed = _parse_hermes_mcp_servers(rendered)
     except ValueError as exc:
         return {"action": "incomplete", "path": str(path), "message": f"rendered {path} failed YAML verification ({exc})"}
+    after_yaml_ok, after_py_doc, after_py_err = _optional_pyyaml_load(rendered)
+    if after_yaml_ok:
+        if after_py_err or not isinstance(after_py_doc, dict):
+            return {"action": "incomplete", "path": str(path), "message": f"rendered {path} failed independent YAML parse ({after_py_err})"}
+        if before_yaml_ok and isinstance(before_py_doc, dict):
+            # Guarantee every unrelated top-level key and every unrelated server entry survived intact!
+            for k, v in before_py_doc.items():
+                if k != "mcp_servers" and after_py_doc.get(k) != v:
+                    return {"action": "incomplete", "path": str(path), "message": f"rendered {path} altered unrelated top-level key {k!r}"}
+            before_srvs = before_py_doc.get("mcp_servers") or {}
+            after_srvs = after_py_doc.get("mcp_servers") or {}
+            if isinstance(before_srvs, dict) and isinstance(after_srvs, dict):
+                for sk, sv in before_srvs.items():
+                    if sk != entry.name and after_srvs.get(sk) != sv:
+                        return {"action": "incomplete", "path": str(path), "message": f"rendered {path} altered unrelated server {sk!r}"}
     if remove:
         if entry.name in parsed:
             return {"action": "incomplete", "path": str(path), "message": f"failed to remove {entry.name} cleanly from {path}"}

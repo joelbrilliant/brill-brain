@@ -83,6 +83,18 @@ def has_pending_physical_scrub(con: sqlite3.Connection) -> str | None:
         return None
 
 
+def mark_pending_physical_scrub_in_tx(con: sqlite3.Connection, reason: str = "pending") -> None:
+    """Record durable pending physical-scrub intent INSIDE the caller's write transaction BEFORE compaction (H4)."""
+    ensure_maintenance_table(con)
+    con.execute(
+        """
+        INSERT OR REPLACE INTO maintenance_state (key, value, updated_at)
+        VALUES ('pending_physical_scrub', ?, ?)
+        """,
+        (reason, utc_now()),
+    )
+
+
 def set_pending_physical_scrub(con: sqlite3.Connection, reason: str) -> None:
     ensure_maintenance_table(con)
     con.execute(
@@ -95,9 +107,26 @@ def set_pending_physical_scrub(con: sqlite3.Connection, reason: str) -> None:
     con.commit()
 
 
-def clear_pending_physical_scrub_in_tx(con: sqlite3.Connection) -> None:
+def clear_pending_physical_scrub_after_verified_scrub(con: sqlite3.Connection) -> None:
+    """Clear pending_physical_scrub ONLY AFTER VACUUM + wal_checkpoint(TRUNCATE) verified zero dirty frames."""
+    con.execute("BEGIN IMMEDIATE")
     ensure_maintenance_table(con)
     con.execute("DELETE FROM maintenance_state WHERE key = 'pending_physical_scrub'")
+    con.commit()
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass
+
+
+def complete_pending_physical_scrub(con: sqlite3.Connection) -> tuple[bool, str]:
+    """Crash-safe physical cleanup: keep pending_physical_scrub durable UNTIL compaction + checkpoint verify clean!"""
+    ok, detail = run_physical_vacuum_and_checkpoint(con)
+    if ok:
+        clear_pending_physical_scrub_after_verified_scrub(con)
+        return True, "scrubbed"
+    set_pending_physical_scrub(con, detail)
+    return False, detail
 
 
 def run_physical_vacuum_and_checkpoint(con: sqlite3.Connection) -> tuple[bool, str]:

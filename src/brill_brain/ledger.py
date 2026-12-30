@@ -15,11 +15,10 @@ from pathlib import Path
 
 from brill_brain.config import FACT_KEY_RE, load_config, sanitize_name
 from brill_brain.store import (
-    clear_pending_physical_scrub_in_tx,
+    complete_pending_physical_scrub,
     connect_rw,
     has_pending_physical_scrub,
-    run_physical_vacuum_and_checkpoint,
-    set_pending_physical_scrub,
+    mark_pending_physical_scrub_in_tx,
     utc_now,
 )
 
@@ -715,6 +714,7 @@ def correct(
                 now=now,
             )
             con.commit()
+            _retry_pending_ledger_scrub(con)
             return out
 
         if rec is not None:
@@ -800,6 +800,7 @@ def correct(
                 now=now,
             )
             con.commit()
+            _retry_pending_ledger_scrub(con)
             return out
 
         raise LedgerError(f"no fact or record found with id/key {target!r}")
@@ -812,20 +813,10 @@ def correct(
 
 
 def _retry_pending_ledger_scrub(con: sqlite3.Connection) -> None:
-    """If an earlier contended forget left physical compaction pending, finish it cleanly once uncontended."""
+    """Crash-safe retry: keep pending_physical_scrub durable until VACUUM + wal_checkpoint verify clean (H4)."""
     if has_pending_physical_scrub(con) is None:
         return
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        clear_pending_physical_scrub_in_tx(con)
-        con.commit()
-    except sqlite3.OperationalError:
-        if con.in_transaction:
-            con.rollback()
-        return
-    ok, detail = run_physical_vacuum_and_checkpoint(con)
-    if not ok:
-        set_pending_physical_scrub(con, detail)
+    complete_pending_physical_scrub(con)
 
 
 def _finish_ledger_forget_scrub(
@@ -835,13 +826,12 @@ def _finish_ledger_forget_scrub(
     base_receipt: dict,
     out: dict,
 ) -> dict:
-    """Run physical VACUUM + WAL checkpoint after ledger forget commit; persist pending state and warn honestly if blocked."""
-    ok, detail = run_physical_vacuum_and_checkpoint(con)
+    """Run crash-safe physical VACUUM + WAL checkpoint after forget commit (pending flag already committed in tx!)."""
+    ok, detail = complete_pending_physical_scrub(con)
     out["physical_scrub_complete"] = ok
     if not ok:
         warning = f"logical deletion committed, but physical compaction deferred: {detail}"
         out["physical_scrub_warning"] = warning
-        set_pending_physical_scrub(con, detail)
         stored_receipt = {**base_receipt, "physical_scrub_complete": False, "physical_scrub_warning": warning}
         con.execute("BEGIN IMMEDIATE")
         con.execute(
@@ -1011,7 +1001,7 @@ def forget(
                 (json.dumps({"status": "redacted", "entity": "fact", "id": target}), target),
             )
             _delete_fts(con, "fact", target)
-            clear_pending_physical_scrub_in_tx(con)
+            mark_pending_physical_scrub_in_tx(con, "pending fact physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at) VALUES ('fact', ?, ?, ?, ?)",
@@ -1061,7 +1051,7 @@ def forget(
                 (json.dumps({"status": "redacted", "entity": "record", "id": target}), target),
             )
             _delete_fts(con, "record", target)
-            clear_pending_physical_scrub_in_tx(con)
+            mark_pending_physical_scrub_in_tx(con, "pending record physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at) VALUES ('record', ?, ?, ?, ?)",

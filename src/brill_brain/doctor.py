@@ -193,10 +193,20 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                 )
 
             ok_smoke = (r1["status"] == "applied" and r2["status"] == "applied" and read_ok and r3["status"] == "applied" and gone_ok)
+            scrub_ok = bool(r3.get("physical_scrub_complete", True))
+            if ok_smoke and scrub_ok:
+                smoke_status = "pass"
+                smoke_detail = "remember -> correct -> MCP read -> forget -> MCP source-redaction + physical scrub verified"
+            elif ok_smoke and not scrub_ok:
+                smoke_status = "warn"
+                smoke_detail = f"logical round-trip passed, but physical cleanup deferred: {r3.get('physical_scrub_warning', 'concurrent reader active')}"
+            else:
+                smoke_status = "fail"
+                smoke_detail = "round-trip mismatch"
             checks.append({
                 "name": "round_trip_smoke",
-                "status": "pass" if ok_smoke else "fail",
-                "detail": "remember -> correct -> MCP read -> forget -> MCP source-redaction verified" if ok_smoke else "round-trip mismatch",
+                "status": smoke_status,
+                "detail": smoke_detail,
             })
         except Exception as exc:
             checks.append({"name": "round_trip_smoke", "status": "fail", "detail": str(exc)})

@@ -24,11 +24,10 @@ from brill_brain.sessions.adapters import (
 from brill_brain.store import (
     SESSIONS_FILENAME,
     StoreError,
-    clear_pending_physical_scrub_in_tx,
+    complete_pending_physical_scrub,
     connect_ro as connect_ledger_ro,
     has_pending_physical_scrub,
-    run_physical_vacuum_and_checkpoint,
-    set_pending_physical_scrub,
+    mark_pending_physical_scrub_in_tx,
     utc_now,
 )
 
@@ -144,17 +143,16 @@ def _ledger_forgotten_sessions(instance_dir: str | Path) -> set[str]:
 def _scrub_sessions_fts_and_vacuum(con: sqlite3.Connection, *, rebuild_fts: bool = True) -> tuple[bool, str]:
     """Physically purge deleted tokens from FTS5 shadow tables (`messages_fts_data`) and WAL/DB pages.
 
-    H4: Checks VACUUM + `PRAGMA wal_checkpoint(TRUNCATE)` result; records `pending_physical_scrub` if
-    a concurrent reader blocked full physical compaction so callers can report honestly and retry later.
+    H4 (crash-safe): Persists `pending_physical_scrub` INSIDE the commit transaction BEFORE compaction,
+    then clears it ONLY AFTER VACUUM + `PRAGMA wal_checkpoint(TRUNCATE)` verify clean.
     """
-    clear_pending_physical_scrub_in_tx(con)
     if rebuild_fts:
+        mark_pending_physical_scrub_in_tx(con, "pending session physical scrub")
         con.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
-    con.commit()
-    ok, detail = run_physical_vacuum_and_checkpoint(con)
-    if not ok:
-        set_pending_physical_scrub(con, detail)
-    return ok, detail
+        con.commit()
+    elif con.in_transaction:
+        con.commit()
+    return complete_pending_physical_scrub(con)
 
 
 def session_exists(instance_dir: str | Path, session_id: str) -> bool:
