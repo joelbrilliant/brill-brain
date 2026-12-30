@@ -3,7 +3,8 @@
 Supports: codex, antigravity, t3, cursor, claude, gemini, hermes, grok.
 Safety guarantees:
 - Checks MCP stdio handshake BEFORE writing any harness config; stops if smoke fails.
-- Checks instance ownership before overwriting or removing an existing server entry.
+- Uses structured, exact-scope configuration inspection (no fragile stdout regexes) and fails closed on inspection errors.
+- Validates registered executable, transport, enabled state, and exact args during doctor checks.
 - Backs up existing JSON configs with collision-proof unique suffixes and writes atomically.
 - Uses shlex.quote for all generated undo commands so paths with spaces work cleanly.
 """
@@ -17,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,6 +63,19 @@ class McpEntry:
                 "env": {},
             },
         }
+
+
+@dataclass(frozen=True)
+class RegisteredServer:
+    """Structured inspection result for one harness's exact target scope."""
+
+    state: str  # "owned", "other", "absent", "error"
+    command: str | None = None
+    args: list[str] | None = None
+    transport: str | None = None
+    enabled: bool = True
+    instance: str | None = None
+    detail: str = ""
 
 
 def resolve_command() -> str:
@@ -113,11 +128,33 @@ def _gemini_settings_path() -> Path:
     return Path.home() / ".gemini" / "settings.json"
 
 
+def _codex_config_path() -> Path:
+    base = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+    return base / "config.toml"
+
+
+def _claude_user_config_path() -> Path:
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if cfg_dir:
+        return Path(cfg_dir).expanduser() / ".claude.json"
+    return Path.home() / ".claude.json"
+
+
+def _grok_config_path() -> Path:
+    return Path.home() / ".grok" / "config.toml"
+
+
+def _hermes_config_path() -> Path:
+    base = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
+    return base / "config.yaml"
+
+
 def detect_harnesses() -> list[str]:
     """Detect installed agent harnesses under PATH and Path.home()."""
     home = Path.home()
+    codex_dir = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
     found: list[str] = []
-    if shutil.which("codex") or (home / ".codex").is_dir():
+    if shutil.which("codex") or codex_dir.is_dir():
         found.append("codex")
     if (home / ".gemini" / "antigravity").is_dir() or (home / ".gemini" / "config").is_dir():
         found.append("antigravity")
@@ -129,11 +166,24 @@ def detect_harnesses() -> list[str]:
         found.append("claude")
     if shutil.which("gemini"):
         found.append("gemini")
-    if shutil.which("hermes"):
+    if shutil.which("hermes") or _hermes_config_path().is_file():
         found.append("hermes")
     if shutil.which("grok"):
         found.append("grok")
     return found
+
+
+def _extract_instance_from_args(args) -> str | None:
+    if not isinstance(args, list):
+        return None
+    for i, tok in enumerate(args):
+        if tok == "--instance" and i + 1 < len(args) and isinstance(args[i + 1], str):
+            return str(Path(args[i + 1]).expanduser().resolve())
+        if isinstance(tok, str) and tok.startswith("--instance="):
+            val = tok.split("=", 1)[1]
+            if val:
+                return str(Path(val).expanduser().resolve())
+    return None
 
 
 def _extract_entry_instance(raw_entry) -> str | None:
@@ -143,28 +193,12 @@ def _extract_entry_instance(raw_entry) -> str | None:
     args = raw_entry.get("args")
     if args is None and isinstance(raw_entry.get("transport"), dict):
         args = raw_entry["transport"].get("args")
-    if not isinstance(args, list):
-        return None
-    for i, tok in enumerate(args):
-        if tok == "--instance" and i + 1 < len(args) and isinstance(args[i + 1], str):
-            return str(Path(args[i + 1]).expanduser().resolve())
-    return None
+    return _extract_instance_from_args(args)
 
 
 def _owns_json_entry(raw_entry, instance: Path) -> bool:
     found = _extract_entry_instance(raw_entry)
     return found is not None and found == str(instance.resolve())
-
-
-def _extract_entry_command_args(raw_entry) -> tuple[str | None, list[str] | None]:
-    if not isinstance(raw_entry, dict):
-        return None, None
-    cmd = raw_entry.get("command")
-    args = raw_entry.get("args")
-    if cmd is None and isinstance(raw_entry.get("transport"), dict):
-        cmd = raw_entry["transport"].get("command")
-        args = raw_entry["transport"].get("args")
-    return (cmd if isinstance(cmd, str) else None), (args if isinstance(args, list) else None)
 
 
 def _command_is_executable(cmd: str | None) -> bool:
@@ -176,34 +210,430 @@ def _command_is_executable(cmd: str | None) -> bool:
     return shutil.which(cmd) is not None
 
 
-def _stdout_owns_instance(stdout: str, instance: Path) -> bool:
-    """Exact token/boundary match for `--instance <path>` so `personal` never matches `personal-archive`."""
-    inst_str = str(instance.resolve())
-    # Match `--instance <path>` or `--instance=<path>` or JSON-style `"--instance", "<path>"`
-    # bounded cleanly by whitespace, comma, bracket, quote, or end-of-line.
-    pat = re.compile(
-        rf"""--instance(?:["']?\s*,\s*["']?|\s*=?\s*["']?){re.escape(inst_str)}(?=["']?(?:\s|,|\]|\)|$))"""
-    )
-    if pat.search(stdout):
-        return True
-    # Also handle raw line/token lists where args appear on separate tokens
+def _resolve_executable_path(cmd: str | None) -> str | None:
+    if not cmd:
+        return None
+    p = Path(cmd).expanduser()
+    if "/" in cmd or p.is_absolute():
+        try:
+            return str(p.resolve()) if p.is_file() else None
+        except OSError:
+            return None
+    found = shutil.which(cmd)
+    if not found:
+        return None
     try:
-        tokens = shlex.split(stdout)
-        for i, tok in enumerate(tokens):
-            if tok == "--instance" and i + 1 < len(tokens):
-                if str(Path(tokens[i + 1]).expanduser().resolve()) == inst_str:
-                    return True
-            elif tok.startswith("--instance="):
-                val = tok.split("=", 1)[1]
+        return str(Path(found).resolve())
+    except OSError:
+        return None
+
+
+def _stdout_owns_instance(stdout: str, instance: Path) -> bool:
+    """Exact line/quote-aware `--instance <path>` comparison.
+
+    Never treats spaces or commas inside paths as boundaries, so `personal` never matches
+    `personal-archive`, `personal archive`, or `personal,archive`.
+    """
+    inst_str = str(instance.resolve())
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if "--instance" not in line:
+            continue
+        # Handle JSON-array fragments like `"--instance", "/path/with spaces"`
+        m_json = re.search(r'"--instance"\s*,\s*"((?:[^"\\]|\\.)+)"', line)
+        if m_json:
+            try:
+                val = json.loads(f'"{m_json.group(1)}"')
                 if str(Path(val).expanduser().resolve()) == inst_str:
                     return True
-    except ValueError:
-        pass
+            except ValueError:
+                pass
+            continue
+        # Handle quoted `--instance "/path"` or `--instance '/path'`
+        m_q = re.search(r"""--instance(?:\s+|=)(?:"((?:[^"\\]|\\.)+)"|'([^']+)')(?:\s|$)""", line)
+        if m_q:
+            val = m_q.group(1) if m_q.group(1) is not None else m_q.group(2)
+            if str(Path(val).expanduser().resolve()) == inst_str:
+                return True
+            continue
+        # Handle unquoted `--instance <rest of line>` (preserving spaces and commas in path!)
+        m_eol = re.search(r"--instance(?:\s+|=)(.+)$", line)
+        if m_eol:
+            val = m_eol.group(1).strip()
+            if str(Path(val).expanduser().resolve()) == inst_str:
+                return True
     return False
 
 
-def inspect_json_harnesses(entry: McpEntry) -> list[dict]:
-    """Read back configured JSON harness files for doctor verification (checks JSON, instance, executable command & args)."""
+def _parse_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    if s.startswith('"') and s.endswith('"') and len(s) >= 2:
+        try:
+            val = json.loads(s)
+            return str(val)
+        except ValueError:
+            return s[1:-1]
+    if s.startswith("'") and s.endswith("'") and len(s) >= 2:
+        return s[1:-1].replace("''", "'")
+    # Strip trailing unquoted YAML comment (` # ...`)
+    m = re.search(r"\s+#.*$", s)
+    if m:
+        s = s[: m.start()].rstrip()
+    return s
+
+
+def _parse_yaml_flow_list(raw: str) -> list[str] | None:
+    s = raw.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return None
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+            return parsed
+    except ValueError:
+        pass
+    inner = s[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "'" and not in_dq:
+            if in_sq and i + 1 < len(inner) and inner[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            in_sq = not in_sq
+            cur.append(ch)
+        elif ch == '"' and not in_sq and (i == 0 or inner[i - 1] != "\\"):
+            in_dq = not in_dq
+            cur.append(ch)
+        elif ch == "," and not in_sq and not in_dq:
+            items.append(_parse_yaml_scalar("".join(cur)))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        items.append(_parse_yaml_scalar("".join(cur)))
+    return items
+
+
+def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
+    """Parse the top-level `mcp_servers:` mapping from Hermes config.yaml using stdlib only."""
+    lines = yaml_text.splitlines()
+    servers: dict[str, dict] = {}
+    in_mcp = False
+    srv_indent: int | None = None
+    cur_name: str | None = None
+    cur_srv: dict | None = None
+    in_args_indent: int | None = None
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if not in_mcp:
+            if indent == 0 and re.match(r"^mcp_servers\s*:\s*(?:#.*)?$", stripped):
+                in_mcp = True
+            elif indent == 0 and re.match(r"^mcp_servers\s*:\s*\{\s*\}\s*(?:#.*)?$", stripped):
+                return {}
+            continue
+
+        if indent == 0:
+            break
+
+        if in_args_indent is not None and indent >= in_args_indent and stripped.startswith("- "):
+            if cur_srv is not None and isinstance(cur_srv.get("args"), list):
+                cur_srv["args"].append(_parse_yaml_scalar(stripped[2:]))
+            continue
+        if in_args_indent is not None and indent < in_args_indent:
+            in_args_indent = None
+
+        if srv_indent is None:
+            srv_indent = indent
+
+        if indent == srv_indent and ":" in stripped:
+            key_part, _, val_part = stripped.partition(":")
+            cur_name = _parse_yaml_scalar(key_part)
+            cur_srv = {}
+            servers[cur_name] = cur_srv
+            in_args_indent = None
+            val_clean = val_part.strip()
+            if val_clean and not val_clean.startswith("#") and val_clean != "{}":
+                # Unexpected inline scalar for server block; keep dict empty so caller sees incomplete fields.
+                pass
+            continue
+
+        if cur_srv is not None and indent > srv_indent and ":" in stripped and not stripped.startswith("- "):
+            key_part, _, val_part = stripped.partition(":")
+            k = _parse_yaml_scalar(key_part)
+            v_raw = val_part.strip()
+            if k == "args":
+                if not v_raw or v_raw.startswith("#"):
+                    cur_srv["args"] = []
+                    in_args_indent = indent
+                else:
+                    fl = _parse_yaml_flow_list(v_raw)
+                    cur_srv["args"] = fl if fl is not None else []
+                    in_args_indent = None
+            elif k in ("enabled", "disabled"):
+                vs = _parse_yaml_scalar(v_raw).lower()
+                if vs == "true":
+                    cur_srv[k] = True
+                elif vs == "false":
+                    cur_srv[k] = False
+                else:
+                    cur_srv[k] = vs
+                in_args_indent = None
+            else:
+                cur_srv[k] = _parse_yaml_scalar(v_raw)
+                in_args_indent = None
+    return servers
+
+
+def _build_registered(
+    *,
+    entry: McpEntry,
+    command: str | None,
+    args: list[str] | None,
+    transport: str | None,
+    enabled: bool,
+    detail: str = "",
+) -> RegisteredServer:
+    found_inst = _extract_instance_from_args(args)
+    state = "owned" if (found_inst is not None and found_inst == str(entry.instance.resolve())) else "other"
+    return RegisteredServer(
+        state=state,
+        command=command,
+        args=args,
+        transport=transport,
+        enabled=enabled,
+        instance=found_inst,
+        detail=detail,
+    )
+
+
+def _inspect_json_entry(harness: str, path: Path, entry: McpEntry) -> RegisteredServer:
+    if path.is_symlink():
+        return RegisteredServer(state="error", detail=f"{path} is a symlink")
+    if not path.is_file():
+        return RegisteredServer(state="absent", detail="config file not created yet")
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError) as exc:
+        return RegisteredServer(state="error", detail=f"invalid JSON: {exc}")
+    if not isinstance(data, dict):
+        return RegisteredServer(state="error", detail="config root is not a JSON object")
+    servers = data.get("mcpServers")
+    if servers is None:
+        return RegisteredServer(state="absent", detail=f"mcpServers.{entry.name} absent")
+    if not isinstance(servers, dict):
+        return RegisteredServer(state="error", detail="mcpServers is not a JSON object")
+    if entry.name not in servers:
+        return RegisteredServer(state="absent", detail=f"mcpServers.{entry.name} absent")
+    stored = servers[entry.name]
+    if not isinstance(stored, dict):
+        return RegisteredServer(state="error", detail=f"mcpServers.{entry.name} is not a JSON object")
+
+    if harness == "t3":
+        enabled = stored.get("enabled") is True
+        tr = stored.get("transport")
+        if not isinstance(tr, dict):
+            return RegisteredServer(state="error", detail="T3 entry missing transport object")
+        tr_type = tr.get("type") if isinstance(tr.get("type"), str) else None
+        cmd = tr.get("command") if isinstance(tr.get("command"), str) else None
+        args = tr.get("args") if isinstance(tr.get("args"), list) and all(isinstance(x, str) for x in tr.get("args")) else None
+        return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+
+    enabled = stored.get("disabled") is not True and stored.get("enabled", True) is not False
+    cmd = stored.get("command") if isinstance(stored.get("command"), str) else None
+    args = stored.get("args") if isinstance(stored.get("args"), list) and all(isinstance(x, str) for x in stored.get("args")) else None
+    raw_type = stored.get("type")
+    if isinstance(raw_type, str):
+        tr_type = raw_type
+    elif (stored.get("url") or stored.get("serverUrl")) and not cmd:
+        tr_type = "http"
+    else:
+        tr_type = "stdio"
+    return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+
+
+def _inspect_toml_server(path: Path, entry: McpEntry) -> RegisteredServer:
+    """Inspect `[mcp_servers.<name>]` from Codex or Grok TOML config strictly."""
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return RegisteredServer(state="error", detail=f"invalid TOML in {path}: {exc}")
+    servers = data.get("mcp_servers")
+    if servers is None:
+        return RegisteredServer(state="absent", detail=f"{entry.name} absent from {path}")
+    if not isinstance(servers, dict):
+        return RegisteredServer(state="error", detail=f"mcp_servers in {path} is not a table")
+    if entry.name not in servers:
+        return RegisteredServer(state="absent", detail=f"{entry.name} absent from {path}")
+    srv = servers[entry.name]
+    if not isinstance(srv, dict):
+        return RegisteredServer(state="error", detail=f"mcp_servers.{entry.name} is not a table")
+    enabled_raw = srv.get("enabled", True)
+    enabled = enabled_raw is True and srv.get("disabled") is not True
+    cmd = srv.get("command") if isinstance(srv.get("command"), str) else None
+    raw_args = srv.get("args")
+    args = list(raw_args) if isinstance(raw_args, list) and all(isinstance(x, str) for x in raw_args) else None
+    tr_type = "http" if (srv.get("url") and not cmd) else (srv.get("type") if isinstance(srv.get("type"), str) else "stdio")
+    return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+
+
+def _inspect_cli_registration(harness: str, exe: str | None, entry: McpEntry) -> RegisteredServer:
+    """Inspect exact target-scope registration for CLI-managed harnesses (fails closed on errors)."""
+    if harness == "gemini":
+        return _inspect_json_entry("gemini", _gemini_settings_path(), entry)
+
+    if harness == "claude":
+        # User scope (`--scope user`) lives strictly in ~/.claude.json top-level mcpServers.
+        return _inspect_json_entry("claude", _claude_user_config_path(), entry)
+
+    if harness == "hermes":
+        hpath = _hermes_config_path()
+        if not hpath.is_file():
+            return RegisteredServer(state="absent", detail=f"{hpath} not found")
+        try:
+            servers = _parse_hermes_mcp_servers(hpath.read_text(encoding="utf-8"))
+        except OSError as exc:
+            return RegisteredServer(state="error", detail=f"cannot read {hpath}: {exc}")
+        srv = servers.get(entry.name)
+        if srv is None:
+            return RegisteredServer(state="absent", detail=f"{entry.name} absent from {hpath}")
+        enabled = srv.get("disabled") is not True and srv.get("enabled", True) is not False
+        cmd = srv.get("command") if isinstance(srv.get("command"), str) else None
+        raw_args = srv.get("args")
+        args = list(raw_args) if isinstance(raw_args, list) and all(isinstance(x, str) for x in raw_args) else None
+        tr_type = "http" if (srv.get("url") and not cmd) else "stdio"
+        return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+
+    if harness == "codex":
+        cpath = _codex_config_path()
+        if cpath.is_file():
+            from_file = _inspect_toml_server(cpath, entry)
+            if from_file.state != "absent":
+                return from_file
+        if not exe:
+            return RegisteredServer(state="absent", detail="codex config absent")
+        res = _run_cmd([exe, "mcp", "get", entry.name, "--json"])
+        if res.returncode == 0:
+            try:
+                data = json.loads(res.stdout)
+            except ValueError as exc:
+                return RegisteredServer(state="error", detail=f"codex mcp get returned non-JSON: {exc}")
+            if not isinstance(data, dict):
+                return RegisteredServer(state="error", detail="codex mcp get JSON is not an object")
+            enabled = data.get("enabled", True) is True
+            tr = data.get("transport") if isinstance(data.get("transport"), dict) else {}
+            tr_type = tr.get("type") if isinstance(tr.get("type"), str) else None
+            cmd = tr.get("command") if isinstance(tr.get("command"), str) else None
+            raw_args = tr.get("args")
+            args = list(raw_args) if isinstance(raw_args, list) and all(isinstance(x, str) for x in raw_args) else None
+            return _build_registered(entry=entry, command=cmd, args=args, transport=tr_type, enabled=enabled)
+        err = (res.stderr + "\n" + res.stdout).strip()
+        if re.search(r"\bno mcp server named\b", err, re.IGNORECASE) and not re.search(
+            r"\b(?:unknown option|unrecognized|configuration file|invalid|parse error)\b", err, re.IGNORECASE
+        ):
+            return RegisteredServer(state="absent", detail=f"{entry.name} not registered in codex")
+        return RegisteredServer(state="error", detail=f"codex inspection failed: {err[:160]}")
+
+    if harness == "grok":
+        gpath = _grok_config_path()
+        if gpath.is_file():
+            return _inspect_toml_server(gpath, entry)
+        if not exe:
+            return RegisteredServer(state="absent", detail="grok config absent")
+        res = _run_cmd([exe, "mcp", "doctor", entry.name, "--json"])
+        if res.returncode == 0:
+            try:
+                data = json.loads(res.stdout)
+            except ValueError as exc:
+                return RegisteredServer(state="error", detail=f"grok mcp doctor returned non-JSON: {exc}")
+            if not isinstance(data, dict):
+                return RegisteredServer(state="error", detail="grok mcp doctor JSON is not an object")
+            # Confirm whether user-scoped ~/.grok/config.toml holds the server (doctor aggregates other tools too).
+            sources = data.get("sources")
+            if isinstance(sources, list):
+                grok_src = [s for s in sources if isinstance(s, dict) and ".grok/config.toml" in str(s.get("path") or "")]
+                if grok_src and (grok_src[0].get("status") or {}).get("server_count") == 0:
+                    return RegisteredServer(state="absent", detail="not in ~/.grok/config.toml")
+            return RegisteredServer(state="error", detail="grok user config missing; cannot verify ownership safely")
+        err = (res.stderr + "\n" + res.stdout).strip()
+        if re.search(r"\b(?:no mcp server|server .* not found|no server named)\b", err, re.IGNORECASE) and not re.search(
+            r"\b(?:file not found|unknown option|unrecognized|invalid|parse error|config)\b", err, re.IGNORECASE
+        ):
+            return RegisteredServer(state="absent", detail=f"{entry.name} not registered in grok")
+        return RegisteredServer(state="error", detail=f"grok inspection failed: {err[:160]}")
+
+    return RegisteredServer(state="error", detail=f"unsupported harness {harness!r}")
+
+
+def _validate_registered_server(
+    harness: str,
+    reg: RegisteredServer,
+    entry: McpEntry,
+    *,
+    path: Path | None = None,
+    smoke_cache: dict[tuple[str, tuple[str, ...]], dict] | None = None,
+) -> dict:
+    """Validate ownership, enabled state, stdio transport, exact args, and real MCP handshake of the registered command."""
+    base = {"harness": harness, **({"path": str(path)} if path else {})}
+    if reg.state == "absent":
+        return {**base, "status": "missing", "detail": reg.detail or f"{entry.name} not registered"}
+    if reg.state == "error":
+        return {**base, "status": "broken", "detail": reg.detail or "failed to inspect config"}
+    if reg.state == "other":
+        return {**base, "status": "mismatch", "detail": f"points to different instance ({reg.instance})"}
+
+    if not reg.enabled:
+        return {**base, "status": "broken", "detail": f"{entry.name} is disabled in {harness}"}
+    if reg.transport not in (None, "stdio"):
+        return {**base, "status": "broken", "detail": f"unexpected transport {reg.transport!r} (expected 'stdio')"}
+    expected_args = ["serve", "--instance", str(entry.instance.resolve())]
+    if reg.args != expected_args:
+        return {**base, "status": "broken", "detail": f"configured args {reg.args!r} do not match expected {expected_args!r}"}
+    if not _command_is_executable(reg.command):
+        return {**base, "status": "broken", "detail": f"configured command is missing or not executable ({reg.command!r})"}
+
+    # Verify the ACTUAL registered executable speaks brill-brain MCP stdio (catches /usr/bin/false and symlinks!).
+    resolved_cmd = _resolve_executable_path(reg.command)
+    if not resolved_cmd:
+        return {**base, "status": "broken", "detail": f"cannot resolve executable {reg.command!r}"}
+    cache = smoke_cache if smoke_cache is not None else {}
+    cache_key = (resolved_cmd, tuple(expected_args))
+    smoke_res = cache.get(cache_key)
+    if smoke_res is None:
+        smoke_res = smoke_test_mcp(
+            McpEntry(name=entry.name, command=resolved_cmd, args=tuple(expected_args), instance=entry.instance)
+        )
+        cache[cache_key] = smoke_res
+    if not smoke_res.get("ok"):
+        return {
+            **base,
+            "status": "broken",
+            "detail": f"registered command failed MCP stdio handshake ({smoke_res.get('error', 'handshake failed')})",
+        }
+    return {**base, "status": "configured", "detail": f"{entry.name} verified (enabled, stdio, command + instance)"}
+
+
+def inspect_json_harnesses(
+    entry: McpEntry,
+    *,
+    smoke_cache: dict[tuple[str, tuple[str, ...]], dict] | None = None,
+) -> list[dict]:
+    """Read back configured JSON harness files for doctor verification."""
     checks: list[dict] = []
     home = Path.home()
     candidates = [
@@ -212,73 +642,40 @@ def inspect_json_harnesses(entry: McpEntry) -> list[dict]:
         ("cursor", (home / ".cursor").is_dir(), _cursor_mcp_path()),
         ("gemini", bool(shutil.which("gemini")), _gemini_settings_path()),
     ]
-    expected_args = ["serve", "--instance", str(entry.instance.resolve())]
+    cache = smoke_cache if smoke_cache is not None else {}
     for harness, installed, path in candidates:
         if not installed:
             continue
-        if not path.is_file():
-            checks.append({"harness": harness, "status": "missing", "path": str(path), "detail": "config file not created yet"})
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            checks.append({"harness": harness, "status": "broken", "path": str(path), "detail": f"invalid JSON: {exc}"})
-            continue
-        servers = data.get("mcpServers") if isinstance(data, dict) else None
-        if not isinstance(servers, dict) or entry.name not in servers:
-            checks.append({"harness": harness, "status": "missing", "path": str(path), "detail": f"mcpServers.{entry.name} absent"})
-            continue
-        stored = servers[entry.name]
-        if not _owns_json_entry(stored, entry.instance):
-            checks.append({
-                "harness": harness,
-                "status": "mismatch",
-                "path": str(path),
-                "detail": f"points to different instance ({_extract_entry_instance(stored)})",
-            })
-            continue
-        cmd, args = _extract_entry_command_args(stored)
-        if not _command_is_executable(cmd):
-            checks.append({
-                "harness": harness,
-                "status": "broken",
-                "path": str(path),
-                "detail": f"configured command is missing or not executable ({cmd!r})",
-            })
-            continue
-        if args != expected_args:
-            checks.append({
-                "harness": harness,
-                "status": "broken",
-                "path": str(path),
-                "detail": f"configured args {args!r} do not match expected {expected_args!r}",
-            })
-            continue
-        checks.append({"harness": harness, "status": "configured", "path": str(path), "detail": f"mcpServers.{entry.name} verified (command + instance)"})
+        reg = _inspect_json_entry(harness, path, entry)
+        checks.append(_validate_registered_server(harness, reg, entry, path=path, smoke_cache=cache))
     return checks
 
 
-def inspect_cli_harnesses(entry: McpEntry) -> list[dict]:
+def inspect_cli_harnesses(
+    entry: McpEntry,
+    *,
+    smoke_cache: dict[tuple[str, tuple[str, ...]], dict] | None = None,
+) -> list[dict]:
     """Inspect CLI-managed harnesses (codex, claude, hermes, grok) honestly for doctor."""
     checks: list[dict] = []
     home = Path.home()
+    cache = smoke_cache if smoke_cache is not None else {}
+    dir_map = {
+        "codex": Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser(),
+        "claude": Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser(),
+        "hermes": Path(os.environ.get("HERMES_HOME") or (home / ".hermes")).expanduser(),
+        "grok": home / ".grok",
+    }
     for harness in ("codex", "claude", "hermes", "grok"):
         exe = shutil.which(harness)
-        dir_exists = (home / f".{harness}").is_dir()
+        dir_exists = dir_map[harness].is_dir()
         if not exe and not dir_exists:
             continue
-        if not exe:
-            checks.append({"harness": harness, "status": "unchecked", "detail": f"~/.{harness} exists but `{harness}` CLI not on PATH"})
+        reg = _inspect_cli_registration(harness, exe, entry)
+        if reg.state == "absent" and not exe:
+            checks.append({"harness": harness, "status": "unchecked", "detail": f"{dir_map[harness]} exists but `{harness}` CLI not on PATH"})
             continue
-        state = _cli_entry_state(harness, exe, entry)
-        if state == "owned":
-            checks.append({"harness": harness, "status": "configured", "detail": f"{entry.name} registered for this instance"})
-        elif state == "other":
-            checks.append({"harness": harness, "status": "mismatch", "detail": f"{entry.name} points to a different brain instance"})
-        elif state == "absent":
-            checks.append({"harness": harness, "status": "missing", "detail": f"{entry.name} not registered in {harness}"})
-        else:
-            checks.append({"harness": harness, "status": "unchecked", "detail": f"could not inspect {harness} MCP config"})
+        checks.append(_validate_registered_server(harness, reg, entry, smoke_cache=cache))
     return checks
 
 
@@ -357,6 +754,144 @@ def _run_cmd(argv: list[str]) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(argv, 127, "", f"{type(exc).__name__}: {exc}")
 
 
+def _hermes_server_block(entry: McpEntry, indent: str = "  ") -> list[str]:
+    """Render one JSON-safe YAML server block inside Hermes `mcp_servers:`."""
+    key_yaml = json.dumps(entry.name) if re.search(r"[^A-Za-z0-9_-]", entry.name) else entry.name
+    sub = indent + "  "
+    item = sub + "  "
+    lines = [
+        f"{indent}{key_yaml}:",
+        f"{sub}command: {json.dumps(entry.command)}",
+        f"{sub}args:",
+        *(f"{item}- {json.dumps(a)}" for a in entry.args),
+        f"{sub}enabled: true",
+    ]
+    return lines
+
+
+def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bool) -> dict:
+    """Safely add, update, or remove one owned server in Hermes config.yaml without touching other sections."""
+    if path.is_symlink():
+        return {"action": "incomplete", "path": str(path), "message": f"{path} is a symlink; edit target manually"}
+
+    reg = _inspect_cli_registration("hermes", None, entry)
+    if reg.state == "error":
+        return {"action": "incomplete", "path": str(path), "message": f"cannot inspect {path}: {reg.detail}"}
+
+    if remove:
+        if reg.state == "absent":
+            return {"action": "unchanged", "path": str(path), "message": "not configured"}
+        if reg.state == "other":
+            return {
+                "action": "unchanged",
+                "path": str(path),
+                "message": f"kept existing {entry.name} in {path} (belongs to different instance {reg.instance})",
+            }
+        change_desc = f"remove mcp_servers.{entry.name} from {path}"
+    else:
+        if reg.state == "other":
+            return {
+                "action": "conflict",
+                "path": str(path),
+                "message": f"refused to overwrite mcp_servers.{entry.name} in {path} belonging to different instance ({reg.instance}); use a distinct --name",
+            }
+        if (
+            reg.state == "owned"
+            and reg.enabled
+            and reg.args == list(entry.args)
+            and _resolve_executable_path(reg.command) == _resolve_executable_path(entry.command)
+        ):
+            return {"action": "unchanged", "path": str(path), "message": "already configured"}
+        change_desc = f"set mcp_servers.{entry.name} in {path}"
+
+    if dry_run:
+        return {"action": "planned", "path": str(path), "message": change_desc}
+
+    existing_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    lines = existing_text.splitlines()
+
+    # Locate top-level `mcp_servers:` block bounds [mcp_start, mcp_end)
+    mcp_start: int | None = None
+    mcp_inline_empty = False
+    mcp_end: int = len(lines)
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        ind = len(raw) - len(raw.lstrip(" "))
+        if mcp_start is None:
+            if ind == 0 and re.match(r"^mcp_servers\s*:\s*(?:#.*)?$", s):
+                mcp_start = i
+            elif ind == 0 and re.match(r"^mcp_servers\s*:\s*\{\s*\}\s*(?:#.*)?$", s):
+                mcp_start = i
+                mcp_inline_empty = True
+                mcp_end = i + 1
+                break
+        elif ind == 0:
+            mcp_end = i
+            break
+
+    # Remove any existing owned entry sub-block inside [mcp_start + 1, mcp_end)
+    if mcp_start is not None and not mcp_inline_empty:
+        body = lines[mcp_start + 1 : mcp_end]
+        srv_indent: int | None = None
+        for b in body:
+            bs = b.strip()
+            if bs and not bs.startswith("#"):
+                srv_indent = len(b) - len(b.lstrip(" "))
+                break
+        new_body: list[str] = []
+        skipping = False
+        for b in body:
+            bs = b.strip()
+            bind = len(b) - len(b.lstrip(" "))
+            if bs and not bs.startswith("#") and srv_indent is not None and bind == srv_indent and ":" in bs:
+                key_part, _, _ = bs.partition(":")
+                skipping = _parse_yaml_scalar(key_part) == entry.name
+            if not skipping:
+                new_body.append(b)
+        ind_str = " " * (srv_indent if srv_indent is not None else 2)
+        if not remove:
+            new_body.extend(_hermes_server_block(entry, indent=ind_str))
+        has_children = any(b.strip() and not b.strip().startswith("#") for b in new_body)
+        if remove and not has_children:
+            new_lines = lines[:mcp_start] + ["mcp_servers: {}"] + lines[mcp_end:]
+        else:
+            new_lines = lines[: mcp_start + 1] + new_body + lines[mcp_end:]
+    elif mcp_start is not None and mcp_inline_empty:
+        if remove:
+            new_lines = lines
+        else:
+            new_lines = lines[:mcp_start] + ["mcp_servers:", *_hermes_server_block(entry)] + lines[mcp_end:]
+    else:
+        if remove:
+            new_lines = lines
+        else:
+            prefix = [*lines, ""] if lines and lines[-1].strip() else list(lines)
+            new_lines = [*prefix, "mcp_servers:", *_hermes_server_block(entry)]
+
+    rendered = "\n".join(new_lines).rstrip("\n") + "\n"
+    # Validate round-trip parse BEFORE touching disk!
+    parsed = _parse_hermes_mcp_servers(rendered)
+    if remove:
+        if entry.name in parsed:
+            return {"action": "incomplete", "path": str(path), "message": f"failed to remove {entry.name} cleanly from {path}"}
+    else:
+        got = parsed.get(entry.name)
+        if not (isinstance(got, dict) and got.get("command") == entry.command and got.get("args") == list(entry.args)):
+            return {"action": "incomplete", "path": str(path), "message": f"rendered {path} failed round-trip verification"}
+
+    if path.exists():
+        stamp = utc_now().replace(":", "").replace("-", "")
+        backup = path.with_name(f"{path.name}.brill-brain-bak-{stamp}-{secrets.token_hex(3)}")
+        shutil.copy2(path, backup)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp")
+    tmp.write_text(rendered, encoding="utf-8")
+    os.replace(tmp, path)
+    return {"action": "removed" if remove else "written", "path": str(path), "message": change_desc}
+
+
 def _merge_json_server(
     path: Path,
     entry: McpEntry,
@@ -425,36 +960,7 @@ def _merge_json_server(
 
 def _cli_entry_state(harness: str, exe: str, entry: McpEntry) -> str:
     """Return 'owned', 'other', 'absent', or 'error' for a CLI-managed harness."""
-    if harness == "gemini":
-        gpath = _gemini_settings_path()
-        if not gpath.is_file():
-            return "absent"
-        try:
-            data = json.loads(gpath.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return "error"
-        servers = data.get("mcpServers") if isinstance(data, dict) else None
-        if not isinstance(servers, dict) or entry.name not in servers:
-            return "absent"
-        return "owned" if _owns_json_entry(servers[entry.name], entry.instance) else "other"
-
-    if harness == "grok":
-        res = _run_cmd([exe, "mcp", "doctor", entry.name, "--json"])
-        if res.returncode != 0:
-            err = (res.stderr + res.stdout).lower()
-            return "absent" if ("not found" in err or "unknown" in err or "no server" in err) else "error"
-        if entry.name not in res.stdout:
-            return "absent"
-        return "owned" if _stdout_owns_instance(res.stdout, entry.instance) else "other"
-
-    probe = [exe, "mcp", "get", entry.name] if harness in ("claude", "codex") else [exe, "mcp", "list"]
-    res = _run_cmd(probe)
-    if res.returncode != 0:
-        err = (res.stderr + res.stdout).lower()
-        return "absent" if ("not found" in err or "no mcp server" in err or "does not exist" in err) else "error"
-    if entry.name not in res.stdout:
-        return "absent"
-    return "owned" if _stdout_owns_instance(res.stdout, entry.instance) else "other"
+    return _inspect_cli_registration(harness, exe, entry).state
 
 
 def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) -> dict:
@@ -471,30 +977,25 @@ def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) 
         "claude": (
             ["mcp", "add", "--transport", "stdio", "--scope", "user", entry.name, "--", entry.command, *entry.args],
             ["mcp", "remove", "--scope", "user", entry.name],
-            ["mcp", "get", entry.name],
         ),
         "codex": (
             ["mcp", "add", entry.name, "--", entry.command, *entry.args],
             ["mcp", "remove", entry.name],
-            ["mcp", "list"],
         ),
         "gemini": (
             ["mcp", "add", "-s", "user", entry.name, entry.command, "--", *entry.args],
             ["mcp", "remove", "-s", "user", entry.name],
-            None,
         ),
         "grok": (
             ["mcp", "add", "-s", "user", entry.name, entry.command, "--", *entry.args],
             ["mcp", "remove", "-s", "user", entry.name],
-            ["mcp", "doctor", entry.name, "--json"],
         ),
         "hermes": (
             ["mcp", "add", entry.name, "--command", entry.command, "--args", *entry.args],
             ["mcp", "remove", entry.name],
-            ["mcp", "list"],
         ),
     }
-    add_args, rm_args, check_args = plans[harness]
+    add_args, rm_args = plans[harness]
     if dry_run:
         cmd_preview = " ".join(shlex.quote(a) for a in (rm_args if remove else add_args))
         return {
@@ -504,15 +1005,19 @@ def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) 
             "message": f"would run `{harness} {cmd_preview}`",
         }
 
-    state = _cli_entry_state(harness, exe, entry)
+    reg = _inspect_cli_registration(harness, exe, entry)
+    state = reg.state
+
+    # H2: Fail closed on inspection errors for BOTH add and remove!
+    if state == "error":
+        return {
+            "harness": harness,
+            "status": "failed",
+            "method": "cli",
+            "message": f"could not inspect {harness} MCP config safely ({reg.detail}); aborting without modifying config",
+        }
+
     if remove:
-        if state == "error":
-            return {
-                "harness": harness,
-                "status": "failed",
-                "method": "cli",
-                "message": f"could not inspect {harness} MCP config before removal; aborting removal safely",
-            }
         if state == "absent":
             return {"harness": harness, "status": "unchanged", "method": "cli", "message": "not configured"}
         if state == "other":
@@ -520,10 +1025,18 @@ def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) 
                 "harness": harness,
                 "status": "unchanged",
                 "method": "cli",
-                "message": f"kept existing {entry.name} in {harness} (belongs to different brain instance)",
+                "message": f"kept existing {entry.name} in {harness} (belongs to different brain instance {reg.instance})",
             }
         done = _run_cmd([exe, *rm_args])
         if done.returncode == 0:
+            after = _inspect_cli_registration(harness, exe, entry)
+            if after.state == "owned":
+                return {
+                    "harness": harness,
+                    "status": "failed",
+                    "method": "cli",
+                    "message": f"{harness} mcp remove exited 0 but {entry.name} is still registered",
+                }
             return {"harness": harness, "status": "removed", "method": "cli", "message": f"removed from {harness}"}
         return {
             "harness": harness,
@@ -537,7 +1050,7 @@ def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) 
             "harness": harness,
             "status": "conflict",
             "method": "cli",
-            "message": f"refused to overwrite {entry.name} in {harness} belonging to a different brain instance; use a distinct --name",
+            "message": f"refused to overwrite {entry.name} in {harness} belonging to a different brain instance ({reg.instance}); use a distinct --name",
         }
     if state == "owned":
         _run_cmd([exe, *rm_args])
@@ -553,30 +1066,22 @@ def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) 
             "snippet": entry.std_snippet(),
         }
 
-    if harness == "gemini":
-        gpath = _gemini_settings_path()
-        try:
-            stored = json.loads(gpath.read_text(encoding="utf-8"))["mcpServers"][entry.name]
-        except (OSError, ValueError, KeyError, TypeError):
-            stored = None
-        if not (isinstance(stored, dict) and stored.get("command") == entry.command and stored.get("args") == list(entry.args)):
-            return {
-                "harness": harness,
-                "status": "incomplete",
-                "method": "print",
-                "message": "gemini stored unexpected args; verify ~/.gemini/settings.json manually",
-                "snippet": entry.std_snippet(),
-            }
-    elif check_args is not None:
-        listed = _run_cmd([exe, *check_args])
-        if listed.returncode != 0 or entry.name not in listed.stdout:
-            return {
-                "harness": harness,
-                "status": "incomplete",
-                "method": "print",
-                "message": f"{harness} did not report {entry.name} after add; add manually",
-                "snippet": entry.std_snippet(),
-            }
+    # Verify post-add registration via exact structured inspection
+    after = _inspect_cli_registration(harness, exe, entry)
+    expected_args = list(entry.args)
+    if (
+        after.state != "owned"
+        or after.args != expected_args
+        or _resolve_executable_path(after.command) != _resolve_executable_path(entry.command)
+        or not after.enabled
+    ):
+        return {
+            "harness": harness,
+            "status": "incomplete",
+            "method": "print",
+            "message": f"{harness} registration check failed after add (state={after.state}, detail={after.detail}); verify manually",
+            "snippet": entry.std_snippet(),
+        }
     return {"harness": harness, "status": "restart_required", "method": "cli", "message": f"configured in {harness}; restart {harness} to load MCP server"}
 
 
@@ -608,6 +1113,10 @@ def connect_harness(
             dry_run=dry_run,
         )
         return {"harness": h, "status": _map_json_status(res["action"], remove=remove), "method": "json", "path": res["path"], "message": res["message"]}
+
+    if h == "hermes":
+        res = _merge_hermes_yaml(_hermes_config_path(), entry, remove=remove, dry_run=dry_run)
+        return {"harness": h, "status": _map_json_status(res["action"], remove=remove), "method": "yaml", "path": res["path"], "message": res["message"]}
 
     return _connect_cli(h, entry, remove=remove, dry_run=dry_run)
 

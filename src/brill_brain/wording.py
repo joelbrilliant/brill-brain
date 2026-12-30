@@ -33,6 +33,14 @@ maybe perhaps else instead ever never always again back around between because w
 thing things way ways kind sort whole able sure right correct best better good great nice
 """)
 
+FAINT = _word_set(
+    "latest current currently now today tonight still status update updates new newest recent recently soon yet already last next moment"
+)
+RECENT = re.compile(
+    r"\b(?:latest|current(?:ly)?|now(?:adays)?|today|tonight|still|recent(?:ly)?|newest|most recent|so far|this (?:week|month|morning|afternoon)|updates?|these days)\b",
+    re.I,
+)
+
 _FAMILIES = """
 approve approved approves approving approval approvals | authorise authorised authorize authorized authorisation authorization
 decide decided decides deciding decision decisions | deploy deployed deploys deploying deployment deployments
@@ -76,7 +84,7 @@ approval signoff sign_off green_light authorisation go_ahead | permission consen
 car vehicle automobile | van truck lorry | bike bicycle cycle | flat apartment unit | house home | rent lease tenancy | landlord letting_agent
 doctor gp physician | dentist dental orthodontist | vet veterinarian | hospital clinic | medicine medication prescription drug tablet | jab vaccine vaccination injection
 allergy allergic intolerance | child kid son daughter children kids | parent mum dad mother father mom | wife husband spouse | baby infant newborn
-photo picture image photograph | document doc file paper paperwork | email mail | letter correspondence | spreadsheet workbook excel_sheet | presentation slides slide_deck slideshow
+photo picture image photograph | document doc file paper paperwork | email mail | letter correspondence | spreadsheet workbook excel_sheet | presentation slides slide_deck slideshow deck
 warehouse depot distribution_centre | shipment delivery parcel package consignment | factory plant | shop store outlet | office workplace
 training course workshop | hotel accommodation lodging | flight plane | train rail | taxi cab | airport terminal | passport travel_document
 insurance cover policy_cover | electricity power | water plumbing | heating boiler radiator | air_conditioning aircon cooling | coffee espresso | tea brew
@@ -87,7 +95,7 @@ size dimensions measurement | speed performance pace | goal objective purpose ai
 weekend saturday sunday | evening night | fortnight two_weeks | quarter quarterly | annual yearly | monthly every_month | weekly every_week | daily every_day
 noise loud noisy | cold chilly | hot warm | cheap inexpensive low_cost | expensive costly pricey | fast quick rapid | slow sluggish | broken faulty damaged | empty vacant unoccupied
 start begin commence kick_off kickoff | finish end complete conclude | stop halt cease | delay postpone defer push_back | bring_forward expedite | cancel call_off scrap
-fix repair mend resolve | replace swap substitute | move relocate relocation | remove delete erase | join merge combine | split divide separate | check verify inspect review
+fix repair mend resolve | replace swap substitute | move relocate relocation | remove delete erase | keep retain retention store preserve | join merge combine | split divide separate | check verify inspect review
 buy purchase order procure | sell resale | borrow loan | lend loan_out | return send_back give_back | choose select pick opt | reject decline refuse turn_down
 address location whereabouts | entrance door entry way_in | key fob keycard access_card badge | alarm siren | guard security_guard | reception front_desk receptionist
 summary recap overview digest | report write_up writeup | minutes meeting_notes | feedback comments response | complaint grievance | survey questionnaire poll | newsletter bulletin
@@ -96,7 +104,7 @@ risk hazard threat | breach leak compromise | vulnerability weakness security_ho
 """
 
 _COMPOUNDS = """
-go_live set_up log_in log_on log_out sign_up sign_off sign_in sign_out check_in check_out kick_off follow_up roll_out hand_over stand_up catch_up break_down
+go_live set_up log_in log_on log_out sign_up sign_off sign_in sign_out check_in check_out kick_off follow_up roll_out hand_over stand_up catch_up break_down on_call
 time_sheet time_line data_centre data_center data_base e_mail wi_fi on_boarding off_boarding web_site web_page web_cam work_flow work_shop work_place road_map white_board
 head_count pay_roll pay_slip down_time up_time over_time life_cycle end_point fire_wall key_board lap_top note_book head_set head_phones smart_phone voice_mail play_book run_book
 hot_fix back_up back_log clean_up start_up shut_down look_up pop_up pick_up drop_off cut_off cut_over fall_back fail_over roll_back hand_book spread_sheet white_paper
@@ -106,6 +114,40 @@ store_room show_room board_room meeting_room boiler_room class_room note_pad pos
 week_end mid_day mid_week birth_day air_port sea_port rail_way high_way foot_path stair_case door_bell key_card name_tag dress_code lunch_time night_shift day_care child_care
 health_care skin_care sick_leave drive_way sun_screen sun_glasses tooth_brush dish_washer micro_wave tea_pot cook_book pay_day buy_out lay_out sell_out hand_out
 """
+
+_NICKNAMES = """
+elizabeth liz lizzie beth betty eliza libby | robert rob bob bobby robbie | william will bill billy liam | richard rick dick rich richie
+james jim jimmy jamie | michael mike mick mikey | katherine kate katie kathy kat | catherine cathy cat kate katie | kathryn kate katie kathy | thomas tom tommy
+anthony tony | steven steve | stephen steve | david dave davey | daniel dan danny | samuel sam sammy | samantha sam sammie
+alexander alex xander sasha | alexandra alex lexi sasha sandra | nicholas nick nicky | christopher chris topher | christina chris tina christie | christine chris tina
+matthew matt | joseph joe joey | benjamin ben benji | andrew andy drew | edward ed eddie ted ned | gregory greg | jennifer jen jenny
+jessica jess jessie | margaret maggie meg peggy marge | susan sue suzie | victoria vicky tori | abigail abby gail | eleanor ellie nell nora
+frederick fred freddie | gabriel gabe | henry harry hank | john jack johnny jon | jonathan jon jonny | jacob jake | jeffrey jeff | joshua josh
+lawrence larry laurie | leonard len leo lenny | maximilian max | maxwell max | nathaniel nate nat nathan | patrick pat paddy | patricia pat trish patty tricia
+peter pete | raymond ray | ronald ron ronnie | theodore theo ted teddy | timothy tim timmy | walter walt | zachary zach zack
+cynthia cindy | deborah deb debbie | barbara barb babs | angela angie | rebecca becky bec becca | dorothy dot dottie | gwendolyn gwen
+joanne jo | josephine jo josie | kimberly kim | amanda mandy | melissa mel missy | melanie mel | natalie nat | pamela pam | penelope penny
+sandra sandy | stephanie steph | theresa tess terry | valerie val | vivian viv | charles charlie chuck | charlotte charlie lottie
+francis frank | francesca fran frankie | isabella izzy bella | madeleine maddie | oliver ollie | olivia liv livvy | philip phil | rafael raf rafa
+geoffrey geoff | douglas doug | donald don donnie | gerald gerry jerry | harold hal harry | vincent vince vinny | arthur art artie | albert al bert | alfred alf alfie fred
+caroline carrie caro | jacqueline jackie | judith judy | lucille lucy | marjorie marge | priscilla cilla | rosemary rose rosie | winifred winnie | yvonne vonnie
+"""
+
+_ALSO_WORDS = _word_set("""
+will bill mark may april june august grace hope faith joy art rob pat drew dot ray jack penny sandy max rich nick gene guy miles chase
+hunter mason carter cooper baker frank grant dean earl duke rose ivy lily daisy violet ruby amber jade pearl crystal olive iris heather
+holly basil sage robin jay martin cat kit bob dick peg sue van al lee long young king page stone wood hill brook banks field rivers day
+summer autumn winter wren sky star angel christian jordan israel chance rusty ed ned ted jo sam bishop price cross marsh lane bond power
+victor don hank harry jerry gail carol bell cook ford fox green brown black white gray grey gold silver walker porter parker turner
+taylor smith potter weaver shepherd archer fisher gardener major noble sharp short small little rice bean berry forest glen dale cliff
+reed rush storm snow frost rain bird crane drake falcon finch swan wolf lamb pace church temple abbey tower gates wall street park
+castle bridge
+""")
+
+COMMON_ACRONYMS = _word_set("""
+us uk eu un ai it hr pr qa tv pc ok am pm id ui ux ceo cto cfo coo ciso cio cpo vp svp evp md faq pdf api url gps dna usa nasa bbc fbi cia imf who nhs
+gst vat gdp kpi okr roi sla rfp rfi nda po eta fyi asap diy vip atm suv led lcd usb cpu gpu ram ssd ios sms mms dvd cd dj mc mr mrs ms dr st
+""")
 
 
 def _groups(table: str) -> list[tuple[str, ...]]:
@@ -126,6 +168,11 @@ _SYNONYM_OF: dict[str, tuple[str, ...]] = {}
 for _group in _groups(_SYNONYMS):
     for _one in _group:
         _SYNONYM_OF[_one] = tuple(dict.fromkeys((*_SYNONYM_OF.get(_one, ()), *(o for o in _group if o != _one))))
+
+_NICKNAME_OF: dict[str, tuple[str, ...]] = {}
+for _group in _groups(_NICKNAMES):
+    for _one in _group:
+        _NICKNAME_OF[_one] = tuple(dict.fromkeys((*_NICKNAME_OF.get(_one, ()), *(o for o in _group if o != _one))))
 
 _APART: dict[str, str] = {item.replace(" ", ""): item for group in _groups(_COMPOUNDS) for item in group}
 _LONGEST = max(term.count(" ") for term in (*_SYNONYM_OF, *_APART.values())) + 1
@@ -268,9 +315,9 @@ def forms(word: str) -> tuple[str, ...]:
             else:
                 stem = base + base[-1] if _doubles(base) else base
                 out += [base + ("es" if base.endswith(("s", "x", "z", "ch", "sh")) else "s"), stem + "ed", stem + "ing"]
-    out += [other for form in tuple(out[:4]) for other in _spellings(form)]
+    out += [other for form in tuple(out) for other in _spellings(form)]
     out += [apart for form in tuple(out) if form != word and (apart := _APART.get(form))]
-    return tuple(dict.fromkeys(form for form in out if len(form) >= 2))[:12]
+    return tuple(dict.fromkeys(form for form in out if len(form) >= 2))[:14]
 
 
 @lru_cache(maxsize=8192)
@@ -304,31 +351,64 @@ def runs(found: list[Token], at: int) -> tuple[int, str] | None:
     return None
 
 
+def nicknames(word: str, *, capitalized: bool = False) -> tuple[str, ...]:
+    """Return everyday given-name equivalents (e.g. Liz -> Elizabeth), guarding ambiguous words like will/may/bill."""
+    w = word.lower()
+    if w not in _NICKNAME_OF:
+        return ()
+    if w in _ALSO_WORDS and not capitalized:
+        return ()
+    return _NICKNAME_OF[w][:6]
+
+
 def query_groups(query: str, max_groups: int = 8) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
-    """Extract content terms from a query as (literal_forms, synonym_forms) pairs safe for FTS5."""
+    """Extract content terms from a query as (literal_forms, synonym_forms) pairs safe for FTS5.
+
+    Faint time/state words (latest, current, recent, newest) steer ranking via `RECENT` rather than
+    becoming required literal FTS5 terms when stronger content words exist.
+    """
     found = tokens(query[:500])
     groups: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    faint_fallback: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
     seen: set[str] = set()
     at = 0
     while at < len(found) and len(groups) < max_groups:
         run = runs(found, at)
+        raw_tok = found[at].raw
         if run:
             term = run[1]
             at += run[0]
+            split_camel = ""
+            is_cap = False
         else:
             tok = found[at]
             at += 1
             if tok.asking or len(tok.word) < 2 or tok.word in ASKING:
                 continue
             term = tok.word
-            split_camel = phrase(camel_split(tok.raw))
-            if split_camel and split_camel != term:
-                term = term
+            is_cap = bool(tok.raw and tok.raw[0].isupper())
+            sc = phrase(camel_split(tok.raw))
+            split_camel = sc if (sc and sc != term) else ""
         if term in seen:
             continue
-        lit = tuple(dict.fromkeys(p for f in forms(term) if (p := phrase(f))))[:8]
-        syns = tuple(dict.fromkeys(p for s in synonyms(term) if (p := phrase(s)) and p not in lit))[:6]
+        lit_items = list(forms(term))
+        if split_camel and split_camel not in lit_items:
+            lit_items.append(split_camel)
+        lit = tuple(dict.fromkeys(p for f in lit_items if (p := phrase(f))))[:8]
+        syn_items = list(synonyms(term))
+        if split_camel:
+            for s in synonyms(split_camel):
+                if s not in syn_items:
+                    syn_items.append(s)
+        for nk in nicknames(term, capitalized=is_cap):
+            if nk not in syn_items:
+                syn_items.append(nk)
+        syns = tuple(dict.fromkeys(p for s in syn_items if (p := phrase(s)) and p not in lit))[:8]
         seen.add(term)
-        if lit:
-            groups.append((lit, syns))
-    return groups
+        if not lit:
+            continue
+        if term in FAINT and not split_camel:
+            faint_fallback.append((lit, syns))
+            continue
+        groups.append((lit, syns))
+    return groups if groups else faint_fallback[:max_groups]

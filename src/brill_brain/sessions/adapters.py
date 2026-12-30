@@ -15,10 +15,36 @@ from datetime import datetime
 from pathlib import Path
 
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
-ADAPTER_VERSION = 2  # Bump whenever extraction/title cleaning changes to refresh cached sessions.
+ADAPTER_VERSION = 3  # Bump whenever extraction/title cleaning/scrubbing changes to refresh cached sessions.
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
 TITLE_CHARS = 120
+
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{24,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"),
+)
+
+
+def contains_secret(text: str) -> bool:
+    return any(pat.search(text) for pat in SECRET_PATTERNS)
+
+
+def safe_title_line(text: str, fallback: str = "", max_chars: int = TITLE_CHARS) -> str:
+    """Scrub secrets BEFORE truncating to TITLE_CHARS so partial secret prefixes never survive."""
+    raw = str(text or "")
+    if raw and contains_secret(raw):
+        raw = ""
+    chosen = raw or fallback
+    if chosen and contains_secret(chosen):
+        chosen = ""
+    return single_line(chosen, max_chars=max_chars)
 
 HUMAN_HERMES_SOURCES = (
     "acp", "api_server", "cli", "desktop", "discord", "signal", "slack", "teams",
@@ -263,8 +289,8 @@ def discover_hermes(path: Path, known: Known = None) -> list[SessionDescriptor]:
             session_id=str(session_id),
             source_path=str(path),
             fingerprint=f"{max_message_id}:{message_count}",
-            title=single_line(title or f"{source} session"),
-            cwd=cwd or "",
+            title=safe_title_line(title, fallback=f"{source} session"),
+            cwd="" if contains_secret(cwd or "") else (cwd or ""),
             started_at=float(started_at or 0),
             updated_at=float(updated_at or 0),
             adapter_version=ADAPTER_VERSION,
@@ -321,7 +347,8 @@ def discover_claude(root: Path, known: Known = None) -> list[SessionDescriptor]:
         title = ""
         msg = found.get("message")
         if found.get("type") == "user" and isinstance(msg, dict) and isinstance(msg.get("content"), str):
-            title = single_line(clean_message_content("user", msg["content"]))
+            title = safe_title_line(clean_message_content("user", msg["content"]))
+        raw_cwd = str(found.get("cwd") or "")
         descriptors.append(
             SessionDescriptor(
                 harness="claude",
@@ -329,7 +356,7 @@ def discover_claude(root: Path, known: Known = None) -> list[SessionDescriptor]:
                 source_path=str(path),
                 fingerprint=fp,
                 title=title or path.stem,
-                cwd=str(found.get("cwd") or ""),
+                cwd="" if contains_secret(raw_cwd) else raw_cwd,
                 started_at=parse_timestamp(found.get("timestamp")),
                 updated_at=path.stat().st_mtime,
                 adapter_version=ADAPTER_VERSION,
@@ -374,14 +401,15 @@ def discover_codex(root: Path, known: Known = None) -> list[SessionDescriptor]:
                 break
         if not meta:
             continue
+        raw_cwd = str(meta.get("cwd") or "")
         descriptors.append(
             SessionDescriptor(
                 harness="codex",
                 session_id=str(meta.get("id") or meta.get("session_id") or path.stem),
                 source_path=str(path),
                 fingerprint=fp,
-                title=path.stem,
-                cwd=str(meta.get("cwd") or ""),
+                title=safe_title_line(path.stem, fallback="codex session"),
+                cwd="" if contains_secret(raw_cwd) else raw_cwd,
                 started_at=parse_timestamp(meta.get("timestamp")),
                 updated_at=path.stat().st_mtime,
                 adapter_version=ADAPTER_VERSION,
@@ -431,14 +459,15 @@ def discover_grok(root: Path, known: Known = None) -> list[SessionDescriptor]:
             pass
         session_id = path.parent.name
         updated = parse_timestamp(summary.get("last_active_at")) or parse_timestamp(summary.get("updated_at"))
+        raw_cwd = str(summary.get("git_root_dir") or "").rstrip("/")
         descriptors.append(
             SessionDescriptor(
                 harness="grok",
                 session_id=session_id,
                 source_path=str(path),
                 fingerprint=fp,
-                title=single_line(summary.get("generated_title") or session_id),
-                cwd=str(summary.get("git_root_dir") or "").rstrip("/"),
+                title=safe_title_line(str(summary.get("generated_title") or ""), fallback=session_id),
+                cwd="" if contains_secret(raw_cwd) else raw_cwd,
                 started_at=parse_timestamp(summary.get("created_at")),
                 updated_at=updated or path.stat().st_mtime,
                 adapter_version=ADAPTER_VERSION,
@@ -492,7 +521,7 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
             if not title and row.get("type") == "USER_INPUT" and isinstance(row.get("content"), str):
                 cleaned = clean_message_content("user", extract_antigravity_user_text(row["content"]))
                 if cleaned:
-                    title = single_line(cleaned)
+                    title = safe_title_line(cleaned)
         if not updated_at:
             try:
                 updated_at = path.stat().st_mtime

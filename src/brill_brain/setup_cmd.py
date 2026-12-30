@@ -11,7 +11,7 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
-from brill_brain.config import ConfigError, load_config, local_timezone, sanitize_name
+from brill_brain.config import default_ledger_name, load_config, local_timezone, sanitize_name
 from brill_brain.connect import (
     ConnectError,
     McpEntry,
@@ -39,7 +39,7 @@ def _preview_harness_changes(inst: Path, clean_name: str, targets: list[str], co
 
 def run_setup(
     *,
-    name: str = "personal",
+    name: str | None = None,
     base_dir: str | Path = "~/Brains",
     principal: str = "",
     timezone_name: str | None = None,
@@ -49,27 +49,33 @@ def run_setup(
     targets: list[str] | None = None,
     command: str | None = None,
 ) -> dict:
-    clean_name = sanitize_name(name)
-    inst = (Path(base_dir).expanduser() / clean_name).resolve()
+    folder_name = sanitize_name(name) if name else default_ledger_name(principal)
+    inst = (Path(base_dir).expanduser() / folder_name).resolve()
     tz = (timezone_name or local_timezone()).strip() or "UTC"
+
+    # M5: When an instance already exists, build the preview strictly from its effective stored config!
+    if (inst / "brain.toml").is_file():
+        existing_cfg = load_config(inst)
+        effective_name = existing_cfg.name
+        effective_principal = existing_cfg.principal
+        effective_tz = existing_cfg.timezone
+        effective_import_sessions = bool(import_sessions) or existing_cfg.sessions.record
+    else:
+        effective_name = folder_name
+        effective_principal = principal.strip()
+        effective_tz = tz
+        effective_import_sessions = bool(import_sessions)
+
     detected = detect_harnesses()
     chosen_targets = targets if targets is not None else detected
-    planned_changes = _preview_harness_changes(inst, clean_name, chosen_targets, command) if connect else []
-
-    existing_record = False
-    if (inst / "brain.toml").is_file():
-        try:
-            existing_record = load_config(inst).sessions.record
-        except ConfigError:
-            existing_record = False
-    effective_import_sessions = bool(import_sessions) or existing_record
+    planned_changes = _preview_harness_changes(inst, effective_name, chosen_targets, command) if connect else []
 
     undo_cmd = format_undo_command(command or "brill-brain", inst)
     plan = {
         "instance": str(inst),
-        "name": clean_name,
-        "principal": principal.strip(),
-        "timezone": tz,
+        "name": effective_name,
+        "principal": effective_principal,
+        "timezone": effective_tz,
         "connect_harnesses": chosen_targets if connect else [],
         "detected_harnesses": detected,
         "planned_config_changes": planned_changes,
@@ -90,9 +96,9 @@ def run_setup(
 
     init_res = init_instance(
         inst,
-        name=clean_name,
-        principal=principal,
-        timezone_name=tz,
+        name=effective_name,
+        principal=effective_principal,
+        timezone_name=effective_tz,
         record_sessions=True if import_sessions else None,
         exist_ok=True,
     )

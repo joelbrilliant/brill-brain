@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 from pathlib import Path
@@ -17,7 +18,30 @@ from brill_brain.store import connect_rw, utc_now
 
 REDACTED_MARKER = "[redacted]"
 VALID_RECORD_KINDS = ("note", "preference", "decision", "checkpoint", "action")
-VALID_RECORD_STATUSES = ("active", "open", "waiting", "done", "parked", "forgotten")
+WRITABLE_RECORD_STATUSES = ("active", "open", "waiting", "done", "parked")
+VALID_RECORD_STATUSES = (*WRITABLE_RECORD_STATUSES, "forgotten")
+RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
+
+
+def _validate_record_id(raw_id: str) -> str:
+    rid = str(raw_id or "").strip()
+    if not rid:
+        raise LedgerError("record id cannot be empty")
+    if ":" in rid:
+        raise LedgerError(f"invalid record id {rid!r}: ':' is reserved for session IDs (harness:session_id)")
+    if "." in rid or FACT_KEY_RE.match(rid):
+        raise LedgerError(f"invalid record id {rid!r}: '.' is reserved for dotted fact keys (e.g. app.region)")
+    if not RECORD_ID_RE.match(rid):
+        raise LedgerError(f"invalid record id {rid!r}: use letters, digits, hyphens, or underscores only")
+    return rid
+
+
+def _validate_writable_status(status: str) -> str:
+    if status == "forgotten":
+        raise LedgerError("status 'forgotten' is reserved for `brill-brain forget` so redaction and audit logs run")
+    if status not in WRITABLE_RECORD_STATUSES:
+        raise LedgerError(f"invalid status {status!r}; choose from {', '.join(WRITABLE_RECORD_STATUSES)}")
+    return status
 
 
 class LedgerError(Exception):
@@ -375,27 +399,40 @@ def remember(
         if not body:
             raise LedgerError("memory text cannot be empty")
         rec_title = _one_line(title or body)
-        rec_status = status or ("open" if kind == "action" else "active")
-        if rec_status not in VALID_RECORD_STATUSES:
-            raise LedgerError(f"invalid status {rec_status!r}")
+        rec_status = _validate_writable_status(status or ("open" if kind == "action" else "active"))
         src_body = (source_text or body).strip()
 
-        # Check live current-state idempotency:
+        clean_rid = _validate_record_id(record_id) if record_id else None
+
+        # Check live current-state idempotency (including source provenance, matching fact semantics):
         # 1. If record_id given -> check that exact row.
-        # 2. Else -> check if an active (non-forgotten) row with exact same kind, project, title, body, status, confidence exists.
+        # 2. Else -> check if an active (non-forgotten) row with exact same fields + provenance exists.
         existing = None
-        if record_id:
-            existing = con.execute("SELECT * FROM records WHERE id = ?", (record_id.strip(),)).fetchone()
+        if clean_rid:
+            existing = con.execute(
+                """
+                SELECT r.*, s.author AS source_author, s.content AS source_content
+                FROM records r JOIN sources s ON s.id = r.source_id
+                WHERE r.id = ?
+                """,
+                (clean_rid,),
+            ).fetchone()
         else:
             existing = con.execute(
                 """
-                SELECT * FROM records
-                WHERE kind = ? AND project_id = ? AND title = ? AND body = ?
-                  AND status = ? AND confidence = ? AND next_step = ? AND due_date = ? AND owner = ?
-                  AND status != 'forgotten'
-                ORDER BY updated_at DESC LIMIT 1
+                SELECT r.*, s.author AS source_author, s.content AS source_content
+                FROM records r JOIN sources s ON s.id = r.source_id
+                WHERE r.kind = ? AND r.project_id = ? AND r.title = ? AND r.body = ?
+                  AND r.status = ? AND r.confidence = ? AND r.next_step = ? AND r.due_date = ? AND r.owner = ?
+                  AND s.content = ? AND s.author = ?
+                  AND r.status != 'forgotten'
+                ORDER BY r.updated_at DESC LIMIT 1
                 """,
-                (kind, pid, rec_title, body, rec_status, confidence, next_step.strip(), due_date.strip(), owner.strip()),
+                (
+                    kind, pid, rec_title, body, rec_status, confidence,
+                    next_step.strip(), due_date.strip(), owner.strip(),
+                    src_body, src_author,
+                ),
             ).fetchone()
 
         if (
@@ -410,6 +447,8 @@ def remember(
             and existing["next_step"] == next_step.strip()
             and existing["due_date"] == due_date.strip()
             and existing["owner"] == owner.strip()
+            and existing["source_content"] == src_body
+            and existing["source_author"] == src_author
         ):
             last = con.execute(
                 "SELECT seq, change_id FROM write_log WHERE target_type = 'record' AND target_id = ? ORDER BY seq DESC LIMIT 1",
@@ -433,7 +472,7 @@ def remember(
                 "idempotent_replay": True,
             }
 
-        rid = record_id.strip() if record_id else _opaque_record_id(kind)
+        rid = clean_rid if clean_rid else _opaque_record_id(kind)
         src_id = _unique_source_id()
         _insert_source(
             con,
@@ -576,6 +615,9 @@ def correct(
     try:
         con.execute("BEGIN IMMEDIATE")
         fact = con.execute("SELECT * FROM facts WHERE key = ?", (target,)).fetchone()
+        rec = con.execute("SELECT * FROM records WHERE id = ?", (target,)).fetchone()
+        if fact is not None and rec is not None:
+            raise LedgerError(f"ambiguous target {target!r}: matches both a fact key and a record id")
         if fact is not None:
             if fact["status"] == "forgotten":
                 raise LedgerError(f"fact {target!r} was forgotten; use remember to store a fresh fact")
@@ -647,16 +689,13 @@ def correct(
             con.commit()
             return out
 
-        rec = con.execute("SELECT * FROM records WHERE id = ?", (target,)).fetchone()
         if rec is not None:
             if rec["status"] == "forgotten":
                 raise LedgerError(f"record {target!r} was forgotten")
             if expected_version is not None and int(rec["version"]) != expected_version:
                 raise LedgerError(f"version conflict on record {target!r}: expected {expected_version}, got {rec['version']}")
             version = int(rec["version"]) + 1
-            rec_status = status or rec["status"]
-            if rec_status not in VALID_RECORD_STATUSES:
-                raise LedgerError(f"invalid status {rec_status!r}")
+            rec_status = _validate_writable_status(status) if status is not None else rec["status"]
             nxt = next_step.strip() if next_step is not None else rec["next_step"]
             src_body = (source_text or f"Corrected {target}: {new_val}. {reason}".strip()).strip()
             src_id = _unique_source_id()
@@ -749,8 +788,8 @@ def _redact_sources(con: sqlite3.Connection, source_ids: set[str], now: str) -> 
         if not sid:
             continue
         con.execute(
-            "UPDATE sources SET content = ?, title = ?, location = '', redacted_at = ? WHERE id = ?",
-            (REDACTED_MARKER, REDACTED_MARKER, now, sid),
+            "UPDATE sources SET author = ?, content = ?, title = ?, location = '', redacted_at = ? WHERE id = ?",
+            (REDACTED_MARKER, REDACTED_MARKER, REDACTED_MARKER, now, sid),
         )
         _delete_fts(con, "source", sid)
 
@@ -780,6 +819,9 @@ def forget(
         con = connect_rw(instance_dir)
         try:
             con.execute("BEGIN IMMEDIATE")
+            if con.execute("SELECT 1 FROM records WHERE id = ?", (target,)).fetchone() is not None:
+                con.rollback()
+                raise LedgerError(f"ambiguous target {target!r}: matches a legacy record id with ':'")
             already_redacted = con.execute(
                 "SELECT 1 FROM redactions WHERE target_type = 'session' AND target_id = ?",
                 (sid,),
@@ -793,6 +835,7 @@ def forget(
             )
             payload = {"op": "forget_session", "id": sid, "now": now}
             cid = _unique_change_id(agent, "fgt")
+            base_receipt = {"status": "applied", "action": "forgotten", "entity": "session", "id": sid}
             out = _log_write(
                 con,
                 change_id=cid,
@@ -802,7 +845,7 @@ def forget(
                 target_type="session",
                 target_id=sid,
                 payload=payload,
-                receipt={"status": "applied", "action": "forgotten", "entity": "session", "id": sid},
+                receipt=base_receipt,
                 now=now,
             )
             con.commit()
@@ -814,13 +857,29 @@ def forget(
             con.close()
 
         # Now purge session rows + write local tombstone in sessions.sqlite3.
-        # Even if sessions.sqlite3 is temporarily locked, reads immediately suppress ledger-tombstoned sessions.
+        # If sessions.sqlite3 is temporarily locked, reads AND sessions_query immediately block/suppress
+        # until purge completes, and the stored write_log receipt records archive_purged=false + warning.
         try:
             forget_session(instance_dir, sid)
             out["archive_purged"] = True
         except sqlite3.OperationalError as exc:
+            warning = (
+                f"session tombstoned in ledger; reads hidden and sessions_query blocked until "
+                f"sessions.sqlite3 purge completes ({exc})"
+            )
             out["archive_purged"] = False
-            out["purge_warning"] = f"session tombstoned in ledger and hidden from reads, but sessions.sqlite3 purge deferred ({exc})"
+            out["purge_warning"] = warning
+            stored_receipt = {**base_receipt, "archive_purged": False, "purge_warning": warning}
+            rcon = connect_rw(instance_dir)
+            try:
+                rcon.execute("BEGIN IMMEDIATE")
+                rcon.execute(
+                    "UPDATE write_log SET receipt_json = ? WHERE change_id = ?",
+                    (json.dumps(stored_receipt, sort_keys=True), cid),
+                )
+                rcon.commit()
+            finally:
+                rcon.close()
         return out
 
     now = utc_now()
@@ -828,6 +887,9 @@ def forget(
     try:
         con.execute("BEGIN IMMEDIATE")
         fact = con.execute("SELECT key, source_id, version, status FROM facts WHERE key = ?", (target,)).fetchone()
+        rec = con.execute("SELECT id, source_id, version, kind FROM records WHERE id = ?", (target,)).fetchone()
+        if fact is not None and rec is not None:
+            raise LedgerError(f"ambiguous target {target!r}: matches both a fact key and a record id")
         if fact is not None:
             hist_sources = {
                 r["source_id"]
@@ -836,7 +898,7 @@ def forget(
             all_sources = {fact["source_id"], *hist_sources}
             version = int(fact["version"]) + 1
             con.execute(
-                "UPDATE facts SET value = ?, quote = '', status = 'forgotten', version = ?, updated_at = ?, updated_by = ? WHERE key = ?",
+                "UPDATE facts SET value = ?, unit = '', quote = '', status = 'forgotten', version = ?, updated_at = ?, updated_by = ? WHERE key = ?",
                 (REDACTED_MARKER, version, now, agent, target),
             )
             con.execute(
@@ -871,7 +933,6 @@ def forget(
             con.commit()
             return out
 
-        rec = con.execute("SELECT id, source_id, version, kind FROM records WHERE id = ?", (target,)).fetchone()
         if rec is not None:
             hist_sources = {
                 r["source_id"]
@@ -882,7 +943,8 @@ def forget(
             con.execute(
                 """
                 UPDATE records
-                SET title = ?, body = ?, next_step = '', status = 'forgotten', version = ?, updated_at = ?, updated_by = ?
+                SET title = ?, body = ?, next_step = '', owner = '', due_date = '', status = 'forgotten',
+                    version = ?, updated_at = ?, updated_by = ?
                 WHERE id = ?
                 """,
                 (REDACTED_MARKER, REDACTED_MARKER, version, now, agent, target),
@@ -956,8 +1018,8 @@ def checkpoint(
     nxt = next_step.strip()
     if not summ or not nxt:
         raise LedgerError("summary and next_step are required")
-    if action_status and action_status not in VALID_RECORD_STATUSES:
-        raise LedgerError(f"invalid action status {action_status!r}")
+    if action_status is not None:
+        _validate_writable_status(action_status)
 
     body_parts = [f"Where it stands:\n{summ}", f"Next step:\n{nxt}"]
     if where.strip():
@@ -1090,7 +1152,7 @@ def checkpoint(
             con.execute(
                 """
                 UPDATE records
-                SET body = ?, status = ?, next_step = ?, source_id = ?, version = ?, updated_at = ?, updated_by = ?
+                SET body = ?, status = ?, confidence = 'agent_observed', next_step = ?, source_id = ?, version = ?, updated_at = ?, updated_by = ?
                 WHERE id = ?
                 """,
                 (summ, new_st, nxt, act_src_id, act_ver, now, agent, act_row["id"]),

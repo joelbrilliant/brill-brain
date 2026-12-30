@@ -13,24 +13,15 @@ from brill_brain import wording
 from brill_brain.config import load_config
 from brill_brain.sessions.adapters import (
     ADAPTER_VERSION,
+    SECRET_PATTERNS as _SECRET_PATTERNS,
     SessionDescriptor,
     SessionRoots,
+    contains_secret,
     discover_sources,
     load_messages,
     single_line,
 )
 from brill_brain.store import SESSIONS_FILENAME, connect_ro as connect_ledger_ro, utc_now
-
-_SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
-    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{24,}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"),
-)
 
 _SESSIONS_SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -80,21 +71,17 @@ PRAGMA user_version = 2;
 """
 
 
-def contains_secret(text: str) -> bool:
-    return any(pat.search(text) for pat in _SECRET_PATTERNS)
-
-
 def sessions_db_path(instance_dir: str | Path) -> Path:
     return Path(instance_dir).expanduser().resolve() / SESSIONS_FILENAME
 
 
-def _connect_rw(instance_dir: str | Path) -> sqlite3.Connection:
+def _connect_rw(instance_dir: str | Path, *, timeout: float = 5.0) -> sqlite3.Connection:
     path = sessions_db_path(instance_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(path), timeout=5.0)
+    con = sqlite3.connect(str(path), timeout=timeout)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
-    con.execute("PRAGMA busy_timeout = 5000")
+    con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
     con.execute("PRAGMA journal_mode = WAL")
     con.executescript(_SESSIONS_SCHEMA)
     # Upgrade v1 databases cleanly if adapter_version column was absent
@@ -311,8 +298,9 @@ def sync_sessions(
 def sessions_status(instance_dir: str | Path) -> dict:
     con = _connect_ro(instance_dir)
     if con is None:
-        return {"sessions": 0, "messages": 0, "forgotten": len(_ledger_forgotten_sessions(instance_dir)), "by_harness": {}}
+        return {"sessions": 0, "messages": 0, "forgotten": len(_ledger_forgotten_sessions(instance_dir)), "by_harness": {}, "integrity": "absent"}
     try:
+        integ = str(con.execute("PRAGMA integrity_check").fetchone()[0])
         sess_n = int(con.execute("SELECT count(*) FROM sessions").fetchone()[0])
         msg_n = int(con.execute("SELECT count(*) FROM messages").fetchone()[0])
         fgt_n = int(con.execute("SELECT count(*) FROM forgotten_sessions").fetchone()[0])
@@ -322,7 +310,34 @@ def sessions_status(instance_dir: str | Path) -> dict:
         }
     finally:
         con.close()
-    return {"sessions": sess_n, "messages": msg_n, "forgotten": fgt_n, "by_harness": by_h}
+    return {"sessions": sess_n, "messages": msg_n, "forgotten": fgt_n, "by_harness": by_h, "integrity": integ}
+
+
+def _unpurged_forgotten_sessions(instance_dir: str | Path, con: sqlite3.Connection) -> list[str]:
+    """Return any ledger-tombstoned session IDs still present anywhere in sessions.sqlite3."""
+    suppressed = _ledger_forgotten_sessions(instance_dir)
+    if not suppressed:
+        return []
+    pending: set[str] = set()
+    ids = sorted(suppressed)
+    marks = ",".join("?" for _ in ids)
+    for sql in (
+        f"SELECT id FROM sessions WHERE id IN ({marks})",
+        f"SELECT DISTINCT session_fk FROM messages WHERE session_fk IN ({marks})",
+        f"SELECT DISTINCT session_fk FROM messages_fts WHERE session_fk IN ({marks})",
+    ):
+        try:
+            for row in con.execute(sql, ids).fetchall():
+                pending.add(str(row[0]))
+        except sqlite3.Error:
+            # Fail closed if archive tables are unreadable while tombstones exist.
+            return ids
+    return sorted(pending)
+
+
+def _match_terms_in(text: str, terms: tuple[str, ...]) -> bool:
+    folded = f" {wording.phrase(text)} "
+    return any(f" {p} " in folded for t in terms if (p := wording.phrase(t)))
 
 
 def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> list[dict]:
@@ -337,10 +352,11 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
         con.close()
         return []
 
-    def _expr(req_all: bool) -> str:
+    def _expr(req_all: bool, *, literal_only: bool = False) -> str:
         clauses = []
         for lit, syns in groups:
-            terms = [f'"{t.replace(chr(34), "")}"' for t in (*lit[:4], *syns[:3]) if t]
+            pool = lit[:4] if literal_only else (*lit[:4], *syns[:3])
+            terms = [f'"{t.replace(chr(34), "")}"' for t in pool if t]
             if terms:
                 clauses.append("(" + " OR ".join(terms) + ")" if len(terms) > 1 else terms[0])
         return (" AND " if req_all else " OR ").join(clauses)
@@ -348,17 +364,18 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
     grouped: dict[str, dict] = {}
     suppressed = _ledger_forgotten_sessions(instance_dir)
     try:
-        passes = [True] + ([False] if len(groups) > 1 else [])
-        for req_all in passes:
-            if len(grouped) >= limit:
-                break
-            expr = _expr(req_all)
+        passes: list[tuple[bool, bool]] = [(True, True), (True, False)]
+        if len(groups) > 1:
+            passes.append((False, False))
+        fetch_cap = max(limit * 8, 32)
+        for req_all, lit_only in passes:
+            expr = _expr(req_all, literal_only=lit_only)
             if not expr:
                 continue
             try:
                 rows = con.execute(
                     """
-                    SELECT m.session_fk, m.seq, m.role,
+                    SELECT m.session_fk, m.seq, m.role, m.content AS raw_content,
                            snippet(messages_fts, 3, '[', ']', '...', 28) AS text,
                            bm25(messages_fts) AS rank,
                            s.title, s.harness, s.updated_at
@@ -367,7 +384,7 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
                     WHERE messages_fts MATCH ?
                     ORDER BY rank LIMIT ?
                     """,
-                    (expr, limit * 4),
+                    (expr, fetch_cap),
                 ).fetchall()
             except sqlite3.OperationalError:
                 rows = []
@@ -375,11 +392,22 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
                 sid = r["session_fk"]
                 if sid in suppressed:
                     continue
+                combined = f"{r['title'] or ''} {r['raw_content'] or ''}"
+                lit_groups = sum(1 for lit, _syns in groups if _match_terms_in(combined, lit))
+                syn_groups = sum(1 for lit, syns in groups if not _match_terms_in(combined, lit) and _match_terms_in(combined, syns))
+                matched_groups = lit_groups + syn_groups
+                bm25_pos = max(0.0, -float(r["rank"]))
+                updated_ts = float(r["updated_at"] or 0.0)
+                score_key = (
+                    1 if matched_groups >= len(groups) else 0,
+                    matched_groups,
+                    lit_groups,
+                    bm25_pos,
+                    updated_ts,
+                )
                 entry = grouped.get(sid)
                 if entry is None:
-                    if len(grouped) >= limit:
-                        continue
-                    dt = datetime.fromtimestamp(float(r["updated_at"] or 0), tz=timezone.utc).strftime("%Y-%m-%d")
+                    dt = datetime.fromtimestamp(updated_ts, tz=timezone.utc).strftime("%Y-%m-%d")
                     entry = {
                         "id": f"{sid}#{r['seq']}",
                         "session_id": sid,
@@ -387,13 +415,25 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
                         "title": r["title"],
                         "date": dt,
                         "excerpts": [],
+                        "_score_key": score_key,
+                        "_seen_seq": set(),
                     }
                     grouped[sid] = entry
-                if len(entry["excerpts"]) < 3:
-                    entry["excerpts"].append({"n": int(r["seq"]), "role": r["role"], "text": r["text"]})
+                elif score_key > entry["_score_key"]:
+                    entry["_score_key"] = score_key
+                    entry["id"] = f"{sid}#{r['seq']}"
+                seq_num = int(r["seq"])
+                if seq_num not in entry["_seen_seq"] and len(entry["excerpts"]) < 3:
+                    entry["_seen_seq"].add(seq_num)
+                    entry["excerpts"].append({"n": seq_num, "role": r["role"], "text": r["text"]})
     finally:
         con.close()
-    return list(grouped.values())
+
+    ranked = sorted(grouped.values(), key=lambda e: e["_score_key"], reverse=True)[:limit]
+    return [
+        {k: v for k, v in item.items() if not k.startswith("_")}
+        for item in ranked
+    ]
 
 
 def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int = 100) -> dict:
@@ -420,10 +460,10 @@ def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int 
     }
 
 
-def forget_session(instance_dir: str | Path, session_id: str) -> dict:
+def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float = 5.0) -> dict:
     """Remove a session and tombstone it in sessions.sqlite3 (called after ledger tombstone commits)."""
     sid = session_id.split("#", 1)[0].strip()
-    con = _connect_rw(instance_dir)
+    con = _connect_rw(instance_dir, timeout=timeout)
     try:
         con.execute("BEGIN IMMEDIATE")
         con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
@@ -446,14 +486,36 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
     con = _connect_ro(instance_dir)
     if con is None:
         return {"rows": [], "count": 0}
-    suppressed = _ledger_forgotten_sessions(instance_dir)
+    try:
+        pending = _unpurged_forgotten_sessions(instance_dir, con)
+    finally:
+        con.close()
+
+    # B1: Never execute arbitrary SQL projections while unpurged forgotten sessions remain in sessions.sqlite3.
+    # Try a quick opportunistic purge first (succeeds immediately once any transient lock clears).
+    if pending:
+        for sid in pending:
+            try:
+                forget_session(instance_dir, sid, timeout=0.25)
+            except sqlite3.Error:
+                pass
+        con_check = _connect_ro(instance_dir)
+        if con_check is not None:
+            try:
+                still_pending = _unpurged_forgotten_sessions(instance_dir, con_check)
+            finally:
+                con_check.close()
+            if still_pending:
+                raise RuntimeError(
+                    "sessions_query is temporarily blocked while forgotten session purge is pending "
+                    f"({len(still_pending)} session(s)); retry once sessions.sqlite3 unlocks or run `brill-brain sessions sync`"
+                )
+
+    con = _connect_ro(instance_dir)
+    if con is None:
+        return {"rows": [], "count": 0}
     try:
         rows = [dict(r) for r in con.execute(q.rstrip(";")).fetchmany(max(1, min(int(limit), 200)))]
     finally:
         con.close()
-    if suppressed:
-        rows = [
-            r for r in rows
-            if r.get("id") not in suppressed and r.get("session_fk") not in suppressed
-        ]
     return {"rows": rows, "count": len(rows)}

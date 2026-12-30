@@ -9,7 +9,7 @@ Every fact, preference, decision and project checkpoint lives in one local SQLit
 Copy this single prompt into Codex, Antigravity, Cursor, Hermes, Grok, Gemini CLI or Claude Code:
 
 ```text
-Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.1.0/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
+Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.1.1/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
 ```
 
 Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, previews planned changes if desired, asks once for your consent, sets up your local SQLite brain, connects your detected harnesses via read-only MCP and runs `brill-brain doctor --smoke`.
@@ -17,31 +17,31 @@ Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, p
 ## Why SQLite + Agent Pull
 
 - **Zero background ML bloat.** No local embedding daemon eating RAM or disk. The frontier model you already run searches SQLite directly in milliseconds.
-- **One ledger across tools.** Save a preference in Codex and recall it with its source in Antigravity, Cursor, T3 Code, Hermes, Grok or Claude Code.
+- **One ledger across tools and spaces.** Setup creates a personal ledger named after you (for example `~/Brains/alex-ledger`, or `~/Brains/my-ledger`) with `personal`, `work` and `general` spaces built in so agents can read across both with zero delay. If an employer requires separate files on disk, run `brill-brain setup --name acme-ledger` to create a second standalone ledger.
 - **Sourced writes, supersession and real deletion.** `remember`, `correct`, `forget` and `checkpoint` use opaque record IDs, record full history and scrub forgotten memories across tables, sources, search indexes and receipts.
 - **Consent-first session archive.** Optionally index past transcripts across Claude Code, Codex, Antigravity (including T3 Code profiles), Hermes and Grok into `sessions.sqlite3` with built-in secret scrubbing across messages and titles. Historical import defaults to off until you opt in.
 
 ## 30-Second CLI Tour
 
 ```sh
-# Create a local brain (default ~/Brains/personal)
-brill-brain init --name personal --principal "Alex Rivera"
+# Create a local ledger (default ~/Brains/<first-name>-ledger, with personal, work and general spaces)
+brill-brain setup --yes --principal "Alex Rivera" --no-connect
 
 # Save a preference or confirmed fact (sourced + audited)
-brill-brain remember "Prefer short answers with runnable commands." --kind preference --project personal --confirmed
-brill-brain remember --key "cloud.dashboard_2fa" --value "Authenticator app enabled" --project security --confirmed
+brill-brain remember "Prefer short answers with runnable commands." --kind preference --project personal --confirmed --instance ~/Brains/alex-ledger
+brill-brain remember --key "cloud.dashboard_2fa" --value "Authenticator app enabled" --project work --confirmed --instance ~/Brains/alex-ledger
 
 # Zero-model search (synonyms like MFA -> 2FA expand automatically)
-brill-brain toc
-brill-brain search "dashboard MFA"
-brill-brain fact-get "cloud.*"
+brill-brain toc --instance ~/Brains/alex-ledger
+brill-brain search "dashboard MFA" --instance ~/Brains/alex-ledger
+brill-brain fact-get "cloud.*" --instance ~/Brains/alex-ledger
 
 # Supersede a fact cleanly (keeps history) or forget & redact it
-brill-brain correct "cloud.dashboard_2fa" "Hardware security key required" --reason "Security upgrade" --confirmed
-brill-brain forget "cloud.dashboard_2fa" --reason "Retired"
+brill-brain correct "cloud.dashboard_2fa" "Hardware security key required" --reason "Security upgrade" --confirmed --instance ~/Brains/alex-ledger
+brill-brain forget "cloud.dashboard_2fa" --reason "Retired" --instance ~/Brains/alex-ledger
 
 # Verify health, configured harnesses, MCP handshake, and live round-trip smoke
-brill-brain doctor --smoke
+brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 ```
 
 ## Supported Harnesses

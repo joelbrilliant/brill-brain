@@ -16,6 +16,7 @@ import argparse
 import gzip
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -30,14 +31,11 @@ if str(TOOLS_DIR) not in sys.path:
 from bundle import PACKAGE_ALLOWLIST  # noqa: E402
 
 ALLOWED_WHEEL_PKG_FILES = frozenset(PACKAGE_ALLOWLIST)
-ALLOWED_DIST_INFO_SUFFIXES = (
-    "/METADATA",
-    "/WHEEL",
-    "/entry_points.txt",
-    "/RECORD",
-    "/licenses/LICENSE",
-    "/licenses/NOTICE",
-)
+REQUIRED_DIST_INFO_FILES = frozenset({"METADATA", "WHEEL", "entry_points.txt", "RECORD"})
+OPTIONAL_DIST_INFO_FILES = frozenset({"licenses/LICENSE", "licenses/NOTICE"})
+ALLOWED_DIST_INFO_FILES = REQUIRED_DIST_INFO_FILES | OPTIONAL_DIST_INFO_FILES
+DIST_INFO_RE = re.compile(r"^(brill_brain-[A-Za-z0-9._+-]+\.dist-info)/(.+)$")
+WHEEL_FILENAME_RE = re.compile(r"^brill_brain-[0-9][A-Za-z0-9._+-]*-py3-none-any\.whl$")
 
 SECRET_PATTERNS = (
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
@@ -98,14 +96,16 @@ def _scan_text(label: str, text: str, deny_pats: list[re.Pattern[str]], *, check
     return findings
 
 
-def _expected_wheel_member(name: str) -> bool:
-    if name.endswith(FORBIDDEN_WHEEL_EXTENSIONS):
-        return False
+def _expected_wheel_member(name: str) -> tuple[bool, str | None, str | None]:
+    """Return (allowed, dist_info_dir, dist_info_relpath) rejecting nested unexpected paths."""
+    if name.endswith(FORBIDDEN_WHEEL_EXTENSIONS) or name.startswith(("/", "..")) or "/../" in name:
+        return False, None, None
     if name in ALLOWED_WHEEL_PKG_FILES:
-        return True
-    if name.startswith("brill_brain-") and ".dist-info/" in name:
-        return any(name.endswith(sfx) for sfx in ALLOWED_DIST_INFO_SUFFIXES)
-    return False
+        return True, None, None
+    m = DIST_INFO_RE.match(name)
+    if m and m.group(2) in ALLOWED_DIST_INFO_FILES:
+        return True, m.group(1), m.group(2)
+    return False, None, None
 
 
 def scan_tree(root: Path, deny_pats: list[re.Pattern[str]]) -> tuple[int, list[dict]]:
@@ -137,29 +137,78 @@ def scan_tree(root: Path, deny_pats: list[re.Pattern[str]]) -> tuple[int, list[d
 def scan_wheel_bytes(wheel_label: str, data: bytes, deny_pats: list[re.Pattern[str]]) -> tuple[int, list[dict]]:
     checked = 0
     findings: list[dict] = []
+    seen_names: set[str] = set()
+    seen_pkg_files: set[str] = set()
+    dist_info_dirs: set[str] = set()
+    seen_dist_files: set[str] = set()
+
     with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            if not _expected_wheel_member(info.filename):
+            name = info.filename
+            if name in seen_names:
                 findings.append({
-                    "where": f"{wheel_label}!{info.filename}",
+                    "where": f"{wheel_label}!{name}",
+                    "kind": "duplicate_wheel_member",
+                    "pattern": "unique_member",
+                    "sample": name,
+                })
+            else:
+                seen_names.add(name)
+
+            allowed, dist_dir, dist_rel = _expected_wheel_member(name)
+            if not allowed:
+                findings.append({
+                    "where": f"{wheel_label}!{name}",
                     "kind": "unexpected_wheel_member",
                     "pattern": "allowlist",
-                    "sample": info.filename,
+                    "sample": name,
                 })
                 continue
-            raw = zf.read(info.filename)
+            if dist_dir is None:
+                seen_pkg_files.add(name)
+            else:
+                dist_info_dirs.add(dist_dir)
+                if dist_rel is not None:
+                    seen_dist_files.add(dist_rel)
+
+            # Read by ZipInfo so every duplicate/individual entry is inspected directly.
+            raw = zf.read(info)
             if b"\x00" in raw[:4096]:
                 findings.append({
-                    "where": f"{wheel_label}!{info.filename}",
+                    "where": f"{wheel_label}!{name}",
                     "kind": "unexpected_binary",
                     "pattern": "nul_byte",
-                    "sample": info.filename,
+                    "sample": name,
                 })
                 continue
             checked += 1
-            findings.extend(_scan_text(f"{wheel_label}!{info.filename}", raw.decode("utf-8", errors="replace"), deny_pats))
+            findings.extend(_scan_text(f"{wheel_label}!{name}", raw.decode("utf-8", errors="replace"), deny_pats))
+
+    missing_pkg = sorted(ALLOWED_WHEEL_PKG_FILES - seen_pkg_files)
+    for mp in missing_pkg:
+        findings.append({
+            "where": f"{wheel_label}!{mp}",
+            "kind": "missing_wheel_member",
+            "pattern": "exact_allowlist",
+            "sample": mp,
+        })
+    if len(dist_info_dirs) != 1:
+        findings.append({
+            "where": wheel_label,
+            "kind": "invalid_dist_info",
+            "pattern": "single_dist_info",
+            "sample": f"found {sorted(dist_info_dirs)}",
+        })
+    missing_dist = sorted(REQUIRED_DIST_INFO_FILES - seen_dist_files)
+    for md in missing_dist:
+        findings.append({
+            "where": f"{wheel_label}!dist-info/{md}",
+            "kind": "missing_dist_info_member",
+            "pattern": "required_metadata",
+            "sample": md,
+        })
     return checked, findings
 
 
@@ -178,20 +227,42 @@ def scan_installer(bundle_path: Path, deny_pats: list[re.Pattern[str]]) -> tuple
     checked = 1
 
     payload_bytes = raw[idx + len(marker) :]
+    seen_tar_names: set[str] = set()
+    wheel_names: list[str] = []
+    sums_count = 0
     with gzip.GzipFile(fileobj=io.BytesIO(payload_bytes), mode="rb") as gz:
         with tarfile.open(fileobj=gz, mode="r:*") as tar:
             for member in tar.getmembers():
-                if not member.isfile():
+                if member.isdir():
                     continue
+                if not member.isfile():
+                    findings.append({
+                        "where": f"{bundle_path.name}!{member.name}",
+                        "kind": "unexpected_tar_member",
+                        "pattern": "regular_file_only",
+                        "sample": member.name,
+                    })
+                    continue
+                if member.name in seen_tar_names:
+                    findings.append({
+                        "where": f"{bundle_path.name}!{member.name}",
+                        "kind": "duplicate_tar_member",
+                        "pattern": "unique_member",
+                        "sample": member.name,
+                    })
+                else:
+                    seen_tar_names.add(member.name)
                 fobj = tar.extractfile(member)
                 if fobj is None:
                     continue
                 data = fobj.read()
-                if member.name.endswith(".whl"):
+                if WHEEL_FILENAME_RE.match(member.name):
+                    wheel_names.append(member.name)
                     wc, wf = scan_wheel_bytes(f"{bundle_path.name}!{member.name}", data, deny_pats)
                     checked += wc
                     findings.extend(wf)
                 elif member.name == "SHA256SUMS":
+                    sums_count += 1
                     checked += 1
                     findings.extend(
                         _scan_text(f"{bundle_path.name}!{member.name}", data.decode("utf-8", errors="replace"), deny_pats)
@@ -203,6 +274,21 @@ def scan_installer(bundle_path: Path, deny_pats: list[re.Pattern[str]]) -> tuple
                         "pattern": "allowlist",
                         "sample": member.name,
                     })
+
+    if len(wheel_names) != 1:
+        findings.append({
+            "where": bundle_path.name,
+            "kind": "invalid_installer_payload",
+            "pattern": "exactly_one_wheel",
+            "sample": f"found {len(wheel_names)} wheel(s): {wheel_names}",
+        })
+    if sums_count != 1:
+        findings.append({
+            "where": bundle_path.name,
+            "kind": "invalid_installer_payload",
+            "pattern": "exactly_one_sha256sums",
+            "sample": f"found {sums_count} SHA256SUMS file(s)",
+        })
     return checked, findings
 
 
@@ -234,7 +320,10 @@ def main(argv: list[str] | None = None) -> int:
 
     tests_ok = True
     if ns.run_tests:
-        proc = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=str(root), capture_output=True, text=True)
+        test_env = dict(os.environ)
+        src_str = str(root / "src")
+        test_env["PYTHONPATH"] = f"{src_str}:{test_env['PYTHONPATH']}" if test_env.get("PYTHONPATH") else src_str
+        proc = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=str(root), env=test_env, capture_output=True, text=True)
         tests_ok = proc.returncode == 0
         if not tests_ok:
             findings.append({"where": "pytest", "kind": "test_failure", "pattern": "pytest", "sample": (proc.stdout + proc.stderr)[-400:]})

@@ -11,7 +11,7 @@
 # - Zero network calls required once downloaded.
 #
 # Usage:
-#   sh install-brill-brain-0.1.0.sh [--yes] [--principal NAME] [--name NAME]
+#   sh install-brill-brain-0.1.1.sh [--yes] [--principal NAME] [--name NAME]
 #                                   [--dir FOLDER] [--timezone ZONE]
 #                                   [--no-connect] [--import-sessions]
 set -eu
@@ -32,8 +32,8 @@ usage() {
   say "usage: sh $0 [--yes] [--principal NAME] [--name NAME] [--dir FOLDER] [--timezone ZONE] [--no-connect] [--import-sessions]"
   say "  --yes              install tool and apply setup after user consent (without --yes, previews plan only)"
   say "  --principal NAME   your name for confirmed memories"
-  say "  --name SLUG        brain name (default personal)"
-  say "  --dir FOLDER       folder for brains (default ~/Brains)"
+  say "  --name SLUG        ledger name (default <first-name>-ledger or my-ledger)"
+  say "  --dir FOLDER       folder for ledgers (default ~/Brains)"
   say "  --timezone ZONE    IANA timezone name (default auto-detected)"
   say "  --no-connect       create the brain without touching agent tool configs"
   say "  --import-sessions  opt in to indexing local past agent sessions (default off)"

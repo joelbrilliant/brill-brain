@@ -22,10 +22,16 @@ def _fts_quote(term: str) -> str:
     return f'"{clean}"' if clean else ""
 
 
-def _build_fts_expr(groups: list[tuple[tuple[str, ...], tuple[str, ...]]], *, require_all: bool) -> str:
+def _build_fts_expr(
+    groups: list[tuple[tuple[str, ...], tuple[str, ...]]],
+    *,
+    require_all: bool,
+    literal_only: bool = False,
+) -> str:
     clauses: list[str] = []
     for lit, syns in groups:
-        terms = [_fts_quote(t) for t in (*lit, *syns) if t]
+        pool = lit if literal_only else (*lit, *syns)
+        terms = [_fts_quote(t) for t in pool if t]
         terms = [t for t in terms if t]
         if not terms:
             continue
@@ -33,6 +39,66 @@ def _build_fts_expr(groups: list[tuple[tuple[str, ...], tuple[str, ...]]], *, re
     if not clauses:
         return ""
     return (" AND " if require_all else " OR ").join(clauses)
+
+
+def _public_score(raw_pos: float) -> float:
+    """Format positive score cleanly: 3 decimals normally, preserving sub-milliscale values."""
+    if raw_pos <= 0.0:
+        return 0.0
+    rounded = round(raw_pos, 3)
+    return rounded if rounded > 0.0 else float(f"{raw_pos:.3g}")
+
+
+def _phrase_in(folded_text: str, terms: tuple[str, ...]) -> bool:
+    return any(f" {p} " in folded_text for t in terms if (p := wording.phrase(t)))
+
+
+def _expand_query_acronyms(con: sqlite3.Connection, query: str, groups: list[tuple[tuple[str, ...], tuple[str, ...]]]) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Expand uppercase 2-5 letter query acronyms against project titles and stored title initials."""
+    raw_acronyms = {
+        tok.word
+        for tok in wording.tokens(query[:500])
+        if 2 <= len(tok.raw) <= 5 and tok.raw.isupper() and tok.raw.isalpha() and tok.word not in wording.COMMON_ACRONYMS
+    }
+    if not raw_acronyms:
+        return groups
+
+    # Collect short candidate expansions strictly from stored project/record titles (zero external deps, bounded)
+    acronym_phrases: dict[str, list[str]] = defaultdict(list)
+    title_rows = con.execute(
+        "SELECT title FROM projects WHERE status = 'active' "
+        "UNION ALL SELECT title FROM records WHERE status != 'forgotten' ORDER BY 1 LIMIT 1000"
+    ).fetchall()
+    for row in title_rows:
+        title = str(row[0] or "")
+        words = [w for w in wording.words(title) if w not in {"the", "of", "and", "for", "to", "in", "on", "at", "a", "an"}]
+        if len(words) < 2:
+            continue
+        # Match contiguous spans of words whose initials match a queried acronym (e.g. "Central Data Exchange" -> "cde")
+        for n in range(2, min(6, len(words) + 1)):
+            for i in range(0, len(words) - n + 1):
+                initials = "".join(w[0] for w in words[i : i + n])
+                if initials in raw_acronyms:
+                    span = " ".join(words[i : i + n])
+                    if span not in acronym_phrases[initials] and len(acronym_phrases[initials]) < 4:
+                        acronym_phrases[initials].append(span)
+
+    if not acronym_phrases:
+        return groups
+
+    out: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for lit, syns in groups:
+        extra: list[str] = []
+        for term in lit:
+            if term in acronym_phrases:
+                for ph in acronym_phrases[term]:
+                    if ph not in lit and ph not in syns and ph not in extra:
+                        extra.append(ph)
+        if extra:
+            out.append((lit, tuple([*syns, *extra][:10])))
+        else:
+            out.append((lit, syns))
+    return out
 
 
 def _trim_utf8_bytes(text: str, max_bytes: int) -> str:
@@ -446,92 +512,201 @@ def search(
     if ledger_entities:
         con = connect_ro(instance_dir)
         try:
-            seen_keys: set[tuple[str, str]] = set()
-            passes = [True] + ([False] if len(groups) > 1 else [])
-            for req_all in passes:
-                if len(hits) >= cap:
-                    break
-                expr = _build_fts_expr(groups, require_all=req_all)
+            groups = _expand_query_acronyms(con, q, groups)
+            expanded_preview = [list(lit[:2] + syns[:2]) for lit, syns in groups]
+            asks_recent = bool(wording.RECENT.search(q))
+            ent_marks = ",".join("?" for _ in ledger_entities)
+            fetch_cap = max(cap * 8, 60)
+
+            candidates: dict[tuple[str, str], dict] = {}
+            passes: list[tuple[bool, bool]] = [(True, True), (True, False)]
+            if len(groups) > 1:
+                passes.append((False, False))
+
+            for req_all, lit_only in passes:
+                expr = _build_fts_expr(groups, require_all=req_all, literal_only=lit_only)
                 if not expr:
                     continue
-                ent_marks = ",".join("?" for _ in ledger_entities)
                 sql_where = ["search_fts MATCH ?", f"entity IN ({ent_marks})"]
                 params: list = [expr, *ledger_entities]
                 if project:
                     sql_where.append("project_id = ?")
                     params.append(project)
                 sql = (
-                    "SELECT entity, ref_id, project_id, kind, title, "
+                    "SELECT entity, ref_id, project_id, kind, title, body, "
                     "snippet(search_fts, 5, '[', ']', '...', 24) AS snippet, "
                     "bm25(search_fts, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank "
                     f"FROM search_fts WHERE {' AND '.join(sql_where)} "
                     "ORDER BY rank LIMIT ?"
                 )
                 try:
-                    rows = con.execute(sql, (*params, cap * 2)).fetchall()
+                    rows = con.execute(sql, (*params, fetch_cap)).fetchall()
                 except sqlite3.OperationalError:
                     rows = []
                 for row in rows:
                     k = (row["entity"], row["ref_id"])
-                    if k in seen_keys:
+                    bm25_pos = max(0.0, -float(row["rank"]))
+                    prev = candidates.get(k)
+                    if prev is None:
+                        candidates[k] = {
+                            "row": row,
+                            "bm25_pos": bm25_pos,
+                            "all_terms": req_all,
+                        }
+                    else:
+                        if req_all:
+                            prev["all_terms"] = True
+                        if bm25_pos > prev["bm25_pos"]:
+                            prev["bm25_pos"] = bm25_pos
+                            prev["row"] = row
+
+            # Collect raw candidate metadata first so recency normalization is pool-relative (zero arbitrary epoch magic).
+            enriched: list[dict] = []
+            for (_ent, _ref_id), entry_data in candidates.items():
+                row = entry_data["row"]
+                item: dict = {
+                    "entity": row["entity"],
+                    "id": row["ref_id"],
+                    "kind": row["kind"],
+                    "project_id": row["project_id"],
+                    "title": row["title"],
+                    "snippet": row["snippet"],
+                }
+                updated_at = ""
+                is_historical = False
+                if row["entity"] == "fact":
+                    frow = con.execute(
+                        "SELECT value, unit, confidence, source_id, updated_at FROM facts WHERE key = ? AND status = 'current'",
+                        (row["ref_id"],),
+                    ).fetchone()
+                    if frow is None:
                         continue
-                    seen_keys.add(k)
-                    item = {
-                        "entity": row["entity"],
-                        "id": row["ref_id"],
-                        "kind": row["kind"],
-                        "project_id": row["project_id"],
-                        "title": row["title"],
-                        "snippet": row["snippet"],
-                        "score": round(-float(row["rank"]) + (2.0 if req_all else 0.0), 3),
-                        "match_mode": "all_terms" if req_all else "any_term",
-                    }
-                    if row["entity"] == "fact":
-                        frow = con.execute(
-                            "SELECT value, unit, confidence, source_id, updated_at FROM facts WHERE key = ? AND status = 'current'",
+                    item["value"] = frow["value"]
+                    item["unit"] = frow["unit"]
+                    item["confidence"] = frow["confidence"]
+                    item["source_id"] = frow["source_id"]
+                    item["updated_at"] = frow["updated_at"]
+                    updated_at = str(frow["updated_at"] or "")
+                elif row["entity"] == "record":
+                    rrow = con.execute(
+                        "SELECT status, confidence, source_id, updated_at FROM records WHERE id = ? AND status != 'forgotten'",
+                        (row["ref_id"],),
+                    ).fetchone()
+                    if rrow is None:
+                        continue
+                    item["status"] = rrow["status"]
+                    item["confidence"] = rrow["confidence"]
+                    item["source_id"] = rrow["source_id"]
+                    item["updated_at"] = rrow["updated_at"]
+                    updated_at = str(rrow["updated_at"] or "")
+                elif row["entity"] == "source":
+                    srow = con.execute(
+                        "SELECT author, kind, created_at FROM sources WHERE id = ? AND redacted_at IS NULL",
+                        (row["ref_id"],),
+                    ).fetchone()
+                    if srow is None:
+                        continue
+                    is_current = (
+                        con.execute(
+                            "SELECT 1 FROM facts WHERE source_id = ? AND status = 'current' LIMIT 1",
                             (row["ref_id"],),
-                        ).fetchone()
-                        if frow is None:
-                            continue
-                        item["value"] = frow["value"]
-                        item["unit"] = frow["unit"]
-                        item["confidence"] = frow["confidence"]
-                        item["source_id"] = frow["source_id"]
-                        item["updated_at"] = frow["updated_at"]
-                    elif row["entity"] == "record":
-                        rrow = con.execute(
-                            "SELECT status, confidence, source_id, updated_at FROM records WHERE id = ? AND status != 'forgotten'",
+                        ).fetchone() is not None
+                        or con.execute(
+                            "SELECT 1 FROM records WHERE source_id = ? AND status != 'forgotten' LIMIT 1",
                             (row["ref_id"],),
-                        ).fetchone()
-                        if rrow is None:
-                            continue
-                        item["status"] = rrow["status"]
-                        item["confidence"] = rrow["confidence"]
-                        item["source_id"] = rrow["source_id"]
-                        item["updated_at"] = rrow["updated_at"]
-                    elif row["entity"] == "source":
-                        srow = con.execute(
-                            "SELECT author, kind, created_at FROM sources WHERE id = ? AND redacted_at IS NULL",
-                            (row["ref_id"],),
-                        ).fetchone()
-                        if srow is None:
-                            continue
-                        is_current = (
-                            con.execute(
-                                "SELECT 1 FROM facts WHERE source_id = ? AND status = 'current' LIMIT 1",
-                                (row["ref_id"],),
-                            ).fetchone() is not None
-                            or con.execute(
-                                "SELECT 1 FROM records WHERE source_id = ? AND status != 'forgotten' LIMIT 1",
-                                (row["ref_id"],),
-                            ).fetchone() is not None
-                        )
-                        item["author"] = srow["author"]
-                        item["created_at"] = srow["created_at"]
-                        item["historical"] = not is_current
-                    hits.append(item)
-                    if len(hits) >= cap:
-                        break
+                        ).fetchone() is not None
+                    )
+                    item["author"] = srow["author"]
+                    item["created_at"] = srow["created_at"]
+                    item["historical"] = not is_current
+                    is_historical = not is_current
+                    updated_at = str(srow["created_at"] or "")
+                elif row["entity"] == "project":
+                    prow = con.execute(
+                        "SELECT updated_at FROM projects WHERE id = ?",
+                        (row["ref_id"],),
+                    ).fetchone()
+                    updated_at = str(prow["updated_at"] or "") if prow else ""
+
+                folded_title = f" {wording.phrase(row['title'] or '')} "
+                folded_body = f" {wording.phrase(row['body'] or '')} "
+                folded_all = f"{folded_title}{folded_body}"
+
+                lit_groups = 0
+                syn_groups = 0
+                title_lit_groups = 0
+                title_syn_groups = 0
+                for lit, syns in groups:
+                    if _phrase_in(folded_title, lit):
+                        lit_groups += 1
+                        title_lit_groups += 1
+                    elif _phrase_in(folded_all, lit):
+                        lit_groups += 1
+                    elif _phrase_in(folded_title, syns):
+                        syn_groups += 1
+                        title_syn_groups += 1
+                    elif _phrase_in(folded_all, syns):
+                        syn_groups += 1
+
+                matched_groups = lit_groups + syn_groups
+                all_matched = 1 if (matched_groups >= len(groups) or entry_data["all_terms"]) else 0
+                if matched_groups == 0 and entry_data["bm25_pos"] > 0.0:
+                    matched_groups = 1
+
+                enriched.append({
+                    "item": item,
+                    "entity": row["entity"],
+                    "updated_at": updated_at,
+                    "is_historical": is_historical,
+                    "all_matched": all_matched,
+                    "matched_groups": matched_groups,
+                    "lit_groups": lit_groups,
+                    "title_lit_groups": title_lit_groups,
+                    "title_syn_groups": title_syn_groups,
+                    "bm25_pos": entry_data["bm25_pos"],
+                })
+
+            # Rank candidate dates cleanly from 0.0 (oldest) to 1.0 (newest) so newer notes win lexical near-ties.
+            unique_dates = sorted({e["updated_at"] for e in enriched if e["updated_at"]})
+            date_rank = (
+                {d: i / (len(unique_dates) - 1) for i, d in enumerate(unique_dates)}
+                if len(unique_dates) > 1
+                else {d: 0.0 for d in unique_dates}
+            )
+            recency_weight = 4.0 if asks_recent else 1.25
+
+            scored_items: list[tuple[tuple, dict]] = []
+            for e in enriched:
+                non_historical = 0 if e["is_historical"] else 1
+                primary_entity = 0 if e["entity"] == "source" else 1
+                rec_norm = date_rank.get(e["updated_at"], 0.0)
+                combined_score = (
+                    e["bm25_pos"]
+                    + (1.5 * e["lit_groups"])
+                    + (1.0 * e["title_lit_groups"])
+                    + (0.5 * e["title_syn_groups"])
+                    + (recency_weight * rec_norm)
+                )
+                sort_key = (
+                    e["all_matched"],
+                    e["matched_groups"],
+                    non_historical,
+                    primary_entity,
+                    combined_score,
+                    e["updated_at"],
+                )
+                item = e["item"]
+                raw_public = (
+                    (e["all_matched"] * 100.0)
+                    + (e["matched_groups"] * 10.0)
+                    + combined_score
+                ) if (e["bm25_pos"] > 0.0 or e["matched_groups"] > 0) else 0.0
+                item["score"] = _public_score(raw_public)
+                item["match_mode"] = "all_terms" if e["all_matched"] else "any_term"
+                scored_items.append((sort_key, item))
+
+            scored_items.sort(key=lambda pair: pair[0], reverse=True)
+            hits = [item for _sk, item in scored_items[:cap]]
         finally:
             con.close()
 

@@ -8,6 +8,7 @@ import re
 import sqlite3
 import tarfile
 import tempfile
+import tomllib
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
@@ -15,6 +16,7 @@ from pathlib import Path
 from brill_brain import SCHEMA_VERSION, __version__
 from brill_brain.config import (
     BrainConfig,
+    default_ledger_name,
     load_config,
     local_timezone,
     render_brain_toml,
@@ -73,35 +75,99 @@ def _load_schema_sql() -> str:
     return files("brill_brain").joinpath("schema.sql").read_text(encoding="utf-8")
 
 
+def _toml_header(line: str) -> str | None:
+    """Extract normalized TOML table header (ignoring trailing `# comments`), or None."""
+    stripped = line.strip()
+    if not stripped.startswith("["):
+        return None
+    # Strip trailing comment outside brackets
+    in_sq = False
+    in_dq = False
+    for idx, ch in enumerate(stripped):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq and (idx == 0 or stripped[idx - 1] != "\\"):
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            stripped = stripped[:idx].rstrip()
+            break
+    if stripped.startswith("[") and stripped.endswith("]"):
+        return stripped
+    return None
+
+
 def set_sessions_record(instance_dir: str | Path, enabled: bool) -> None:
-    """Persist [sessions] record = true/false cleanly inside an existing brain.toml."""
+    """Persist [sessions] record = true/false cleanly inside an existing brain.toml, validating TOML before replacing."""
     toml_path = Path(instance_dir).expanduser().resolve() / "brain.toml"
     text = toml_path.read_text(encoding="utf-8")
+    # Ensure existing file is valid TOML before mutating
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise StoreError(f"existing {toml_path} is not valid TOML: {exc}") from exc
+
     target_val = "true" if enabled else "false"
-    # Replace record = true|false inside the [sessions] section
     lines = text.splitlines()
     in_sessions = False
+    sessions_idx: int | None = None
     replaced = False
     out: list[str] = []
     for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            in_sessions = stripped == "[sessions]"
-        elif in_sessions and re.match(r"^record\s*=\s*(?:true|false)\b", stripped):
+        hdr = _toml_header(line)
+        if hdr is not None:
+            in_sessions = hdr == "[sessions]"
+            if in_sessions and sessions_idx is None:
+                sessions_idx = len(out)
+        elif in_sessions and re.match(r"^\s*record\s*=", line):
             out.append(f"record = {target_val}")
             replaced = True
             continue
         out.append(line)
     if not replaced:
-        if any(l.strip() == "[sessions]" for l in out):
-            idx = next(i for i, l in enumerate(out) if l.strip() == "[sessions]")
-            out.insert(idx + 1, f"record = {target_val}")
+        if sessions_idx is not None:
+            out.insert(sessions_idx + 1, f"record = {target_val}")
         else:
             out.extend(["", "[sessions]", f"record = {target_val}"])
+
+    rendered = "\n".join(out) + "\n"
+    try:
+        parsed = tomllib.loads(rendered)
+    except tomllib.TOMLDecodeError as exc:
+        raise StoreError(f"refusing to write invalid brain.toml: {exc}") from exc
+    if not isinstance(parsed.get("sessions"), dict) or parsed["sessions"].get("record") is not enabled:
+        raise StoreError("refusing to write brain.toml: rendered [sessions].record did not validate")
+
     tmp = toml_path.with_name(f".{toml_path.name}.{os.getpid()}.tmp")
-    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    tmp.write_text(rendered, encoding="utf-8")
     os.replace(tmp, toml_path)
     _chmod_private(toml_path)
+
+
+def check_writable(instance_dir: str | Path) -> tuple[bool, str]:
+    """Verify SQLite ledger and directory accept a real write transaction cleanly without persisting any change."""
+    path = db_path(instance_dir)
+    if not path.is_file():
+        return False, f"database file missing: {path}"
+    if not os.access(path, os.W_OK):
+        return False, f"database file is read-only: {path}"
+    if not os.access(path.parent, os.W_OK):
+        return False, f"instance directory is read-only: {path.parent}"
+    try:
+        con = connect_rw(instance_dir)
+    except Exception as exc:
+        return False, str(exc)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        # Force an actual B-tree/WAL write attempt, then immediately roll back so zero rows change.
+        con.execute("PRAGMA user_version = " + str(int(con.execute("PRAGMA user_version").fetchone()[0])))
+        con.rollback()
+        return True, "writable"
+    except sqlite3.Error as exc:
+        if con.in_transaction:
+            con.rollback()
+        return False, str(exc)
+    finally:
+        con.close()
 
 
 def init_instance(
@@ -116,7 +182,7 @@ def init_instance(
 ) -> dict:
     """Create (or update opt-in flags on) a brill-brain instance with schema, starter projects, brain.toml, and ROUTER.md."""
     root = Path(instance_dir).expanduser().resolve()
-    brain_name = sanitize_name(name or root.name or "personal")
+    brain_name = sanitize_name(name or root.name or default_ledger_name(principal))
     tz = (timezone_name or local_timezone()).strip() or "UTC"
 
     root.mkdir(parents=True, exist_ok=True)
@@ -158,8 +224,9 @@ def init_instance(
         con.executescript(_load_schema_sql())
         now = utc_now()
         for pid, title, desc in (
-            ("general", "General", "Default project for everyday notes, actions and facts."),
-            ("personal", "Personal", "Personal preferences, workflows and working style."),
+            ("personal", "Personal", "Personal preferences, life admin and working style."),
+            ("work", "Work", "Work projects, colleagues, systems and employer context."),
+            ("general", "General", "Shared notes, actions and facts across spaces."),
         ):
             con.execute(
                 """

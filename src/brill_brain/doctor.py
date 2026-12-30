@@ -17,22 +17,28 @@ from brill_brain.connect import (
     smoke_test_mcp,
 )
 from brill_brain.sessions.store import sessions_status
-from brill_brain.store import verify_integrity
+from brill_brain.store import check_writable, verify_integrity
 
 
 def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | None = None) -> dict:
-    """Inspect SQLite health, UTF-8 TOC size, MCP stdio server, real harness configs, and optional MCP round-trip smoke."""
+    """Inspect SQLite health, writeability, UTF-8 TOC size, MCP stdio server, real harness configs, and optional MCP round-trip smoke."""
     inst = Path(instance_dir).expanduser().resolve()
     checks: list[dict] = []
 
-    # 1. Config & SQLite integrity
+    # 1. Config, SQLite integrity, and write capability (M8: catch read-only ledgers even without --smoke)
     try:
         cfg = load_config(inst)
         integ = verify_integrity(inst)
+        writable, write_detail = check_writable(inst)
         checks.append({
             "name": "sqlite_integrity",
             "status": "pass" if integ["ok"] else "fail",
             "detail": f"schema v{integ['schema_version']}, integrity={integ['integrity_check']}, counts={integ['counts']}",
+        })
+        checks.append({
+            "name": "sqlite_writable",
+            "status": "pass" if writable else "fail",
+            "detail": write_detail,
         })
     except Exception as exc:
         return {
@@ -54,19 +60,28 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
     except Exception as exc:
         checks.append({"name": "deterministic_toc", "status": "fail", "detail": str(exc)})
 
-    # 3. Sessions status
-    sess = sessions_status(inst)
-    checks.append({
-        "name": "sessions_archive",
-        "status": "pass",
-        "detail": f"record={cfg.sessions.record}, sessions={sess['sessions']}, messages={sess['messages']}",
-    })
+    # 3. Sessions status & integrity (M8: structured failure on corrupt sessions.sqlite3, never uncaught exception)
+    try:
+        sess = sessions_status(inst)
+        sess_ok = sess.get("integrity") in ("absent", "ok")
+        checks.append({
+            "name": "sessions_archive",
+            "status": "pass" if sess_ok else "fail",
+            "detail": f"record={cfg.sessions.record}, integrity={sess.get('integrity')}, sessions={sess['sessions']}, messages={sess['messages']}",
+        })
+    except Exception as exc:
+        checks.append({"name": "sessions_archive", "status": "fail", "detail": f"corrupt or unreadable sessions.sqlite3: {exc}"})
 
-    # 4. MCP stdio handshake + real harness config readback
+    # 4. MCP stdio handshake + real harness config readback (with live verification of each registered executable)
     entry = None
+    smoke_cache: dict[tuple[str, tuple[str, ...]], dict] = {}
     try:
         entry = make_entry(inst, command=command)
         mcp = smoke_test_mcp(entry)
+        try:
+            smoke_cache[(str(Path(entry.command).resolve()), tuple(entry.args))] = mcp
+        except OSError:
+            pass
         checks.append({
             "name": "mcp_stdio_handshake",
             "status": "pass" if mcp.get("ok") else "fail",
@@ -75,10 +90,10 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
     except ConnectError as exc:
         checks.append({"name": "mcp_stdio_handshake", "status": "warn", "detail": str(exc)})
 
-    # 5. Inspect actual JSON and CLI harness configs (never silently verify missing/broken/unchecked entries!)
+    # 5. Inspect actual JSON and CLI harness configs (never silently verify missing/broken/disabled/unchecked entries!)
     harnesses = detect_harnesses()
     if entry is not None:
-        cfg_checks = inspect_json_harnesses(entry) + inspect_cli_harnesses(entry)
+        cfg_checks = inspect_json_harnesses(entry, smoke_cache=smoke_cache) + inspect_cli_harnesses(entry, smoke_cache=smoke_cache)
         broken = [c for c in cfg_checks if c["status"] == "broken"]
         warn_items = [c for c in cfg_checks if c["status"] in ("missing", "mismatch", "unchecked")]
         configured = [c for c in cfg_checks if c["status"] == "configured"]

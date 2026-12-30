@@ -126,7 +126,7 @@ def test_h6_preview_installs_zero_files_and_apply_installs_offline(tmp_path: Pat
     assert bin_path.is_file()
 
     p_doc = subprocess.run(
-        [str(bin_path), "doctor", "--smoke", "--instance", str(clean_home / "Brains" / "personal")],
+        [str(bin_path), "doctor", "--smoke", "--instance", str(clean_home / "Brains" / "morgan-ledger")],
         env=env, capture_output=True, text=True, check=False,
     )
     assert p_doc.returncode == 0, p_doc.stderr
