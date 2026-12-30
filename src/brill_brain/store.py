@@ -60,6 +60,77 @@ def connect_rw(instance_dir: str | Path) -> sqlite3.Connection:
     return con
 
 
+def ensure_maintenance_table(con: sqlite3.Connection) -> None:
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS maintenance_state (
+            key        TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def has_pending_physical_scrub(con: sqlite3.Connection) -> str | None:
+    """Return pending physical-scrub reason if recorded in maintenance_state, else None."""
+    try:
+        row = con.execute(
+            "SELECT value FROM maintenance_state WHERE key = 'pending_physical_scrub'"
+        ).fetchone()
+        return str(row[0]) if row else None
+    except sqlite3.OperationalError:
+        return None
+
+
+def set_pending_physical_scrub(con: sqlite3.Connection, reason: str) -> None:
+    ensure_maintenance_table(con)
+    con.execute(
+        """
+        INSERT OR REPLACE INTO maintenance_state (key, value, updated_at)
+        VALUES ('pending_physical_scrub', ?, ?)
+        """,
+        (reason, utc_now()),
+    )
+    con.commit()
+
+
+def clear_pending_physical_scrub_in_tx(con: sqlite3.Connection) -> None:
+    ensure_maintenance_table(con)
+    con.execute("DELETE FROM maintenance_state WHERE key = 'pending_physical_scrub'")
+
+
+def run_physical_vacuum_and_checkpoint(con: sqlite3.Connection) -> tuple[bool, str]:
+    """Compact free pages (VACUUM) and truncate WAL, verifying zero uncheckpointed frames remain.
+
+    H4: Checks both VACUUM success and `PRAGMA wal_checkpoint(TRUNCATE)` return tuple `(busy, log, checkpointed)`
+    so concurrent read-only snapshots never silently report physical deletion complete.
+    Uses a short busy_timeout (250 ms) during compaction so active readers don't stall CLI forget for 5 seconds.
+    """
+    prev_timeout = int(con.execute("PRAGMA busy_timeout").fetchone()[0])
+    try:
+        con.execute("PRAGMA busy_timeout = 250")
+        con.execute("VACUUM")
+        row = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if row is None:
+            return False, "WAL checkpoint returned no status"
+        busy, log_frames, ckpt_frames = int(row[0]), int(row[1]), int(row[2])
+        if busy != 0 or (log_frames > 0 and ckpt_frames < log_frames):
+            return (
+                False,
+                f"WAL checkpoint incomplete while another reader holds a snapshot "
+                f"(busy={busy}, log={log_frames}, checkpointed={ckpt_frames})",
+            )
+        return True, "scrubbed"
+    except sqlite3.OperationalError as exc:
+        return False, f"physical compaction deferred while another connection holds a snapshot ({exc})"
+    finally:
+        try:
+            con.execute(f"PRAGMA busy_timeout = {prev_timeout}")
+        except sqlite3.Error:
+            pass
+
+
 def connect_ro(instance_dir: str | Path) -> sqlite3.Connection:
     path = db_path(instance_dir)
     if not path.is_file():
@@ -284,6 +355,7 @@ def verify_integrity(instance_dir: str | Path) -> dict:
             con.execute("SELECT count(*) FROM search_fts").fetchone()
         except sqlite3.Error:
             fts_ok = False
+        pending_scrub = has_pending_physical_scrub(con)
     finally:
         con.close()
     return {
@@ -293,6 +365,7 @@ def verify_integrity(instance_dir: str | Path) -> dict:
         "fts_ok": fts_ok,
         "name": cfg.name,
         "counts": counts,
+        "pending_physical_scrub": pending_scrub,
     }
 
 

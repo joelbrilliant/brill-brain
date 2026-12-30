@@ -32,8 +32,11 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
         writable, write_detail = check_writable(inst)
         checks.append({
             "name": "sqlite_integrity",
-            "status": "pass" if integ["ok"] else "fail",
-            "detail": f"schema v{integ['schema_version']}, integrity={integ['integrity_check']}, counts={integ['counts']}",
+            "status": "fail" if not integ["ok"] else ("warn" if integ.get("pending_physical_scrub") else "pass"),
+            "detail": (
+                f"schema v{integ['schema_version']}, integrity={integ['integrity_check']}, counts={integ['counts']}"
+                + (f"; pending physical scrub: {integ['pending_physical_scrub']}" if integ.get("pending_physical_scrub") else "")
+            ),
         })
         checks.append({
             "name": "sqlite_writable",
@@ -64,10 +67,14 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
     try:
         sess = sessions_status(inst, check_integrity=True)
         sess_ok = sess.get("integrity") in ("absent", "ok")
+        pending_sess = sess.get("pending_physical_scrub")
         checks.append({
             "name": "sessions_archive",
-            "status": "pass" if sess_ok else "fail",
-            "detail": f"record={cfg.sessions.record}, integrity={sess.get('integrity')}, sessions={sess['sessions']}, messages={sess['messages']}",
+            "status": "fail" if not sess_ok else ("warn" if pending_sess else "pass"),
+            "detail": (
+                f"record={cfg.sessions.record}, integrity={sess.get('integrity')}, sessions={sess['sessions']}, messages={sess['messages']}"
+                + (f"; pending physical scrub: {pending_sess}" if pending_sess else "")
+            ),
         })
     except Exception as exc:
         checks.append({"name": "sessions_archive", "status": "fail", "detail": f"corrupt or unreadable sessions.sqlite3: {exc}"})
@@ -79,7 +86,7 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
         entry = make_entry(inst, command=command)
         mcp = smoke_test_mcp(entry)
         try:
-            smoke_cache[(str(Path(entry.command).resolve()), tuple(entry.args), (), "")] = mcp
+            smoke_cache[(entry.command, str(Path(entry.command).resolve()), tuple(entry.args), (), "")] = mcp
         except OSError:
             pass
         checks.append({

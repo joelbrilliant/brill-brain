@@ -225,16 +225,40 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
 
 
 def resolve_instance(instance: str | Path | None = None) -> Path:
-    """Resolve the active brain directory from flag, env var, or default."""
+    """Resolve the active brain directory from flag, env var, or ~/Brains discovery.
+
+    L2: Consistent across `init`, `setup`, and implicit CLI commands:
+    1. Explicit `--instance`
+    2. `BRILL_BRAIN_INSTANCE` env var
+    3. `~/Brains/my-ledger` (if initialized)
+    4. `~/Brains/personal` (legacy v0.1.0 default, if initialized)
+    5. Sole initialized ledger under `~/Brains/*` (e.g. `~/Brains/jordan-ledger`)
+       - If multiple named ledgers exist without my-ledger/personal, raises ConfigError instead of guessing!
+    6. Fallback path `~/Brains/my-ledger` when no ledgers exist yet.
+    """
     if instance:
         return Path(instance).expanduser().resolve()
     env = os.environ.get("BRILL_BRAIN_INSTANCE", "").strip()
     if env:
         return Path(env).expanduser().resolve()
-    default = (Path.home() / "Brains" / "my-ledger").resolve()
-    if default.is_dir():
+    brains_root = (Path.home() / "Brains").resolve()
+    default = brains_root / "my-ledger"
+    if (default / "brain.toml").is_file():
         return default
-    legacy = (Path.home() / "Brains" / "personal").resolve()
-    if legacy.is_dir():
+    legacy = brains_root / "personal"
+    if (legacy / "brain.toml").is_file():
         return legacy
+    if brains_root.is_dir():
+        found = sorted(
+            child.resolve()
+            for child in brains_root.iterdir()
+            if child.is_dir() and (child / "brain.toml").is_file()
+        )
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            names = ", ".join(p.name for p in found)
+            raise ConfigError(
+                f"multiple ledgers found in {brains_root} ({names}); pass --instance or set BRILL_BRAIN_INSTANCE"
+            )
     return default

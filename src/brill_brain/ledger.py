@@ -14,7 +14,14 @@ import sqlite3
 from pathlib import Path
 
 from brill_brain.config import FACT_KEY_RE, load_config, sanitize_name
-from brill_brain.store import connect_rw, utc_now
+from brill_brain.store import (
+    clear_pending_physical_scrub_in_tx,
+    connect_rw,
+    has_pending_physical_scrub,
+    run_physical_vacuum_and_checkpoint,
+    set_pending_physical_scrub,
+    utc_now,
+)
 
 REDACTED_MARKER = "[redacted]"
 VALID_RECORD_KINDS = ("note", "preference", "decision", "checkpoint", "action")
@@ -406,6 +413,7 @@ def remember(
                 now=now,
             )
             con.commit()
+            _retry_pending_ledger_scrub(con)
             return out
 
         # Record (note, preference, decision, checkpoint, action)
@@ -588,6 +596,7 @@ def remember(
             now=now,
         )
         con.commit()
+        _retry_pending_ledger_scrub(con)
         return out
     except Exception:
         if con.in_transaction:
@@ -802,6 +811,47 @@ def correct(
         con.close()
 
 
+def _retry_pending_ledger_scrub(con: sqlite3.Connection) -> None:
+    """If an earlier contended forget left physical compaction pending, finish it cleanly once uncontended."""
+    if has_pending_physical_scrub(con) is None:
+        return
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        clear_pending_physical_scrub_in_tx(con)
+        con.commit()
+    except sqlite3.OperationalError:
+        if con.in_transaction:
+            con.rollback()
+        return
+    ok, detail = run_physical_vacuum_and_checkpoint(con)
+    if not ok:
+        set_pending_physical_scrub(con, detail)
+
+
+def _finish_ledger_forget_scrub(
+    con: sqlite3.Connection,
+    *,
+    change_id: str,
+    base_receipt: dict,
+    out: dict,
+) -> dict:
+    """Run physical VACUUM + WAL checkpoint after ledger forget commit; persist pending state and warn honestly if blocked."""
+    ok, detail = run_physical_vacuum_and_checkpoint(con)
+    out["physical_scrub_complete"] = ok
+    if not ok:
+        warning = f"logical deletion committed, but physical compaction deferred: {detail}"
+        out["physical_scrub_warning"] = warning
+        set_pending_physical_scrub(con, detail)
+        stored_receipt = {**base_receipt, "physical_scrub_complete": False, "physical_scrub_warning": warning}
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            "UPDATE write_log SET receipt_json = ? WHERE change_id = ?",
+            (json.dumps(stored_receipt, sort_keys=True), change_id),
+        )
+        con.commit()
+    return out
+
+
 def _redact_sources(con: sqlite3.Connection, source_ids: set[str], now: str) -> None:
     for sid in source_ids:
         if not sid:
@@ -875,20 +925,51 @@ def forget(
         finally:
             con.close()
 
-        # Now purge session rows + write local tombstone in sessions.sqlite3.
-        # If sessions.sqlite3 is temporarily locked, reads AND sessions_query immediately block/suppress
-        # until purge completes, and the stored write_log receipt records archive_purged=false + warning.
+        # Now purge session rows + write local tombstone + physical FTS5/WAL scrub in sessions.sqlite3.
+        # H4: Report incomplete physical deletion honestly in BOTH returned dict and stored write_log receipt!
         try:
-            forget_session(instance_dir, sid)
-            out["archive_purged"] = True
+            fres = forget_session(instance_dir, sid)
+            phys_ok = bool(fres.get("physical_scrub_complete", False))
+            out["archive_purged"] = phys_ok
+            out["physical_scrub_complete"] = phys_ok
+            if not phys_ok:
+                warning = (
+                    f"session logically deleted and hidden from reads, but physical archive compaction "
+                    f"is pending: {fres.get('physical_scrub_detail', 'concurrent reader active')}"
+                )
+                out["purge_warning"] = warning
+                out["physical_scrub_warning"] = warning
+                stored_receipt = {
+                    **base_receipt,
+                    "archive_purged": False,
+                    "physical_scrub_complete": False,
+                    "purge_warning": warning,
+                    "physical_scrub_warning": warning,
+                }
+                rcon = connect_rw(instance_dir)
+                try:
+                    rcon.execute("BEGIN IMMEDIATE")
+                    rcon.execute(
+                        "UPDATE write_log SET receipt_json = ? WHERE change_id = ?",
+                        (json.dumps(stored_receipt, sort_keys=True), cid),
+                    )
+                    rcon.commit()
+                finally:
+                    rcon.close()
         except sqlite3.OperationalError as exc:
             warning = (
                 f"session tombstoned in ledger; reads hidden and sessions_query blocked until "
                 f"sessions.sqlite3 purge completes ({exc})"
             )
             out["archive_purged"] = False
+            out["physical_scrub_complete"] = False
             out["purge_warning"] = warning
-            stored_receipt = {**base_receipt, "archive_purged": False, "purge_warning": warning}
+            stored_receipt = {
+                **base_receipt,
+                "archive_purged": False,
+                "physical_scrub_complete": False,
+                "purge_warning": warning,
+            }
             rcon = connect_rw(instance_dir)
             try:
                 rcon.execute("BEGIN IMMEDIATE")
@@ -930,6 +1011,7 @@ def forget(
                 (json.dumps({"status": "redacted", "entity": "fact", "id": target}), target),
             )
             _delete_fts(con, "fact", target)
+            clear_pending_physical_scrub_in_tx(con)
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at) VALUES ('fact', ?, ?, ?, ?)",
@@ -951,12 +1033,7 @@ def forget(
                 now=now,
             )
             con.commit()
-            try:
-                con.execute("VACUUM")
-                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.OperationalError:
-                pass
-            return out
+            return _finish_ledger_forget_scrub(con, change_id=cid, base_receipt=receipt, out=out)
 
         if rec is not None:
             hist_sources = {
@@ -984,6 +1061,7 @@ def forget(
                 (json.dumps({"status": "redacted", "entity": "record", "id": target}), target),
             )
             _delete_fts(con, "record", target)
+            clear_pending_physical_scrub_in_tx(con)
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at) VALUES ('record', ?, ?, ?, ?)",
@@ -1012,12 +1090,7 @@ def forget(
                 now=now,
             )
             con.commit()
-            try:
-                con.execute("VACUUM")
-                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.OperationalError:
-                pass
-            return out
+            return _finish_ledger_forget_scrub(con, change_id=cid, base_receipt=receipt, out=out)
 
         raise LedgerError(f"no fact, record, or session found with id/key {target!r}")
     except Exception:
@@ -1236,6 +1309,7 @@ def checkpoint(
             now=now,
         )
         con.commit()
+        _retry_pending_ledger_scrub(con)
         return out
     except Exception:
         if con.in_transaction:

@@ -21,7 +21,16 @@ from brill_brain.sessions.adapters import (
     load_messages,
     single_line,
 )
-from brill_brain.store import SESSIONS_FILENAME, StoreError, connect_ro as connect_ledger_ro, utc_now
+from brill_brain.store import (
+    SESSIONS_FILENAME,
+    StoreError,
+    clear_pending_physical_scrub_in_tx,
+    connect_ro as connect_ledger_ro,
+    has_pending_physical_scrub,
+    run_physical_vacuum_and_checkpoint,
+    set_pending_physical_scrub,
+    utc_now,
+)
 
 _SESSIONS_SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -54,6 +63,12 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS forgotten_sessions (
     id           TEXT PRIMARY KEY,
     forgotten_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_fk, seq);
@@ -126,16 +141,20 @@ def _ledger_forgotten_sessions(instance_dir: str | Path) -> set[str]:
         lcon.close()
 
 
-def _scrub_sessions_fts_and_vacuum(con: sqlite3.Connection) -> None:
-    """Physically purge deleted tokens from FTS5 shadow tables (`messages_fts_data`) and WAL/DB pages."""
-    con.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+def _scrub_sessions_fts_and_vacuum(con: sqlite3.Connection, *, rebuild_fts: bool = True) -> tuple[bool, str]:
+    """Physically purge deleted tokens from FTS5 shadow tables (`messages_fts_data`) and WAL/DB pages.
+
+    H4: Checks VACUUM + `PRAGMA wal_checkpoint(TRUNCATE)` result; records `pending_physical_scrub` if
+    a concurrent reader blocked full physical compaction so callers can report honestly and retry later.
+    """
+    clear_pending_physical_scrub_in_tx(con)
+    if rebuild_fts:
+        con.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
     con.commit()
-    try:
-        con.execute("VACUUM")
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    except sqlite3.OperationalError:
-        # FTS5 rebuild already committed; VACUUM may retry on next forget/sync if another reader holds a snapshot.
-        pass
+    ok, detail = run_physical_vacuum_and_checkpoint(con)
+    if not ok:
+        set_pending_physical_scrub(con, detail)
+    return ok, detail
 
 
 def session_exists(instance_dir: str | Path, session_id: str) -> bool:
@@ -202,9 +221,11 @@ def sync_sessions(
     try:
         # Mirror any durable tombstones from brain.sqlite3 (survives backup restore!)
         ledger_fgt = _ledger_forgotten_sessions(instance_dir)
+        physical_scrub_ok = True
+        physical_scrub_warning = ""
+        purged_any = False
         if ledger_fgt:
             now = utc_now()
-            purged_any = False
             for fsid in ledger_fgt:
                 had_rows = (
                     con.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (fsid,)).fetchone() is not None
@@ -218,9 +239,15 @@ def sync_sessions(
                 if had_rows:
                     purged_any = True
             if purged_any:
-                _scrub_sessions_fts_and_vacuum(con)
+                physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
+                if not physical_scrub_ok:
+                    physical_scrub_warning = detail
             else:
                 con.commit()
+        if not purged_any and has_pending_physical_scrub(con) is not None:
+            physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=False)
+            if not physical_scrub_ok:
+                physical_scrub_warning = detail
 
         # Key cache by full_id (per-session!) AND by source_path for single-session transcript files.
         known_by_id: dict[str, SessionDescriptor] = {}
@@ -318,6 +345,8 @@ def sync_sessions(
         "sessions_indexed": indexed_sessions,
         "messages_indexed": indexed_messages,
         "skipped_secrets": skipped_secrets,
+        "physical_scrub_complete": physical_scrub_ok,
+        **({"physical_scrub_warning": physical_scrub_warning} if physical_scrub_warning else {}),
         "totals": totals,
         "root_errors": errors,
     }
@@ -328,7 +357,7 @@ def sessions_status(instance_dir: str | Path, *, check_integrity: bool = False) 
     fgt_ledger = len(_ledger_forgotten_sessions(instance_dir))
     con = _connect_ro(instance_dir)
     if con is None:
-        return {"sessions": 0, "messages": 0, "forgotten": fgt_ledger, "by_harness": {}, "integrity": "absent"}
+        return {"sessions": 0, "messages": 0, "forgotten": fgt_ledger, "by_harness": {}, "integrity": "absent", "pending_physical_scrub": None}
     try:
         integ = str(con.execute("PRAGMA integrity_check").fetchone()[0]) if check_integrity else "skipped"
         sess_n = int(con.execute("SELECT count(*) FROM sessions").fetchone()[0])
@@ -338,9 +367,17 @@ def sessions_status(instance_dir: str | Path, *, check_integrity: bool = False) 
             r["harness"]: int(r["n"])
             for r in con.execute("SELECT harness, count(*) AS n FROM sessions GROUP BY harness").fetchall()
         }
+        pending_scrub = has_pending_physical_scrub(con)
     finally:
         con.close()
-    return {"sessions": sess_n, "messages": msg_n, "forgotten": fgt_n, "by_harness": by_h, "integrity": integ}
+    return {
+        "sessions": sess_n,
+        "messages": msg_n,
+        "forgotten": fgt_n,
+        "by_harness": by_h,
+        "integrity": integ,
+        "pending_physical_scrub": pending_scrub,
+    }
 
 
 def _unpurged_forgotten_sessions(instance_dir: str | Path, con: sqlite3.Connection) -> list[str]:
@@ -493,7 +530,7 @@ def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int 
 
 
 def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float = 5.0) -> dict:
-    """Remove a session, tombstone it, and physically rebuild FTS5 + VACUUM so zero tokens survive in shadow blocks."""
+    """Remove a session, tombstone it, and physically rebuild FTS5 + VACUUM + checkpoint, reporting honestly if a reader blocks compaction."""
     sid = session_id.split("#", 1)[0].strip()
     con = _connect_rw(instance_dir, timeout=timeout)
     try:
@@ -505,10 +542,15 @@ def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float 
             "INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)",
             (sid, utc_now()),
         )
-        _scrub_sessions_fts_and_vacuum(con)
+        physical_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
     finally:
         con.close()
-    return {"status": "forgotten", "id": sid}
+    return {
+        "status": "forgotten",
+        "id": sid,
+        "physical_scrub_complete": physical_ok,
+        "physical_scrub_detail": detail,
+    }
 
 
 _ALLOWED_SESSION_TABLES = frozenset({"sessions", "messages", "messages_fts", "forgotten_sessions"})

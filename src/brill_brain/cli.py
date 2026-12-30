@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -189,8 +190,12 @@ def main(argv: list[str] | None = None) -> int:
             return mcp_server.serve(resolve_instance(ns.instance))
 
         if ns.cmd == "init":
+            env_inst = os.environ.get("BRILL_BRAIN_INSTANCE", "").strip()
             if ns.instance:
                 inst = resolve_instance(ns.instance)
+                init_name = ns.name
+            elif env_inst:
+                inst = Path(env_inst).expanduser().resolve()
                 init_name = ns.name
             else:
                 init_name = sanitize_name(ns.name) if ns.name else default_ledger_name(ns.principal)
