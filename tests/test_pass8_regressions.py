@@ -189,12 +189,10 @@ def test_pass8_h2_yaml_diagnostics_never_disclose_unrelated_env_values(tmp_path:
         blob = json.dumps(payload)
         assert "SampleText28" not in blob, (label, blob)
         assert "2026-01-01" not in blob, (label, blob)
-    # File stays untouched and error reports field + types cleanly (if PyYAML is installed)
+    # File stays untouched and error reports field cleanly with ZERO value disclosure in BOTH modes!
     assert hcfg.read_text(encoding="utf-8") == divergent_env_yaml
-    has_yaml, _, _ = connect._optional_pyyaml_load("a: 1\n")
-    if has_yaml:
-        assert conn["results"][0]["status"] == "incomplete"
-        assert "WHEN" in conn["results"][0]["message"] and "date vs str" in conn["results"][0]["message"]
+    assert conn["results"][0]["status"] == "incomplete"
+    assert "WHEN" in conn["results"][0]["message"]
 
 
 def test_pass8_m1_legacy_plaintext_pending_scrub_retries_without_json_error(tmp_path: Path, monkeypatch) -> None:

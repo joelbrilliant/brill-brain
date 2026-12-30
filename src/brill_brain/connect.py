@@ -392,9 +392,20 @@ _YAML11_NONSTRING_WORDS = frozenset({
     "true", "false", "yes", "no", "on", "off",
     "null", "~", ".nan", ".inf", "+.inf", "-.inf",
 })
-_YAML_INT_RE = re.compile(r"^[-+]?(?:0|[1-9][0-9]*|0x[0-9a-fA-F]+|0[0-7]+)$")
+_YAML_PLAIN_INT_RE = re.compile(r"^[-+]?(?:0|[1-9][0-9]*)$")
+_YAML_HEX_INT_RE = re.compile(r"^[-+]?0x[0-9a-fA-F]+$")
 _YAML_FLOAT_RE = re.compile(r"^[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$")
-_YAML_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[Tt ].*)?$")
+_YAML_AMBIGUOUS_NONSTRING_RE = re.compile(
+    r"^(?:"
+    r"[-+]?0[0-7_]+"
+    r"|[-+]?0b[01_]+"
+    r"|[-+]?0x[0-9a-fA-F]*_[0-9a-fA-F_]*"
+    r"|[-+]?[1-9][0-9_]*_[0-9_]*"
+    r"|[-+]?(?:[0-9_]*_[0-9_]*\.[0-9_]*|[0-9_]*\.[0-9_]*_[0-9_]*)(?:[eE][-+]?[0-9]+)?"
+    r"|[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?"
+    r"|\d{4}-\d{2}-\d{2}(?:(?:[Tt]|[ \t]+)\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:[ \t]*(?:Z|[-+]\d{1,2}(?::\d{2})?))?)?"
+    r")$"
+)
 _BLOCK_SCALAR_HDR_RE = re.compile(r"^[|>](?:([1-9])([-+])?|([-+])([1-9])?)?$")
 
 
@@ -403,7 +414,12 @@ def _is_yaml11_nonstring_unquoted(s: str) -> bool:
         return True
     if s.lower() in _YAML11_NONSTRING_WORDS:
         return True
-    if _YAML_INT_RE.match(s) or _YAML_FLOAT_RE.match(s) or _YAML_DATE_RE.match(s):
+    if (
+        _YAML_PLAIN_INT_RE.match(s)
+        or _YAML_HEX_INT_RE.match(s)
+        or _YAML_FLOAT_RE.match(s)
+        or _YAML_AMBIGUOUS_NONSTRING_RE.match(s)
+    ):
         return True
     return False
 
@@ -422,8 +438,8 @@ def _parse_yaml_key(raw: str, *, context: str) -> str:
     return s
 
 
-def _parse_yaml_typed_scalar(raw: str):
-    """Parse a YAML scalar preserving bool/int/float/null types to stay aligned with PyYAML (M2)."""
+def _parse_yaml_typed_scalar(raw: str, *, context: str = "YAML value"):
+    """Parse a YAML scalar preserving bool/int/float/null types and rejecting ambiguous YAML 1.1 non-strings (M2)."""
     s = _strip_yaml_comment(raw)
     if not s:
         return None
@@ -436,9 +452,11 @@ def _parse_yaml_typed_scalar(raw: str):
         return True
     if low in ("false", "no", "off"):
         return False
-    if re.fullmatch(r"[-+]?(?:0|[1-9][0-9]*)", s):
+    if low in (".nan", ".inf", "+.inf", "-.inf") or _YAML_AMBIGUOUS_NONSTRING_RE.match(s):
+        raise ValueError(f"ambiguous unquoted YAML scalar for {context}; quote it as a string")
+    if _YAML_PLAIN_INT_RE.match(s):
         return int(s)
-    if re.fullmatch(r"[-+]?0x[0-9a-fA-F]+", s):
+    if _YAML_HEX_INT_RE.match(s):
         return int(s, 16)
     if _YAML_FLOAT_RE.match(s):
         return float(s)
@@ -750,7 +768,7 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
             item_raw = _strip_yaml_comment(stripped[2:] if stripped.startswith("- ") else "")
             if item_raw.startswith(("{", "[", "|", ">", "&", "*", "!")):
                 raise ValueError(f"unsupported YAML list item at line {line_no} inside mcp_servers.{cur_name}.args")
-            cur_srv["args"].append(_parse_yaml_typed_scalar(item_raw))
+            cur_srv["args"].append(_parse_yaml_typed_scalar(item_raw, context=f"mcp_servers.{cur_name}.args"))
             continue
 
         if sub_kind == "env":
@@ -770,7 +788,7 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
             ev_clean = _strip_yaml_comment(ev_raw)
             if ev_clean.startswith(("{", "[", "|", ">", "&", "*", "!")):
                 raise ValueError(f"unsupported YAML env value for mcp_servers.{cur_name}.env.{ek}")
-            cur_srv["env"][ek] = _parse_yaml_typed_scalar(ev_raw)
+            cur_srv["env"][ek] = _parse_yaml_typed_scalar(ev_raw, context=f"mcp_servers.{cur_name}.env.{ek}")
             continue
 
         if sub_kind == "other_nested":
@@ -836,7 +854,7 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
         elif k in ("command", "url", "cwd"):
             if v_clean.startswith(("{", "[")):
                 raise ValueError(f"unsupported inline collection for mcp_servers.{cur_name}.{k}")
-            cur_srv[k] = _parse_yaml_typed_scalar(v_raw)
+            cur_srv[k] = _parse_yaml_typed_scalar(v_raw, context=f"mcp_servers.{cur_name}.{k}")
         else:
             if v_clean.startswith(("{", "[")):
                 raise ValueError(f"unsupported inline collection for mcp_servers.{cur_name}.{k}")
@@ -845,7 +863,7 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
                 sub_kind = "other_nested"
                 sub_item_indent = None
             else:
-                cur_srv[k] = _parse_yaml_typed_scalar(v_raw)
+                cur_srv[k] = _parse_yaml_typed_scalar(v_raw, context=f"mcp_servers.{cur_name}.{k}")
 
     # M1/H2/M2: Cross-verify keys, values, and exact types against PyYAML without disclosing any values!
     has_yaml, py_doc, py_err = _optional_pyyaml_load(yaml_text)
@@ -906,17 +924,20 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
 
 def _normalize_env_cwd(raw_env, raw_cwd) -> tuple[dict[str, str] | None, str | None, str]:
     """Validate optional server env mapping and working directory."""
+    errs: list[str] = []
     env_out: dict[str, str] | None = None
     if raw_env is not None:
         if not isinstance(raw_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()):
-            return None, None, "configured env must map string keys to string values"
-        env_out = dict(raw_env)
+            errs.append("configured env must map string keys to string values")
+        else:
+            env_out = dict(raw_env)
     cwd_out: str | None = None
     if raw_cwd is not None and raw_cwd != "":
         if not isinstance(raw_cwd, str):
-            return env_out, None, "configured cwd must be a string path"
-        cwd_out = str(Path(raw_cwd).expanduser())
-    return env_out, cwd_out, ""
+            errs.append("configured cwd must be a string path")
+        else:
+            cwd_out = str(Path(raw_cwd).expanduser())
+    return env_out, cwd_out, "; ".join(errs)
 
 
 def _build_registered(
@@ -1359,6 +1380,105 @@ def _hermes_server_block(entry: McpEntry, indent: str = "  ") -> list[str]:
     return lines
 
 
+def _owned_hermes_is_valid(reg: RegisteredServer, entry: McpEntry) -> bool:
+    """Return True iff an owned Hermes registration already matches entry AND passes effective env/cwd validation."""
+    if (
+        reg.state != "owned"
+        or not reg.enabled
+        or reg.transport not in (None, "stdio")
+        or reg.env_error
+        or reg.args != list(entry.args)
+    ):
+        return False
+    if reg.cwd and not Path(reg.cwd).is_dir():
+        return False
+    resolved_cmd, _ = _resolve_registered_executable(reg.command, extra_env=reg.env, cwd=reg.cwd)
+    if not resolved_cmd or resolved_cmd != _resolve_executable_path(entry.command):
+        return False
+    if reg.env or reg.cwd:
+        smoke = smoke_test_mcp(
+            McpEntry(name=entry.name, command=str(reg.command), args=tuple(entry.args), instance=entry.instance),
+            extra_env=reg.env,
+            cwd=reg.cwd,
+        )
+        if not smoke.get("ok"):
+            return False
+    return True
+
+
+def _extract_preserved_hermes_props(
+    owned_body_lines: list[str],
+    *,
+    drop_keys: set[str],
+    target_prop_indent: str,
+) -> list[str]:
+    """Preserve valid unrelated properties (e.g. env, cwd, timeout) when repairing an owned Hermes server block."""
+    orig_prop_indent: int | None = None
+    for ln in owned_body_lines:
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            orig_prop_indent = len(ln) - len(ln.lstrip(" "))
+            break
+    if orig_prop_indent is None:
+        return []
+    kept: list[str] = []
+    keep_cur = False
+    for ln in owned_body_lines:
+        s = ln.strip()
+        if not s:
+            if keep_cur:
+                kept.append(ln)
+            continue
+        bind = len(ln) - len(ln.lstrip(" "))
+        if bind == orig_prop_indent and not (s == "-" or s.startswith("- ") or s.startswith("#")):
+            kv = _split_yaml_kv(s)
+            if kv is not None:
+                key = _parse_yaml_scalar(kv[0])
+                keep_cur = key not in drop_keys
+        if keep_cur:
+            if bind >= orig_prop_indent:
+                kept.append(target_prop_indent + ln[orig_prop_indent:])
+            else:
+                kept.append(ln)
+    while kept and kept[-1] == "":
+        kept.pop()
+    return kept
+
+
+def _compute_hermes_drop_keys(reg: RegisteredServer, entry: McpEntry) -> set[str]:
+    """Compute which keys must be regenerated/dropped when repairing an existing owned Hermes server block."""
+    drop = {"command", "args", "enabled", "disabled", "url"}
+    if "env" in reg.env_error:
+        drop.add("env")
+    if "cwd" in reg.env_error or (reg.cwd and not Path(reg.cwd).is_dir()):
+        drop.add("cwd")
+
+    keep_env = reg.env if ("env" not in drop and reg.env) else None
+    keep_cwd = reg.cwd if ("cwd" not in drop and reg.cwd) else None
+    if keep_env or keep_cwd:
+        def _works(e_val, c_val) -> bool:
+            rcmd, _ = _resolve_registered_executable(entry.command, extra_env=e_val, cwd=c_val)
+            if not rcmd:
+                return False
+            return bool(smoke_test_mcp(entry, extra_env=e_val, cwd=c_val).get("ok"))
+
+        if not _works(keep_env, keep_cwd):
+            if keep_env and keep_cwd:
+                env_ok = _works(keep_env, None)
+                cwd_ok = _works(None, keep_cwd)
+                if not env_ok:
+                    drop.add("env")
+                if not cwd_ok:
+                    drop.add("cwd")
+                if env_ok and cwd_ok:
+                    drop.update({"env", "cwd"})
+            elif keep_env:
+                drop.add("env")
+            elif keep_cwd:
+                drop.add("cwd")
+    return drop
+
+
 def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bool) -> dict:
     """Safely add, update, or remove one owned server in Hermes config.yaml without touching other sections."""
     if path.is_symlink():
@@ -1385,16 +1505,7 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
                 "path": str(path),
                 "message": f"refused to overwrite mcp_servers.{entry.name} in {path} belonging to different instance ({reg.instance}); use a distinct --name",
             }
-        if (
-            reg.state == "owned"
-            and reg.enabled
-            and reg.transport in (None, "stdio")
-            and not reg.env_error
-            and not reg.env
-            and not reg.cwd
-            and reg.args == list(entry.args)
-            and _resolve_executable_path(reg.command) == _resolve_executable_path(entry.command)
-        ):
+        if _owned_hermes_is_valid(reg, entry):
             return {"action": "unchanged", "path": str(path), "message": "already configured"}
         change_desc = f"set mcp_servers.{entry.name} in {path}"
 
@@ -1435,7 +1546,7 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
             mcp_end = i
             break
 
-    # Remove any existing owned entry sub-block inside [mcp_start + 1, mcp_end), preserving trailing blanks & root comments (L2)!
+    # Remove or repair owned entry sub-block inside [mcp_start + 1, mcp_end), preserving valid settings, root footers, and trailing blanks!
     appended_at_eof = False
     if mcp_start is not None and not mcp_inline_empty:
         body = list(lines[mcp_start + 1 : mcp_end])
@@ -1450,6 +1561,7 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
                 srv_indent = len(b) - len(b.lstrip(" "))
                 break
         new_body: list[str] = []
+        existing_owned_body: list[str] = []
         skipping = False
         for b in body:
             bs = b.strip()
@@ -1458,12 +1570,26 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
                 skipping = False
             elif bs and not bs.startswith("#") and srv_indent is not None and bind == srv_indent:
                 kv = _split_yaml_kv(bs)
-                skipping = (kv is not None and _parse_yaml_scalar(kv[0]) == entry.name)
-            if not skipping:
+                if kv is not None and _parse_yaml_scalar(kv[0]) == entry.name:
+                    skipping = True
+                    continue
+                skipping = False
+            if skipping:
+                existing_owned_body.append(b)
+            else:
                 new_body.append(b)
         ind_str = " " * (srv_indent if srv_indent is not None else 2)
         if not remove:
-            new_body.extend(_hermes_server_block(entry, indent=ind_str))
+            block = _hermes_server_block(entry, indent=ind_str)
+            if existing_owned_body:
+                drop_keys = _compute_hermes_drop_keys(reg, entry)
+                preserved = _extract_preserved_hermes_props(
+                    existing_owned_body,
+                    drop_keys=drop_keys,
+                    target_prop_indent=ind_str + "  ",
+                )
+                block.extend(preserved)
+            new_body.extend(block)
         has_children = any(b.strip() and not b.strip().startswith("#") for b in new_body)
         if remove and not has_children:
             # L1/L2: Preserve original inline comment, root footer comments, and untouched trailing blank lines!
@@ -1479,8 +1605,19 @@ def _merge_hermes_yaml(path: Path, entry: McpEntry, *, remove: bool, dry_run: bo
         if remove:
             new_lines = lines
         else:
-            appended_at_eof = True
-            new_lines = [*lines, "mcp_servers:", *_hermes_server_block(entry)]
+            # Low: Insert new mcp_servers mapping BEFORE existing root footer comments and trailing blank lines!
+            prefix = list(lines)
+            trailing_tail = []
+            has_any_key = any(ln.strip() and not ln.strip().startswith("#") for ln in prefix)
+            if has_any_key:
+                while prefix and (prefix[-1] == "" or (prefix[-1].startswith("#") and not prefix[-1].startswith(" "))):
+                    trailing_tail.append(prefix.pop())
+            else:
+                while prefix and prefix[-1] == "":
+                    trailing_tail.append(prefix.pop())
+            trailing_tail.reverse()
+            appended_at_eof = len(trailing_tail) == 0
+            new_lines = [*prefix, "mcp_servers:", *_hermes_server_block(entry), *trailing_tail]
 
     eof_suffix = "\n" if (had_eof_nl or appended_at_eof or not body_text) else ""
     rendered = ("\ufeff" if has_bom else "") + "\n".join(new_lines) + eof_suffix
