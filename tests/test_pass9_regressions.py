@@ -120,6 +120,51 @@ def test_pass9_m1_reconnect_preserves_valid_hermes_settings_and_repairs_surgical
             assert "LIMIT" not in after_env and str(workdir) in after_env and "timeout: 90" in after_env, (mode, after_env)
             assert doctor.run_doctor(inst, smoke=False)["status"] == "verified", (mode, after_env)
 
+            # 4. Pass 10 M1 literal fixture: inline YAML flow mapping `env: {LANG: "en_US.UTF-8"}`!
+            inline_flow_yaml = (
+                "model: default\n"
+                "mcp_servers:\n"
+                "  brill-brain-my-ledger:\n"
+                f"    command: {json.dumps(str(cli))}\n"
+                "    args:\n"
+                "      - serve\n"
+                "      - --instance\n"
+                f"      - {json.dumps(str(inst))}\n"
+                "    enabled: true\n"
+                '    env: {LANG: "en_US.UTF-8"}\n'
+                f"    cwd: {json.dumps(str(workdir))}\n"
+                "    timeout: 90\n"
+            )
+            hcfg.write_text(inline_flow_yaml, encoding="utf-8")
+            assert doctor.run_doctor(inst, smoke=False)["status"] == "verified", mode
+            prev_flow = setup_cmd.run_setup(
+                base_dir=home / "Brains", name="my-ledger", principal="Alex",
+                yes=False, targets=["hermes"], command=str(cli),
+            )
+            assert prev_flow["plan"]["planned_config_changes"][0]["status"] == "verified", (mode, prev_flow)
+            conn_flow = connect.connect_all(inst, targets=["hermes"], remove=False, dry_run=False, command=str(cli))
+            assert conn_flow["overall"] == "verified", (mode, conn_flow)
+            assert hcfg.read_text(encoding="utf-8") == inline_flow_yaml, (mode, hcfg.read_text(encoding="utf-8"))
+
+            # Disabled-entry repair with inline flow env keeps env, cwd, and timeout intact!
+            hcfg.write_text(inline_flow_yaml.replace("    enabled: true\n", "    enabled: false\n"), encoding="utf-8")
+            c_flow_fix = connect.connect_all(inst, targets=["hermes"], remove=False, dry_run=False, command=str(cli))
+            assert c_flow_fix["results"][0]["status"] == "restart_required", (mode, c_flow_fix)
+            after_flow = hcfg.read_text(encoding="utf-8")
+            assert 'env: {LANG: "en_US.UTF-8"}' in after_flow and str(workdir) in after_flow and "timeout: 90" in after_flow, (mode, after_flow)
+            assert doctor.run_doctor(inst, smoke=False)["status"] == "verified", (mode, after_flow)
+
+            # Inline flow env with ambiguous scalar or non-string key must reject cleanly with zero value disclosure!
+            for bad_flow in ('    env: {SECRET_GUARD: SampleSecret99, LIMIT: 010}\n', '    env: {on: "1"}\n'):
+                bad_flow_doc = inline_flow_yaml.replace('    env: {LANG: "en_US.UTF-8"}\n', bad_flow)
+                hcfg.write_text(bad_flow_doc, encoding="utf-8")
+                d_bad = doctor.run_doctor(inst, smoke=False)
+                assert d_bad["status"] == "incomplete", (mode, bad_flow, d_bad)
+                assert "SampleSecret99" not in json.dumps(d_bad)
+                c_bad = connect.connect_all(inst, targets=["hermes"], remove=False, dry_run=False, command=str(cli))
+                assert c_bad["results"][0]["status"] == "incomplete", (mode, bad_flow, c_bad)
+                assert hcfg.read_text(encoding="utf-8") == bad_flow_doc
+
 
 def test_pass9_m2_stdlib_and_pyyaml_both_reject_ambiguous_unquoted_env_scalars(tmp_path: Path, monkeypatch) -> None:
     """M2: Both stdlib-only and PyYAML reject ambiguous unquoted YAML 1.1 scalars (010, 2026-01-01, 1:30, .inf, 1_000) without value disclosure."""

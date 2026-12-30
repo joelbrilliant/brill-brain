@@ -651,6 +651,81 @@ def _parse_yaml_flow_list(raw: str) -> list | None:
     return items
 
 
+def _parse_yaml_flow_map(raw: str, *, context: str) -> dict:
+    """Parse a simple YAML flow mapping (`{LANG: "en_US.UTF-8"}` or JSON object) with strict key & scalar validation."""
+    s = raw.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        raise ValueError(f"unsupported inline YAML mapping for {context}")
+    inner = s[1:-1].strip()
+    if not inner:
+        return {}
+    entries: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if in_dq:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < len(inner):
+                i += 1
+                cur.append(inner[i])
+            elif ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_sq:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < len(inner) and inner[i + 1] == "'":
+                    i += 1
+                    cur.append(inner[i])
+                else:
+                    in_sq = False
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            cur.append(ch)
+        elif ch == "'":
+            in_sq = True
+            cur.append(ch)
+        elif ch in ("{", "}", "[", "]"):
+            raise ValueError(f"unsupported nested inline YAML collection for {context}")
+        elif ch == "#" and (not cur or cur[-1].isspace()):
+            raise ValueError(f"unsupported comment inside inline YAML mapping for {context}")
+        elif ch == ",":
+            part = "".join(cur).strip()
+            if not part:
+                raise ValueError(f"empty entry in inline YAML mapping for {context}")
+            entries.append(part)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if in_sq or in_dq:
+        raise ValueError(f"unterminated string in inline YAML mapping for {context}")
+    tail = "".join(cur).strip()
+    if tail:
+        entries.append(tail)
+
+    out: dict = {}
+    for part in entries:
+        kv = _split_yaml_kv(part)
+        if kv is None:
+            raise ValueError(f"unsupported entry in inline YAML mapping for {context}")
+        ek_raw, ev_raw = kv
+        ek = _parse_yaml_key(ek_raw, context=context)
+        if ek in out:
+            raise ValueError(f"duplicate key {ek!r} in inline YAML mapping for {context}")
+        ev_clean = ev_raw.strip()
+        if ev_clean.startswith(("{", "[", "|", ">", "&", "*", "!")):
+            raise ValueError(f"unsupported inline YAML value for {context}.{ek}")
+        out[ek] = _parse_yaml_typed_scalar(ev_raw, context=f"{context}.{ek}")
+    return out
+
+
 def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
     """Parse the top-level `mcp_servers:` mapping from Hermes config.yaml strictly using stdlib only.
 
@@ -834,13 +909,7 @@ def _parse_hermes_mcp_servers(yaml_text: str) -> dict[str, dict]:
             elif re.match(r"^\{\s*\}$", v_clean):
                 cur_srv["env"] = {}
             elif v_clean.startswith("{") and v_clean.endswith("}"):
-                try:
-                    parsed_env = json.loads(v_clean)
-                    if not isinstance(parsed_env, dict):
-                        raise ValueError("env is not a mapping")
-                    cur_srv["env"] = parsed_env
-                except ValueError as exc:
-                    raise ValueError(f"unsupported inline YAML env for mcp_servers.{cur_name}") from exc
+                cur_srv["env"] = _parse_yaml_flow_map(v_clean, context=f"mcp_servers.{cur_name}.env")
             else:
                 raise ValueError(f"unsupported YAML env value for mcp_servers.{cur_name}")
         elif k in ("enabled", "disabled"):
