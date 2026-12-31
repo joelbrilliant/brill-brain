@@ -504,6 +504,14 @@ def test_config_rejects_nan_and_inf_and_no_rescue_after_veto(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="integer"):
         search.recall(d, "Which bolt weighs 15 grams?", scope="work", semantic_hook=bad_topk_hook)
 
+    # Corrupt verifier scores (bool / NaN) raise ValueError in BOTH veto and rescue paths
+    for bad_score in (True, float("nan")):
+        bad_score_hook = SpySemanticHook(default_score=bad_score)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="score"):
+            search.recall(d, "What is the bracket weight?", scope="work", semantic_hook=bad_score_hook)
+        with pytest.raises(ValueError, match="score"):
+            search.recall(d, "Which tiny fastener weighs 15 grams?", scope="work", semantic_hook=bad_score_hook)
+
 
 def test_embedder_cache_invalidates_across_fact_override_expiry() -> None:
     """Chad defect #6: expired fact override changes effective text at same write_seq and must invalidate cache."""

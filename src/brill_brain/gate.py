@@ -2318,6 +2318,19 @@ def _validate_semantic_hook_params(hook: Any) -> tuple[float, float, int]:
     return tau_veto, tau_rescue, int(raw_top_k)
 
 
+def _require_finite_score(raw_score: Any) -> float:
+    """Validate verifier score strictly (reject bools, NaN, Inf, non-numbers)."""
+    if isinstance(raw_score, bool):
+        raise ValueError("semantic verifier score must not be a boolean")
+    try:
+        val = float(raw_score)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"semantic verifier score must be a finite number: {exc}") from exc
+    if not math.isfinite(val):
+        raise ValueError("semantic verifier score must be a finite number")
+    return val
+
+
 def _has_valid_reciprocal_peers(
     cand: CandidateItem,
     by_ref: dict[tuple[str, str, str], CandidateItem],
@@ -4097,7 +4110,8 @@ def evaluate_vault_recall(
                     v_scores = active_hook.verify_candidates(q, [_candidate_doc_text(a.candidate) for a in verifiable])
                     kept: list[AdmittedItem] = []
                     for adm, sc in zip(verifiable, v_scores):
-                        if isinstance(sc.score, bool) or not math.isfinite(float(sc.score)) or float(sc.score) < tau_veto:
+                        score_val = _require_finite_score(sc.score)
+                        if score_val < tau_veto:
                             not_loaded["below_gate"] = not_loaded.get("below_gate", 0) + 1
                             reject_reasons["below_gate"] += 1
                             vetoed_refs.add((adm.candidate.entity, adm.candidate.space, adm.candidate.id))
@@ -4146,7 +4160,8 @@ def evaluate_vault_recall(
                     r_scores = active_hook.verify_candidates(q, [_candidate_doc_text(c) for c in rescue_pool])
                     rescued_scored: list[tuple[float, AdmittedItem]] = []
                     for cand, sc in zip(rescue_pool, r_scores):
-                        if isinstance(sc.score, bool) or not math.isfinite(float(sc.score)) or float(sc.score) < tau_rescue:
+                        score_val = _require_finite_score(sc.score)
+                        if score_val < tau_rescue:
                             continue
                         peers_tuple: tuple[CandidateItem, ...] = ()
                         if cand.status == "disputed":
