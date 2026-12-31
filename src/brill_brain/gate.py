@@ -658,6 +658,7 @@ class _VaultStats:
     key_leaf_props: frozenset[str]
     project_tokens: frozenset[str]
     project_titles: dict[str, str]
+    project_doc_counts: dict[str, int]
     body_only_cap_values: frozenset[str]
     exact_address_refs: dict[str, tuple[tuple[str, str, str], ...]]
     slot_leaf_refs: dict[str, tuple[tuple[str, str, str], ...]]
@@ -904,6 +905,7 @@ def _build_vault_stats(
     key_leaf_props: set[str] = set()
     project_tokens: set[str] = set()
     project_titles: dict[str, str] = {}
+    project_doc_counts: Counter[str] = Counter()
     structural_tokens: set[str] = set()
     cap_value_candidates: set[str] = set()
     exact_refs_map: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
@@ -1057,6 +1059,7 @@ def _build_vault_stats(
         _register_ident_structure(fkey, ref)
         pid_f = wording.fold(str(frow["project_id"] or ""))
         if pid_f and pid_f not in _GENERIC_PROJECT_NAMES:
+            project_doc_counts[pid_f] += 1
             for tok in _split_ident(pid_f):
                 if tok not in _GENERIC_PROJECT_NAMES:
                     structural_tokens.add(tok)
@@ -1176,6 +1179,7 @@ def _build_vault_stats(
 
         pid_f = wording.fold(str(rrow["project_id"] or ""))
         if pid_f and pid_f not in _GENERIC_PROJECT_NAMES:
+            project_doc_counts[pid_f] += 1
             for tok in _split_ident(pid_f):
                 if tok not in _GENERIC_PROJECT_NAMES:
                     project_tokens.add(tok)
@@ -1227,6 +1231,7 @@ def _build_vault_stats(
         key_leaf_props=frozenset(key_leaf_props),
         project_tokens=frozenset(project_tokens),
         project_titles=project_titles,
+        project_doc_counts=dict(project_doc_counts),
         body_only_cap_values=body_only_cap_values,
         exact_address_refs={k: tuple(dict.fromkeys(v)) for k, v in exact_refs_map.items()},
         slot_leaf_refs={k: tuple(dict.fromkeys(v)) for k, v in leaf_refs_map.items()},
@@ -2750,8 +2755,24 @@ def _evaluate_candidate(
         if matched_trig is not None:
             proj_f = wording.fold(project or "")
             cand_proj_f = wording.fold(cand.project_id)
+            proj_count = stats.project_doc_counts.get(cand_proj_f, 0)
+            other_max_proj = max(
+                (
+                    cnt
+                    for pid, cnt in stats.project_doc_counts.items()
+                    if pid != cand_proj_f and pid not in _GENERIC_PROJECT_NAMES
+                ),
+                default=0,
+            )
+            is_dominant_workspace = bool(
+                cand_proj_f
+                and stats.n_docs >= 25
+                and proj_count >= max(15, int(0.25 * stats.n_docs))
+                and proj_count >= 2 * other_max_proj
+            )
             scope_ok = (
                 cand_proj_f in _GENERIC_PROJECT_NAMES
+                or is_dominant_workspace
                 or (proj_f and proj_f == cand_proj_f)
                 or any(
                     (set(g.lit) & surfaces.entity_anchors)
@@ -3982,6 +4003,35 @@ def pack_admitted_units(
             ):
                 u_lines = u_lines_body
                 fits = True
+        if (
+            not fits
+            and not u.is_disputed
+            and len(u.items) == 1
+            and u.items[0].candidate.entity == "record"
+            and len(packed_admitted) + 1 <= effective_max_items
+        ):
+            # Compact verbose standing safety rules to fit inside the 100-token standing ceiling
+            # instead of silently dropping human hard-stop constraints.
+            used_standing = truth.estimate_tokens("\n".join(standing_lines)) if standing_lines else 0
+            used_total = truth.estimate_tokens("\n".join(packed_lines)) if packed_lines else 0
+            rem_standing = max(0, standing_budget - used_standing - (1 if standing_lines else 0))
+            rem_total = max(0, effective_max_tokens - used_total - (1 if packed_lines else 0))
+            cap_tok = min(rem_standing, rem_total)
+            if cap_tok >= 36:
+                compacted = _compact_verbose_record_line(
+                    u_lines[0],
+                    u.items[0].candidate,
+                    max_line_tokens=cap_tok,
+                    query_terms=query_terms,
+                )
+                prosp_standing_c = "\n".join([*standing_lines, compacted])
+                prosp_total_c = "\n".join([*packed_lines, compacted])
+                if (
+                    truth.estimate_tokens(prosp_standing_c) <= standing_budget
+                    and truth.estimate_tokens(prosp_total_c) <= effective_max_tokens
+                ):
+                    u_lines = [compacted]
+                    fits = True
         if fits:
             standing_lines.extend(u_lines)
             packed_lines.extend(u_lines)
