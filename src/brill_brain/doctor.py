@@ -139,16 +139,18 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
     if smoke:
         token = f"smoke-{secrets.token_hex(6)}"
         fkey = f"doctor.{token.replace('-', '_')}"
+        val_init = f"initial-alpha-{token}"
+        val_upd = f"updated-beta-{token}"
         try:
-            r1 = ledger.remember(inst, key=fkey, value="initial-alpha", project="general", agent="doctor")
+            r1 = ledger.remember(inst, key=fkey, value=val_init, project="general", agent="doctor")
             orig_src_id = r1["source_id"]
-            r2 = ledger.correct(inst, fkey, "updated-beta", reason="doctor smoke test", agent="doctor")
+            r2 = ledger.correct(inst, fkey, val_upd, reason="doctor smoke test", agent="doctor")
 
             if entry is not None:
                 mcp_read = call_mcp_stdio(
                     entry,
                     [
-                        ("search", {"query": "updated-beta", "entities": ["fact"]}),
+                        ("search", {"query": val_upd, "entities": ["fact"]}),
                         ("fact_get", {"key": fkey, "detail": True}),
                     ],
                 )
@@ -158,12 +160,12 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                     mcp_read["ok"]
                     and any(h["id"] == fkey for h in s_data.get("hits", []))
                     and bool(fg_data.get("facts"))
-                    and fg_data["facts"][0]["value"] == "updated-beta"
+                    and fg_data["facts"][0]["value"] == val_upd
                 )
             else:
-                s_data = search.search(inst, "updated-beta", entities=["fact"])
+                s_data = search.search(inst, val_upd, entities=["fact"])
                 fg_data = search.fact_get(inst, fkey, detail=True)
-                read_ok = any(h["id"] == fkey for h in s_data["hits"]) and fg_data["facts"][0]["value"] == "updated-beta"
+                read_ok = any(h["id"] == fkey for h in s_data["hits"]) and fg_data["facts"][0]["value"] == val_upd
 
             r3 = ledger.forget(inst, fkey, reason="doctor cleanup", agent="doctor")
 
@@ -171,7 +173,7 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                 mcp_after = call_mcp_stdio(
                     entry,
                     [
-                        ("search", {"query": "updated-beta", "entities": ["fact", "source"]}),
+                        ("search", {"query": val_upd, "entities": ["fact", "source"]}),
                         ("fact_get", {"key": fkey}),
                         ("get", {"entity": "source", "id": orig_src_id}),
                     ],
@@ -187,7 +189,7 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                 )
             else:
                 gone_ok = (
-                    not any(h["id"] == fkey for h in search.search(inst, "updated-beta", entities=["fact", "source"])["hits"])
+                    not any(h["id"] == fkey for h in search.search(inst, val_upd, entities=["fact", "source"])["hits"])
                     and len(search.fact_get(inst, fkey)["facts"]) == 0
                     and search.get_item(inst, "source", orig_src_id)["found"] is False
                 )

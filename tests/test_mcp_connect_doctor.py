@@ -155,10 +155,13 @@ def test_h8_doctor_catches_missing_or_broken_harness_config_and_m1_opt_in(tmp_pa
     inst = Path(s1["brain"]["instance"])
     assert load_config(inst).sessions.record is False
 
-    # Doctor passes when Cursor config is valid and matches instance
+    # Doctor passes when Cursor config is valid and matches instance (including repeatable smoke runs!)
     d_ok = doctor.run_doctor(inst, smoke=True, command=str(wrapper))
     assert d_ok["ok"] is True
     assert d_ok["status"] == "verified"
+    d_ok2 = doctor.run_doctor(inst, smoke=True, command=str(wrapper))
+    assert d_ok2["ok"] is True
+    assert d_ok2["status"] == "verified"
 
     # Remove Cursor entry -> doctor MUST NOT report 'verified'!
     (fake_home / ".cursor" / "mcp.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
