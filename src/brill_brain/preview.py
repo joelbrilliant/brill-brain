@@ -131,6 +131,7 @@ def preview_instance(
     max_tokens: int = 400,
     max_items: int | None = None,
     include_tentative: bool = False,
+    semantic_hook: Any = None,
 ) -> dict[str, Any]:
     """Run read-only preview against a single instance directory or a VaultRouter (persist_receipt=False)."""
     now_ts = truth.parse_iso_utc(as_of) if as_of else datetime.now(timezone.utc).timestamp()
@@ -150,6 +151,7 @@ def preview_instance(
                 max_items=max_items,
                 include_tentative=include_tentative,
                 persist_receipt=False,
+                semantic_hook=semantic_hook,
             )
         except TypeError:
             res = instance_dir_or_router.recall(
@@ -171,7 +173,7 @@ def preview_instance(
         query,
         mode=mode,
         scope=eff_scope,
-        space_filter=eff_scope if eff_scope in ("personal", "work") else None,
+        space_filter=eff_scope if eff_scope in ("personal", "work", "general") else None,
         project=project,
         as_of=as_of_iso,
         max_tokens=max_tokens,
@@ -179,6 +181,7 @@ def preview_instance(
         include_tentative=include_tentative,
         label_scope=(eff_scope == "both"),
         pack=True,
+        semantic_hook=semantic_hook,
     )
     return format_preview(res, query=query, scope=scope, mode=mode, as_of=as_of_iso)
 

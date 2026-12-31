@@ -167,6 +167,7 @@ class VaultRouter:
         max_items: int | None = None,
         include_tentative: bool = False,
         persist_receipt: bool = False,
+        semantic_hook: Any = None,
     ) -> dict[str, Any]:
         """Fail-closed multi-vault recall. Never opens the other vault on single-scope requests."""
         t0 = time.perf_counter()
@@ -220,6 +221,7 @@ class VaultRouter:
                 include_tentative=include_tentative,
                 label_scope=False,
                 pack=True,
+                semantic_hook=semantic_hook,
             )
             if persist_receipt and res.items:
                 self._record_receipt(sc, mode=mode, harness=harness, items=res.items, tokens=res.tokens_injected)
@@ -258,6 +260,7 @@ class VaultRouter:
                 include_tentative=include_tentative,
                 label_scope=True,
                 pack=False,
+                semantic_hook=semantic_hook,
             )
             combined_admitted.extend(vres.admitted)
             for k, v in vres.not_loaded.items():
@@ -376,6 +379,7 @@ class VaultRouter:
         max_tokens: int = 400,
         max_items: int | None = None,
         include_tentative: bool = False,
+        semantic_hook: Any = None,
     ) -> dict[str, Any]:
         """Side-effect-free preview across personal, work, both, or unbound."""
         res = self.recall(
@@ -388,6 +392,7 @@ class VaultRouter:
             max_items=max_items,
             include_tentative=include_tentative,
             persist_receipt=False,
+            semantic_hook=semantic_hook,
         )
         return preview_mod.format_preview(
             res,

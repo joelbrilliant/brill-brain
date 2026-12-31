@@ -14,6 +14,8 @@ FACT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$")
 DEFAULT_INSTANCE_DIR = Path.home() / "Brains" / "my-ledger"
 VALID_INSTANCE_SCOPES = ("personal", "work", "shared")
 VALID_QUERY_SCOPES = ("personal", "work", "both", "unbound")
+VALID_SEMANTIC_VERIFIERS = ("none", "onnx_squad2", "torch_squad2")
+VALID_SEMANTIC_EMBEDDERS = ("none", "potion", "ollama")
 
 
 def default_ledger_name(principal: str = "") -> str:
@@ -47,6 +49,20 @@ class SessionConfig:
 
 
 @dataclass(frozen=True)
+class SemanticConfig:
+    """Optional opt-in local semantic verifier / dense fallback (default OFF, zero core deps)."""
+    enabled: bool = False
+    verifier: Literal["none", "onnx_squad2", "torch_squad2"] = "none"
+    verifier_model: str = ""
+    embedder: Literal["none", "potion", "ollama"] = "none"
+    embedder_model: str = ""
+    ollama_url: str = "http://127.0.0.1:11434"
+    tau_veto: float = -0.5
+    tau_rescue: float = 3.5
+    top_k: int = 8
+
+
+@dataclass(frozen=True)
 class BrainConfig:
     name: str
     principal: str
@@ -56,6 +72,7 @@ class BrainConfig:
     scope: Literal["personal", "work", "shared"] = "shared"
     local_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
     generic_stoplist: frozenset[str] = frozenset()
+    semantic: SemanticConfig = field(default_factory=SemanticConfig)
 
 
 @dataclass(frozen=True)
@@ -280,6 +297,40 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
             raise ConfigError(f"{path}: retrieval.generic_stoplist must be a list of strings")
         stoplist = frozenset(x.strip().lower() for x in stop_raw if x.strip())
 
+    sem_raw = raw.get("semantic")
+    if sem_raw is not None and not isinstance(sem_raw, dict):
+        raise ConfigError(f"{path}: [semantic] must be a TOML table")
+    sem = sem_raw or {}
+    sem_enabled = _require_bool(sem, "enabled", False, path)
+    sem_verifier = str(sem.get("verifier") or "none").strip().lower()
+    if sem_verifier not in VALID_SEMANTIC_VERIFIERS:
+        raise ConfigError(f"{path}: semantic.verifier must be one of {VALID_SEMANTIC_VERIFIERS}, got {sem_verifier!r}")
+    sem_embedder = str(sem.get("embedder") or "none").strip().lower()
+    if sem_embedder not in VALID_SEMANTIC_EMBEDDERS:
+        raise ConfigError(f"{path}: semantic.embedder must be one of {VALID_SEMANTIC_EMBEDDERS}, got {sem_embedder!r}")
+    ollama_url = str(sem.get("ollama_url") or "http://127.0.0.1:11434").strip()
+    if ollama_url and not re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/.*)?$", ollama_url, re.I):
+        raise ConfigError(f"{path}: semantic.ollama_url must target localhost/127.0.0.1 to keep memory strictly local")
+    try:
+        tau_veto = float(sem.get("tau_veto", -0.5))
+        tau_rescue = float(sem.get("tau_rescue", 3.5))
+        top_k = int(sem.get("top_k", 8))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{path}: invalid numeric value in [semantic]: {exc}") from exc
+    if top_k < 1 or top_k > 32:
+        raise ConfigError(f"{path}: semantic.top_k must be between 1 and 32")
+    semantic_cfg = SemanticConfig(
+        enabled=sem_enabled,
+        verifier=sem_verifier,  # type: ignore[arg-type]
+        verifier_model=str(sem.get("verifier_model") or "").strip(),
+        embedder=sem_embedder,  # type: ignore[arg-type]
+        embedder_model=str(sem.get("embedder_model") or "").strip(),
+        ollama_url=ollama_url,
+        tau_veto=tau_veto,
+        tau_rescue=tau_rescue,
+        top_k=top_k,
+    )
+
     return BrainConfig(
         name=name,
         principal=principal,
@@ -289,6 +340,7 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
         scope=raw_scope,  # type: ignore[arg-type]
         local_aliases=aliases,
         generic_stoplist=stoplist,
+        semantic=semantic_cfg,
     )
 
 

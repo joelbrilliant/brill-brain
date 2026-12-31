@@ -957,6 +957,7 @@ def recall(
     scope: str | None = None,
     project: str | None = None,
     include_tentative: bool = False,
+    semantic_hook: Any = None,
 ) -> dict[str, Any]:
     """Gated, silence-by-default two-stage recall over a single instance or a VaultRouter."""
     if not isinstance(instance_dir_or_router, (str, Path)) and hasattr(instance_dir_or_router, "recall"):
@@ -969,6 +970,7 @@ def recall(
             max_tokens=max_tokens,
             max_items=max_items,
             include_tentative=include_tentative,
+            semantic_hook=semantic_hook,
         )
 
     eff_scope = _resolve_recall_scope(instance_dir_or_router, scope, project)
@@ -989,6 +991,7 @@ def recall(
         include_tentative=include_tentative,
         label_scope=(eff_scope == "both"),
         pack=True,
+        semantic_hook=semantic_hook,
     )
     return {
         "query": query,
@@ -1016,6 +1019,7 @@ def preview(
     scope: str | None = None,
     project: str | None = None,
     include_tentative: bool = False,
+    semantic_hook: Any = None,
 ) -> dict[str, Any]:
     """Side-effect-free 'what would load' debugger sharing the exact recall() path."""
     eff_scope = scope
@@ -1031,4 +1035,5 @@ def preview(
         max_tokens=max_tokens,
         max_items=max_items,
         include_tentative=include_tentative,
+        semantic_hook=semantic_hook,
     )

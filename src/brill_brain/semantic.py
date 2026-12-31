@@ -1,0 +1,515 @@
+"""Optional opt-in local semantic verifier and dense fallback plugin for brill-brain.
+
+Design invariants:
+- Pure Python stdlib at import time: zero third-party packages are imported unless a
+  concrete local backend is explicitly enabled via `[semantic]` in `brain.toml` or
+  passed as `semantic_hook=...` to `recall()` / `preview()`.
+- Strictly local: never makes non-loopback network calls (`OllamaEmbedder` enforces
+  localhost/127.0.0.1 only).
+- Strictly downstream of `truth.py` & `gate.py`: this module NEVER queries SQLite,
+  never touches trust boundaries, tombstones, temporal validity, or token packing.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from brill_brain.config import SemanticConfig
+
+
+class SemanticPluginError(Exception):
+    """Raised when an explicitly requested local semantic backend cannot load."""
+
+
+@dataclass(frozen=True)
+class SemanticCandidateScore:
+    """Verification output for one (query, candidate_memory) pair."""
+    score: float
+    span: str = ""
+
+
+@runtime_checkable
+class SemanticHook(Protocol):
+    """Pluggable interface consumed inside `gate.evaluate_vault_recall`."""
+    tau_veto: float
+    tau_rescue: float
+    top_k: int
+
+    def has_embedder(self) -> bool: ...
+    def has_verifier(self) -> bool: ...
+
+    def rank_candidates(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+    ) -> list[str]: ...
+
+    def verify_candidates(
+        self,
+        query: str,
+        docs: list[str],
+    ) -> list[SemanticCandidateScore]: ...
+
+
+class NoOpSemanticHook:
+    """Matched no-ML control hook: never discovers, never vetoes, never rescues."""
+
+    def __init__(self, *, tau_veto: float = -0.5, tau_rescue: float = 3.5, top_k: int = 8) -> None:
+        self.tau_veto = float(tau_veto)
+        self.tau_rescue = float(tau_rescue)
+        self.top_k = int(top_k)
+
+    def has_embedder(self) -> bool:
+        return False
+
+    def has_verifier(self) -> bool:
+        return False
+
+    def rank_candidates(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+    ) -> list[str]:
+        return []
+
+    def verify_candidates(
+        self,
+        query: str,
+        docs: list[str],
+    ) -> list[SemanticCandidateScore]:
+        return []
+
+
+def _resolve_local_model_dir(model_spec: str) -> Path:
+    """Resolve an explicit filesystem path or a local HuggingFace cache snapshot (never downloads)."""
+    raw = str(model_spec or "").strip()
+    if not raw:
+        raise SemanticPluginError("semantic model path or local cache repo id is required")
+    direct = Path(raw).expanduser()
+    if direct.exists():
+        return direct.resolve()
+    hub = Path.home() / ".cache" / "huggingface" / "hub"
+    snap_root = hub / ("models--" + raw.replace("/", "--")) / "snapshots"
+    if snap_root.is_dir():
+        snaps = sorted(p for p in snap_root.iterdir() if p.is_dir())
+        if snaps:
+            return snaps[-1].resolve()
+    raise SemanticPluginError(f"local semantic model not found at {raw!r} (no network downloads performed)")
+
+
+# ---------------------------------------------------------------------------
+# Verifiers (SQuAD 2.0 extractive answerability)
+# ---------------------------------------------------------------------------
+
+
+class OnnxSquad2Verifier:
+    """Zero-PyTorch, pure CPU ONNX Runtime SQuAD 2.0 answerability verifier (~34 MB INT8)."""
+
+    def __init__(self, model_dir: str | Path, *, intra_op_threads: int = 4) -> None:
+        try:
+            import numpy as np
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+        except ImportError as exc:
+            raise SemanticPluginError(
+                "onnx_squad2 requires optional extras: pip install 'brill-brain[semantic]' "
+                "(onnxruntime, tokenizers, numpy)"
+            ) from exc
+
+        root = _resolve_local_model_dir(str(model_dir))
+        if root.is_file() and root.suffix == ".onnx":
+            onnx_path = root
+            tok_dir = root.parent
+        else:
+            tok_dir = root
+            candidates = (
+                root / "model_int8.onnx",
+                root / "model_quantized.onnx",
+                root / "model.onnx",
+            )
+            onnx_path = next((p for p in candidates if p.is_file()), Path())
+            if not onnx_path.is_file():
+                raise SemanticPluginError(f"no ONNX model file found in {root}")
+
+        tok_json = tok_dir / "tokenizer.json"
+        if not tok_json.is_file():
+            raise SemanticPluginError(f"missing tokenizer.json alongside ONNX model in {tok_dir}")
+
+        self._np = np
+        self._tok = Tokenizer.from_file(str(tok_json))
+        self._tok.enable_truncation(max_length=256)
+        self._tok.enable_padding(pad_id=0, pad_token="[PAD]")
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, int(intra_op_threads))
+        self._sess = ort.InferenceSession(str(onnx_path), opts, providers=["CPUExecutionProvider"])
+        self._input_names = {inp.name for inp in self._sess.get_inputs()}
+
+    def verify_batch(self, query: str, docs: list[str]) -> list[SemanticCandidateScore]:
+        if not docs:
+            return []
+        np = self._np
+        encs = self._tok.encode_batch([(query, d) for d in docs])
+        input_ids = np.asarray([e.ids for e in encs], dtype=np.int64)
+        attention_mask = np.asarray([e.attention_mask for e in encs], dtype=np.int64)
+        feeds: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        }
+        if "token_type_ids" in self._input_names:
+            feeds["token_type_ids"] = np.asarray([e.type_ids for e in encs], dtype=np.int64)
+
+        starts, ends = self._sess.run(None, feeds)
+        results: list[SemanticCandidateScore] = []
+        for idx, enc in enumerate(encs):
+            s = starts[idx]
+            e = ends[idx]
+            null_score = float(s[0] + e[0])
+            ctx_idx = [i for i, sid in enumerate(enc.sequence_ids) if sid == 1]
+            if not ctx_idx:
+                results.append(SemanticCandidateScore(score=-20.0, span=""))
+                continue
+            c0, c1 = ctx_idx[0], ctx_idx[-1] + 1
+            sc = s[c0:c1]
+            ec = e[c0:c1]
+            mat = sc[:, None] + ec[None, :]
+            rows, cols = np.triu_indices(len(sc))
+            valid = (cols - rows) < 25
+            rv, cv = rows[valid], cols[valid]
+            vals = mat[rv, cv]
+            best_pos = int(np.argmax(vals))
+            best_score = float(vals[best_pos])
+            bi, bj = c0 + int(rv[best_pos]), c0 + int(cv[best_pos])
+            margin = best_score - null_score
+            span = self._tok.decode(enc.ids[bi : bj + 1], skip_special_tokens=True).strip()
+            if not re.search(r"[A-Za-z0-9]", span):
+                margin = min(margin, -5.0)
+                span = ""
+            results.append(SemanticCandidateScore(score=margin, span=span))
+        return results
+
+
+class TorchSquad2Verifier:
+    """Optional PyTorch/Transformers SQuAD 2.0 verifier (e.g., deberta-v3-base-squad2 on MPS/CPU)."""
+
+    def __init__(self, model_spec: str, *, device: str | None = None) -> None:
+        try:
+            import numpy as np
+            import torch
+            from transformers import AutoModelForQuestionAnswering, AutoTokenizer
+        except ImportError as exc:
+            raise SemanticPluginError("torch_squad2 requires torch and transformers") from exc
+
+        snap = _resolve_local_model_dir(model_spec)
+        if device is None:
+            device = "mps" if torch.backends.mps.is_available() else "cpu"
+        self._np = np
+        self._torch = torch
+        self._device = device
+        self._tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True)
+        self._model = AutoModelForQuestionAnswering.from_pretrained(
+            str(snap), local_files_only=True
+        ).to(device).eval()
+
+    def verify_batch(self, query: str, docs: list[str]) -> list[SemanticCandidateScore]:
+        if not docs:
+            return []
+        np = self._np
+        torch = self._torch
+        enc = self._tok(
+            [query] * len(docs),
+            docs,
+            padding=True,
+            truncation=True,
+            max_length=256,
+            return_tensors="pt",
+        )
+        inp = {k: v.to(self._device) for k, v in enc.items()}
+        with torch.no_grad():
+            out = self._model(**inp)
+        starts = out.start_logits.float().cpu().numpy()
+        ends = out.end_logits.float().cpu().numpy()
+        input_ids = enc["input_ids"].numpy()
+
+        results: list[SemanticCandidateScore] = []
+        for idx in range(len(docs)):
+            s = starts[idx]
+            e = ends[idx]
+            null_score = float(s[0] + e[0])
+            ctx_idx = [i for i, sid in enumerate(enc.sequence_ids(idx)) if sid == 1]
+            if not ctx_idx:
+                results.append(SemanticCandidateScore(score=-20.0, span=""))
+                continue
+            c0, c1 = ctx_idx[0], ctx_idx[-1] + 1
+            sc = s[c0:c1]
+            ec = e[c0:c1]
+            mat = sc[:, None] + ec[None, :]
+            rows, cols = np.triu_indices(len(sc))
+            valid = (cols - rows) < 25
+            rv, cv = rows[valid], cols[valid]
+            vals = mat[rv, cv]
+            best_pos = int(np.argmax(vals))
+            best_score = float(vals[best_pos])
+            bi, bj = c0 + int(rv[best_pos]), c0 + int(cv[best_pos])
+            margin = best_score - null_score
+            span = self._tok.decode(input_ids[idx][bi : bj + 1], skip_special_tokens=True).strip()
+            if not re.search(r"[A-Za-z0-9]", span):
+                margin = min(margin, -5.0)
+                span = ""
+            results.append(SemanticCandidateScore(score=margin, span=span))
+        return results
+
+
+# ---------------------------------------------------------------------------
+# Dense Embedders (Stage 1.5 fallback on large vaults, strictly post-truth.py!)
+# ---------------------------------------------------------------------------
+
+
+class PotionEmbedder:
+    """30.9 MB static Model2Vec CPU embedder (safetensors + tokenizers + numpy, <0.3 ms)."""
+
+    def __init__(self, model_spec: str = "minishlab/potion-base-8M") -> None:
+        try:
+            import numpy as np
+            from safetensors import safe_open
+            from tokenizers import Tokenizer
+        except ImportError as exc:
+            raise SemanticPluginError("potion embedder requires safetensors, tokenizers, and numpy") from exc
+
+        root = _resolve_local_model_dir(model_spec or "minishlab/potion-base-8M")
+        self._np = np
+        self._tok = Tokenizer.from_file(str(root / "tokenizer.json"))
+        with safe_open(str(root / "model.safetensors"), framework="numpy") as fh:
+            self._emb = fh.get_tensor("embeddings").astype(np.float32)
+        self._dim = int(self._emb.shape[1])
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, int, int], tuple[list[str], Any]] = {}
+
+    def _encode_one(self, text: str) -> Any:
+        np = self._np
+        ids = self._tok.encode(str(text or "")).ids
+        if not ids:
+            return np.zeros(self._dim, dtype=np.float32)
+        vec = self._emb[ids].mean(axis=0)
+        norm = float(np.linalg.norm(vec))
+        return vec / norm if norm > 1e-12 else vec
+
+    def _encode_batch(self, texts: list[str]) -> Any:
+        np = self._np
+        out = np.zeros((len(texts), self._dim), dtype=np.float32)
+        for idx, enc in enumerate(self._tok.encode_batch([str(t or "") for t in texts])):
+            if enc.ids:
+                vec = self._emb[enc.ids].mean(axis=0)
+                norm = float(np.linalg.norm(vec))
+                if norm > 1e-12:
+                    out[idx] = vec / norm
+        return out
+
+    def rank(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+    ) -> list[str]:
+        if not items or top_k <= 0:
+            return []
+        np = self._np
+        ckey = (vault_key, write_seq, len(items))
+        with self._lock:
+            cached = self._cache.get(ckey)
+        ids = [it[0] for it in items]
+        if cached is not None and cached[0] == ids:
+            mat = cached[1]
+        else:
+            mat = self._encode_batch([it[1] for it in items])
+            with self._lock:
+                if len(self._cache) >= 16:
+                    self._cache.clear()
+                self._cache[ckey] = (ids, mat)
+        qv = self._encode_one(query)
+        sims = mat @ qv
+        order = np.argsort(-sims)[:top_k]
+        return [ids[int(i)] for i in order]
+
+
+class OllamaEmbedder:
+    """Pure Python stdlib local Ollama `/api/embed` client (loopback-only, zero extra deps)."""
+
+    def __init__(
+        self,
+        model_name: str = "nomic-embed-text",
+        *,
+        base_url: str = "http://127.0.0.1:11434",
+        timeout_s: float = 5.0,
+    ) -> None:
+        clean_url = str(base_url or "http://127.0.0.1:11434").rstrip("/")
+        if not re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/.*)?$", clean_url, re.I):
+            raise SemanticPluginError("OllamaEmbedder only permits localhost/127.0.0.1 URLs")
+        self._endpoint = f"{clean_url}/api/embed"
+        self._model = str(model_name or "nomic-embed-text").strip()
+        self._timeout_s = float(timeout_s)
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, int, int], tuple[list[str], list[list[float]]]] = {}
+
+    def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        payload = json.dumps({"model": self._model, "input": texts}).encode("utf-8")
+        req = urllib.request.Request(
+            self._endpoint,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise SemanticPluginError(f"local Ollama embed request failed: {exc}") from exc
+        embs = data.get("embeddings")
+        if not isinstance(embs, list) or len(embs) != len(texts):
+            raise SemanticPluginError("unexpected Ollama /api/embed response shape")
+        normed: list[list[float]] = []
+        for raw in embs:
+            vec = [float(x) for x in raw]
+            mag = math.sqrt(sum(x * x for x in vec))
+            normed.append([x / mag for x in vec] if mag > 1e-12 else vec)
+        return normed
+
+    def rank(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+    ) -> list[str]:
+        if not items or top_k <= 0:
+            return []
+        ids = [it[0] for it in items]
+        ckey = (vault_key, write_seq, len(items))
+        with self._lock:
+            cached = self._cache.get(ckey)
+        if cached is not None and cached[0] == ids:
+            doc_vecs = cached[1]
+        else:
+            doc_vecs = []
+            for start in range(0, len(items), 64):
+                chunk = [it[1] for it in items[start : start + 64]]
+                doc_vecs.extend(self._embed_texts(chunk))
+            with self._lock:
+                if len(self._cache) >= 8:
+                    self._cache.clear()
+                self._cache[ckey] = (ids, doc_vecs)
+        q_vec = self._embed_texts([query])[0]
+        scored = [
+            (sum(a * b for a, b in zip(q_vec, d_vec)), cid)
+            for cid, d_vec in zip(ids, doc_vecs)
+        ]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [cid for _, cid in scored[:top_k]]
+
+
+class ConfiguredSemanticHook:
+    """Combines an optional Stage-1.5 dense embedder and an optional Stage-2 verifier."""
+
+    def __init__(
+        self,
+        *,
+        verifier: Any = None,
+        embedder: Any = None,
+        tau_veto: float = -0.5,
+        tau_rescue: float = 3.5,
+        top_k: int = 8,
+    ) -> None:
+        self._verifier = verifier
+        self._embedder = embedder
+        self.tau_veto = float(tau_veto)
+        self.tau_rescue = float(tau_rescue)
+        self.top_k = max(1, int(top_k))
+
+    def has_embedder(self) -> bool:
+        return self._embedder is not None
+
+    def has_verifier(self) -> bool:
+        return self._verifier is not None
+
+    def rank_candidates(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+    ) -> list[str]:
+        if self._embedder is None:
+            return []
+        return self._embedder.rank(vault_key, write_seq, query, items, top_k)
+
+    def verify_candidates(
+        self,
+        query: str,
+        docs: list[str],
+    ) -> list[SemanticCandidateScore]:
+        if self._verifier is None:
+            return []
+        return self._verifier.verify_batch(query, docs)
+
+
+_HOOK_CACHE_LOCK = threading.Lock()
+_HOOK_CACHE: dict[SemanticConfig, ConfiguredSemanticHook] = {}
+
+
+def clear_semantic_cache() -> None:
+    with _HOOK_CACHE_LOCK:
+        _HOOK_CACHE.clear()
+
+
+def load_semantic_hook(cfg: SemanticConfig) -> ConfiguredSemanticHook | None:
+    """Instantiate (and cache) the configured local semantic hook, or return None if disabled."""
+    if not cfg.enabled:
+        return None
+    if cfg.verifier == "none" and cfg.embedder == "none":
+        return None
+    with _HOOK_CACHE_LOCK:
+        cached = _HOOK_CACHE.get(cfg)
+    if cached is not None:
+        return cached
+
+    verifier: Any = None
+    if cfg.verifier == "onnx_squad2":
+        verifier = OnnxSquad2Verifier(cfg.verifier_model)
+    elif cfg.verifier == "torch_squad2":
+        verifier = TorchSquad2Verifier(cfg.verifier_model)
+
+    embedder: Any = None
+    if cfg.embedder == "potion":
+        embedder = PotionEmbedder(cfg.embedder_model or "minishlab/potion-base-8M")
+    elif cfg.embedder == "ollama":
+        embedder = OllamaEmbedder(cfg.embedder_model or "nomic-embed-text", base_url=cfg.ollama_url)
+
+    hook = ConfiguredSemanticHook(
+        verifier=verifier,
+        embedder=embedder,
+        tau_veto=cfg.tau_veto,
+        tau_rescue=cfg.tau_rescue,
+        top_k=cfg.top_k,
+    )
+    with _HOOK_CACHE_LOCK:
+        _HOOK_CACHE[cfg] = hook
+    return hook

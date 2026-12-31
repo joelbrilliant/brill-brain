@@ -1,0 +1,317 @@
+"""Regression and security tests for the optional brill-brain[semantic] plugin hook."""
+from __future__ import annotations
+
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+from brill_brain import config, gate, ledger, preview, search, semantic, store
+from brill_brain.truth import MemoryEvent
+from brill_brain.vaults import VaultRouter
+
+
+class SpySemanticHook:
+    """Deterministic test spy capturing every document ever passed to embedder or verifier."""
+
+    def __init__(
+        self,
+        *,
+        scores: dict[str, float] | None = None,
+        default_score: float = 5.0,
+        tau_veto: float = -0.5,
+        tau_rescue: float = 3.5,
+        top_k: int = 8,
+        enable_embedder: bool = True,
+    ) -> None:
+        self.scores = dict(scores or {})
+        self.default_score = default_score
+        self.tau_veto = tau_veto
+        self.tau_rescue = tau_rescue
+        self.top_k = top_k
+        self._enable_embedder = enable_embedder
+        self.seen_embed_docs: list[str] = []
+        self.seen_verify_docs: list[str] = []
+        self.verify_calls = 0
+
+    def has_embedder(self) -> bool:
+        return self._enable_embedder
+
+    def has_verifier(self) -> bool:
+        return True
+
+    def rank_candidates(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+    ) -> list[str]:
+        self.seen_embed_docs.extend(doc for _, doc in items)
+        return [cid for cid, _ in items[:top_k]]
+
+    def verify_candidates(self, query: str, docs: list[str]) -> list[semantic.SemanticCandidateScore]:
+        self.verify_calls += 1
+        self.seen_verify_docs.extend(docs)
+        out: list[semantic.SemanticCandidateScore] = []
+        for d in docs:
+            sc = self.default_score
+            for needle, val in self.scores.items():
+                if needle.lower() in d.lower():
+                    sc = val
+                    break
+            out.append(semantic.SemanticCandidateScore(score=sc, span="matched-span"))
+        return out
+
+
+def test_default_config_is_zero_ml_and_rejects_remote_ollama(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="zero-ml", scope="work")
+    cfg = config.load_config(d)
+    assert cfg.semantic.enabled is False
+    assert semantic.load_semantic_hook(cfg.semantic) is None
+
+    # Non-loopback ollama_url must be rejected to keep memory strictly local
+    toml_path = d / "brain.toml"
+    toml_path.write_text(
+        toml_path.read_text(encoding="utf-8")
+        + '\n[semantic]\nenabled = true\nembedder = "ollama"\nollama_url = "https://remote.example.com"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(config.ConfigError, match="localhost/127.0.0.1"):
+        config.load_config(d)
+
+
+def test_spy_never_sees_forgotten_fact_duplicate_or_mismatched_vault_row(tmp_path: Path) -> None:
+    """Closes Chad's HIGH audit finding: forgotten fact duplicates and vault-mismatched rows NEVER reach ML."""
+    router = VaultRouter(tmp_path / "ws")
+    w_dir = router.vault_dir("work", create=True)
+    router.vault_dir("personal", create=True)
+
+    # 1. Remember a work fact and a work record carrying the exact same sensitive value, then forget the fact.
+    secret_val = "cobalt-9142-phoenix"
+    ledger.remember(w_dir, key="alpha.secret_code", value=secret_val, project="alpha", space="work", confirmed=True)
+    ledger.note(
+        w_dir,
+        MemoryEvent(
+            event_id="rec-dup",
+            timestamp="2026-12-30T10:00:00Z",
+            space="work",
+            kind="note",
+            content=secret_val,
+            project="alpha",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    ledger.forget(w_dir, "alpha.secret_code", space="work", reason="user_forget")
+
+    # 2. Also inject a rogue personal-space row directly into the work vault SQLite file + an expired & tentative row
+    con = sqlite3.connect(str(w_dir / "brain.sqlite3"))
+    try:
+        src = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        con.execute(
+            """
+            INSERT INTO records (id, kind, title, body, status, confidence, project_id, source_id,
+                created_at, updated_at, updated_by, space, epistemic, source_type, observed_at, content_sha256)
+            VALUES ('rogue-personal', 'note', 'Rogue', 'rogue-personal-leak-999', 'active', 'user_confirmed',
+                'general', ?, '2026-12-30T10:00:00Z', '2026-12-30T10:00:00Z', 'test', 'personal', 'settled',
+                'user_direct', '2026-12-30T10:00:00Z', 'abc')
+            """,
+            (src,),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    ledger.note(
+        w_dir,
+        MemoryEvent(
+            event_id="rec-exp",
+            timestamp="2026-12-20T10:00:00Z",
+            expires_at="2026-12-25T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="expired-token-777",
+            project="alpha",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    ledger.note(
+        w_dir,
+        MemoryEvent(
+            event_id="rec-tent",
+            timestamp="2026-12-30T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="tentative-guess-888",
+            project="alpha",
+            harness="test",
+            epistemic="tentative",
+            source_type="assistant_inferred",
+        ),
+    )
+    ledger.note(
+        w_dir,
+        MemoryEvent(
+            event_id="rec-live",
+            timestamp="2026-12-30T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="We chose Bugaboo stroller for our travel kit.",
+            project="alpha",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+
+    spy = SpySemanticHook(scores={"Bugaboo": 9.0}, default_score=9.0, top_k=2)
+    res = router.recall(
+        "Which pram did we select for trips?",
+        scope="work",
+        mode="explicit_recall",
+        as_of="2026-12-31T12:00:00Z",
+        semantic_hook=spy,
+    )
+    assert res["abstained"] is False
+    assert "Bugaboo" in res["injected_text"]
+    all_seen = "\n".join(spy.seen_embed_docs + spy.seen_verify_docs)
+    assert secret_val not in all_seen
+    assert "rogue-personal-leak-999" not in all_seen
+    assert "expired-token-777" not in all_seen
+    assert "tentative-guess-888" not in all_seen
+
+
+def test_matched_noop_control_is_bit_for_bit_identical_to_v02(tmp_path: Path) -> None:
+    """Closes Chad's matched no-ML control finding: NoOpSemanticHook == None identically."""
+    router = VaultRouter(tmp_path / "ws")
+    router.note(
+        MemoryEvent(
+            event_id="ev-1",
+            timestamp="2026-12-30T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="Atlas production database is PostgreSQL 16.",
+            project="atlas",
+            subject="atlas.database",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        )
+    )
+    noop = semantic.NoOpSemanticHook()
+    for q, mode in (
+        ("Which database does Atlas use?", "explicit_recall"),
+        ("Please alphabetise Alpha and Beta.", "explicit_recall"),
+        ("Write a Python sort function.", "auto_turn"),
+        ("Which database does Atlas use?", "auto_turn"),
+    ):
+        base = router.recall(q, scope="work", mode=mode, as_of="2026-12-31T12:00:00Z")
+        ctrl = router.recall(q, scope="work", mode=mode, as_of="2026-12-31T12:00:00Z", semantic_hook=noop)
+        assert base["abstained"] == ctrl["abstained"]
+        assert base["injected_text"] == ctrl["injected_text"]
+        assert base["tokens_injected"] == ctrl["tokens_injected"]
+        assert base["items"] == ctrl["items"]
+
+
+def test_auto_turn_never_rescues_and_hard_utility_skips_ml_and_standing_protected(tmp_path: Path) -> None:
+    router = VaultRouter(tmp_path / "ws")
+    router.note(
+        MemoryEvent(
+            event_id="ev-stroller",
+            timestamp="2026-12-30T10:00:00Z",
+            space="personal",
+            kind="fact",
+            content="We bought a Bugaboo stroller.",
+            project="baby",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        )
+    )
+    router.note(
+        MemoryEvent(
+            event_id="ev-standing",
+            timestamp="2026-12-30T10:00:00Z",
+            space="personal",
+            kind="constraint",
+            content="Never share medical records externally.",
+            project="health",
+            standing=True,
+            triggers=("medical",),
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        )
+    )
+
+    # 1. Hard utility never calls verifier
+    spy_util = SpySemanticHook(default_score=10.0)
+    r_util = router.recall("Please alphabetise Alpha and Beta.", scope="personal", mode="explicit_recall", semantic_hook=spy_util)
+    assert r_util["abstained"] is True
+    assert spy_util.verify_calls == 0
+
+    # 2. auto_turn never rescues when v0.2 abstains
+    spy_auto = SpySemanticHook(default_score=10.0)
+    r_auto = router.recall("Which pram did we buy?", scope="personal", mode="auto_turn", semantic_hook=spy_auto)
+    assert r_auto["abstained"] is True
+    assert spy_auto.verify_calls == 0
+
+    # 3. Standing safety rule is NEVER vetoed even when verifier returns -99
+    spy_veto = SpySemanticHook(default_score=-99.0)
+    r_stand = router.recall(
+        "Should I forward the medical summary?",
+        scope="personal",
+        project="health",
+        mode="auto_turn",
+        as_of="2026-12-31T12:00:00Z",
+        semantic_hook=spy_veto,
+    )
+    assert r_stand["abstained"] is False
+    assert "Never share medical records" in r_stand["injected_text"]
+
+    # 4. Preview parity with zero-lexical-overlap semantic rescue (plain language, zero numeric score leaks)
+    spy_prev = SpySemanticHook(scores={"Bugaboo": 8.0}, default_score=-5.0)
+    p_res = router.preview(
+        "Which infant pushchair brand did we select?",
+        scope="personal",
+        mode="explicit_recall",
+        as_of="2026-12-31T12:00:00Z",
+        semantic_hook=spy_prev,
+    )
+    assert p_res["would_load"] is True
+    assert "Bugaboo" in p_res["lines"][0]["text"]
+    assert "matched answer:" in p_res["lines"][0]["why_loaded"]
+
+
+def test_semantic_veto_blocks_unanswerable_trap_and_preserves_answerable(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="veto-test", scope="work")
+    ledger.note(
+        d,
+        MemoryEvent(
+            event_id="ev-wt",
+            timestamp="2026-12-30T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="The mounting bracket weight is 240 grams.",
+            project="hardware",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    spy_neg = SpySemanticHook(default_score=-8.0, tau_veto=-0.5)
+    r_neg = search.recall(d, "What is the weight excluding the bracket?", scope="work", semantic_hook=spy_neg)
+    assert r_neg["abstained"] is True
+
+    spy_pos = SpySemanticHook(default_score=10.0, tau_veto=-0.5)
+    r_pos = search.recall(d, "What is the bracket weight?", scope="work", semantic_hook=spy_pos)
+    assert r_pos["abstained"] is False
+    assert "240 grams" in r_pos["injected_text"]

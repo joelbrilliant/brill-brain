@@ -1831,165 +1831,52 @@ def _build_fts_expr(
     return (" AND " if require_all else " OR ").join(clauses)
 
 
-def _stage1_discover_and_hydrate(
+_SPECIFIC_QUESTION_RE = re.compile(
+    r"(?:\?\s*$|^\s*(?:what|who|whom|whose|where|when|why|how|which|does|do|did|is|are|was|were|can|could|will|would|should|has|have|had)\b)",
+    re.I,
+)
+
+
+def _is_specific_question(query: str) -> bool:
+    """True when query asks a specific question (eligible for optional answerability verification)."""
+    q = str(query or "").strip()
+    if not q or _ENTITY_INSPECT_RE.search(q):
+        return False
+    return bool(_SPECIFIC_QUESTION_RE.search(q))
+
+
+def _candidate_doc_text(cand: CandidateItem) -> str:
+    """Format candidate memory with structured project/subject context for optional semantic verification."""
+    body = (cand.text or "").strip()
+    low = body.lower()
+    parts: list[str] = []
+    proj = (cand.project_id or "").strip()
+    if proj and proj.lower() not in _GENERIC_PROJECT_NAMES and proj.lower().replace("-", " ") not in low:
+        parts.append(proj.replace("-", " ").replace("_", " "))
+    subj = (cand.subject or cand.slot or "").strip()
+    if subj:
+        clean_subj = subj.replace(".", " ").replace("-", " ").replace("_", " ").strip()
+        if clean_subj and clean_subj.lower() not in low:
+            parts.append(clean_subj)
+    if parts:
+        return f"{' - '.join(parts)}: {body}"
+    return body
+
+
+def _hydrate_and_evaluate_refs(
     con: sqlite3.Connection,
-    q_analysis: QueryAnalysis,
+    discovered: dict[tuple[str, str, str], tuple[str, float]],
     stats: _VaultStats,
     *,
     v2_space: str | None,
     v1_proj_space: str | None,
-    project: str | None,
     now_ts: float,
     include_tentative: bool,
-    max_items: int,
-) -> tuple[list[CandidateItem], dict[tuple[str, str, str], CandidateItem], dict[str, int]]:
-    """Stage-1 high-recall discovery + batched dependency-closed hydrate + out-of-SQL truth evaluation."""
-    not_loaded: dict[str, int] = defaultdict(int)
-    fetch_cap = min(60, max(32, 6 * max_items))
-
-    # Track best pass_hit & bm25_pos per (entity, space, ref_id)
-    pass_priority = {"exact": 5, "standing": 4, "literal_and": 3, "expanded_and": 2, "expanded_or": 1}
-    discovered: dict[tuple[str, str, str], tuple[str, float]] = {}
-
-    def _add_ref(ref: tuple[str, str, str], pass_name: str, bm25_pos: float = 0.0) -> None:
-        prev = discovered.get(ref)
-        if prev is None:
-            discovered[ref] = (pass_name, bm25_pos)
-            return
-        prev_pass, prev_bm25 = prev
-        best_pass = pass_name if pass_priority.get(pass_name, 0) > pass_priority.get(prev_pass, 0) else prev_pass
-        discovered[ref] = (best_pass, max(prev_bm25, bm25_pos))
-
-    # 1. Standing human safety constraints (indexed, <= 5 rows; skipped when vault has none)
-    if stats.has_v2_tables and stats.has_standing:
-        st_cols = "id, space" if stats.has_space_col else "id"
-        st_sql = (
-            f"SELECT {st_cols} FROM records "
-            "WHERE standing = 1 AND status = 'active' AND kind = 'constraint' AND source_type = 'user_direct'"
-        )
-        st_params: list[Any] = []
-        if v2_space:
-            st_sql += " AND space = ?"
-            st_params.append(v2_space)
-        try:
-            for srow in con.execute(st_sql, st_params).fetchall():
-                sspace = str(srow[1]) if stats.has_space_col else "general"
-                _add_ref(("record", sspace, str(srow[0])), "standing", 0.0)
-        except sqlite3.Error:
-            pass
-
-    # 2. Exact whole-token key/id lookup + leaf-property lookup (O(1) via VaultStats)
-    for ident in q_analysis.whole_idents:
-        for ref in stats.exact_address_refs.get(ident, ()):
-            _add_ref(ref, "exact", 0.0)
-
-    for g in q_analysis.groups:
-        if g.is_faint:
-            continue
-        for term in g.lit:
-            refs = stats.slot_leaf_refs.get(term, ())
-            for ref in refs[:20]:
-                _add_ref(ref, "expanded_and", 0.0)
-        for term in g.syns:
-            refs = stats.slot_leaf_refs.get(term, ())
-            for ref in refs[:12]:
-                _add_ref(ref, "expanded_or", 0.0)
-
-    # 3. Entity-inspect project fallback (for "What do we know about X?" / "Status of X")
-    if q_analysis.is_entity_inspect:
-        inspect_projects: set[str] = set()
-        if project and wording.fold(project) not in _GENERIC_PROJECT_NAMES:
-            inspect_projects.add(project)
-        for pid, ptitle in stats.project_titles.items():
-            pid_f = wording.fold(pid)
-            if pid_f in _GENERIC_PROJECT_NAMES:
-                continue
-            ptoks = set(_split_ident(pid)) | set(_split_ident(ptitle))
-            if any(g.term in ptoks for g in q_analysis.groups):
-                inspect_projects.add(pid)
-        for pid in list(inspect_projects)[:3]:
-            try:
-                if stats.has_space_col:
-                    if v2_space:
-                        for r in con.execute(
-                            "SELECT id, space FROM records WHERE project_id = ? AND space = ? AND status IN ('active','open','waiting','disputed') LIMIT 25",
-                            (pid, v2_space),
-                        ).fetchall():
-                            _add_ref(("record", str(r[1]), str(r[0])), "expanded_or", 0.0)
-                        for r in con.execute(
-                            "SELECT key, space FROM facts WHERE project_id = ? AND space = ? AND status IN ('current','disputed') LIMIT 25",
-                            (pid, v2_space),
-                        ).fetchall():
-                            _add_ref(("fact", str(r[1]), str(r[0])), "expanded_or", 0.0)
-                    else:
-                        for r in con.execute(
-                            "SELECT id, space FROM records WHERE project_id = ? AND status IN ('active','open','waiting','disputed') LIMIT 25",
-                            (pid,),
-                        ).fetchall():
-                            _add_ref(("record", str(r[1]), str(r[0])), "expanded_or", 0.0)
-                        for r in con.execute(
-                            "SELECT key, space FROM facts WHERE project_id = ? AND status IN ('current','disputed') LIMIT 25",
-                            (pid,),
-                        ).fetchall():
-                            _add_ref(("fact", str(r[1]), str(r[0])), "expanded_or", 0.0)
-                else:
-                    for r in con.execute(
-                        "SELECT id FROM records WHERE project_id = ? AND status IN ('active','open','waiting','disputed') LIMIT 25",
-                        (pid,),
-                    ).fetchall():
-                        _add_ref(("record", "general", str(r[0])), "expanded_or", 0.0)
-                    for r in con.execute(
-                        "SELECT key FROM facts WHERE project_id = ? AND status IN ('current','disputed') LIMIT 25",
-                        (pid,),
-                    ).fetchall():
-                        _add_ref(("fact", "general", str(r[0])), "expanded_or", 0.0)
-            except sqlite3.Error:
-                pass
-
-    # 4. FTS5 3-pass discovery (Pass 1 AND literal, Pass 2 AND expanded, Pass 3 OR expanded)
-    active_groups = tuple(g for g in q_analysis.groups if not g.is_faint) or q_analysis.groups
-    fts_passes: list[tuple[bool, bool, str]] = [(True, True, "literal_and"), (True, False, "expanded_and")]
-    if len(active_groups) > 1:
-        fts_passes.append((False, False, "expanded_or"))
-
-    bm25_expr = (
-        "bm25(search_fts, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0)"
-        if stats.fts_has_space
-        else "bm25(search_fts, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0)"
-    )
-
-    seen_fts_exprs: set[str] = set()
-    for req_all, lit_only, pass_name in fts_passes:
-        expr = _build_fts_expr(active_groups, require_all=req_all, literal_only=lit_only, vocab=stats.fts_vocab)
-        if not expr or expr in seen_fts_exprs:
-            continue
-        seen_fts_exprs.add(expr)
-        where = ["search_fts MATCH ?", "entity IN ('fact', 'record')"]
-        params: list[Any] = [expr]
-        if stats.fts_has_space and v2_space:
-            where.append("space = ?")
-            params.append(v2_space)
-        elif v1_proj_space:
-            where.append("project_id = ?")
-            params.append(v1_proj_space)
-        fts_select = (
-            f"SELECT entity, ref_id, space, {bm25_expr} AS rank "
-            if stats.fts_has_space
-            else f"SELECT entity, ref_id, {bm25_expr} AS rank "
-        )
-        sql = f"{fts_select}FROM search_fts WHERE {' AND '.join(where)} ORDER BY rank LIMIT ?"
-        try:
-            rows = con.execute(sql, (*params, fetch_cap)).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
-        for row in rows:
-            rspace = str(row["space"]) if stats.fts_has_space else "general"
-            ref = (str(row["entity"]), rspace, str(row["ref_id"]))
-            bm25_pos = max(0.0, -float(row["rank"]))
-            _add_ref(ref, pass_name, bm25_pos)
-
+    not_loaded: dict[str, int],
+) -> tuple[list[CandidateItem], dict[tuple[str, str, str], CandidateItem]]:
+    """Shared batched hydrate + dependency closure + cross-entity tombstone + truth.py evaluator."""
     if not discovered:
-        return [], {}, dict(not_loaded)
+        return [], {}
 
     # 5. Batched hydrate + dependency closure (ZERO N+1!)
     fact_keys = sorted({ref_id for ent, _sp, ref_id in discovered if ent == "fact"})
@@ -2407,6 +2294,277 @@ def _stage1_discover_and_hydrate(
                 eligible_candidates.append(cand)
                 eligible_by_ref[("record", rec.space, rec.id)] = cand
 
+    return eligible_candidates, eligible_by_ref
+
+
+def _discover_semantic_fallback_candidates(
+    con: sqlite3.Connection,
+    query: str,
+    stats: _VaultStats,
+    semantic_hook: Any,
+    *,
+    v2_space: str | None,
+    v1_proj_space: str | None,
+    now_ts: float,
+    include_tentative: bool,
+    max_scan: int = 2500,
+) -> tuple[list[CandidateItem], dict[tuple[str, str, str], CandidateItem]]:
+    """Truth-verified Stage-1.5 dense fallback: EVERY candidate passes _hydrate_and_evaluate_refs first."""
+    all_refs: dict[tuple[str, str, str], tuple[str, float]] = {}
+    try:
+        if stats.has_space_col:
+            if v2_space:
+                for r in con.execute(
+                    "SELECT id, space FROM records WHERE space = ? AND status IN ('active','open','waiting','disputed') AND epistemic = 'settled' ORDER BY updated_at DESC LIMIT ?",
+                    (v2_space, max_scan),
+                ).fetchall():
+                    all_refs[("record", str(r[1]), str(r[0]))] = ("expanded_or", 0.0)
+                for r in con.execute(
+                    "SELECT key, space FROM facts WHERE space = ? AND status IN ('current','disputed') AND epistemic = 'settled' ORDER BY updated_at DESC LIMIT ?",
+                    (v2_space, max_scan),
+                ).fetchall():
+                    all_refs[("fact", str(r[1]), str(r[0]))] = ("expanded_or", 0.0)
+            else:
+                for r in con.execute(
+                    "SELECT id, space FROM records WHERE status IN ('active','open','waiting','disputed') AND epistemic = 'settled' ORDER BY updated_at DESC LIMIT ?",
+                    (max_scan,),
+                ).fetchall():
+                    all_refs[("record", str(r[1]), str(r[0]))] = ("expanded_or", 0.0)
+                for r in con.execute(
+                    "SELECT key, space FROM facts WHERE status IN ('current','disputed') AND epistemic = 'settled' ORDER BY updated_at DESC LIMIT ?",
+                    (max_scan,),
+                ).fetchall():
+                    all_refs[("fact", str(r[1]), str(r[0]))] = ("expanded_or", 0.0)
+        elif v1_proj_space:
+            for r in con.execute(
+                "SELECT id FROM records WHERE project_id = ? AND status IN ('active','open','waiting','disputed') ORDER BY updated_at DESC LIMIT ?",
+                (v1_proj_space, max_scan),
+            ).fetchall():
+                all_refs[("record", "general", str(r[0]))] = ("expanded_or", 0.0)
+            for r in con.execute(
+                "SELECT key FROM facts WHERE project_id = ? AND status IN ('current','disputed') ORDER BY updated_at DESC LIMIT ?",
+                (v1_proj_space, max_scan),
+            ).fetchall():
+                all_refs[("fact", "general", str(r[0]))] = ("expanded_or", 0.0)
+        else:
+            for r in con.execute(
+                "SELECT id FROM records WHERE status IN ('active','open','waiting','disputed') ORDER BY updated_at DESC LIMIT ?",
+                (max_scan,),
+            ).fetchall():
+                all_refs[("record", "general", str(r[0]))] = ("expanded_or", 0.0)
+            for r in con.execute(
+                "SELECT key FROM facts WHERE status IN ('current','disputed') ORDER BY updated_at DESC LIMIT ?",
+                (max_scan,),
+            ).fetchall():
+                all_refs[("fact", "general", str(r[0]))] = ("expanded_or", 0.0)
+    except sqlite3.Error:
+        return [], {}
+
+    if not all_refs:
+        return [], {}
+
+    discard_counts: dict[str, int] = defaultdict(int)
+    truth_verified, by_ref = _hydrate_and_evaluate_refs(
+        con,
+        all_refs,
+        stats,
+        v2_space=v2_space,
+        v1_proj_space=v1_proj_space,
+        now_ts=now_ts,
+        include_tentative=include_tentative,
+        not_loaded=discard_counts,
+    )
+    if not truth_verified:
+        return [], {}
+
+    top_k = max(1, int(getattr(semantic_hook, "top_k", 8)))
+    if semantic_hook.has_embedder() and len(truth_verified) > top_k:
+        ref_map: dict[str, CandidateItem] = {}
+        rank_input: list[tuple[str, str]] = []
+        for cand in truth_verified:
+            rkey = f"{cand.entity}:{cand.space}:{cand.id}"
+            ref_map[rkey] = cand
+            rank_input.append((rkey, _candidate_doc_text(cand)))
+        try:
+            seq_row = con.execute("SELECT coalesce(max(seq), 0) FROM write_log").fetchone()
+            write_seq = int(seq_row[0]) if seq_row else 0
+        except sqlite3.Error:
+            write_seq = 0
+        vault_key = f"{_db_identity(con)}:{v2_space or v1_proj_space or 'all'}"
+        top_keys = semantic_hook.rank_candidates(vault_key, write_seq, query, rank_input, top_k)
+        ranked = [ref_map[k] for k in top_keys if k in ref_map]
+        return ranked, by_ref
+
+    return truth_verified[:top_k], by_ref
+
+
+def _stage1_discover_and_hydrate(
+    con: sqlite3.Connection,
+    q_analysis: QueryAnalysis,
+    stats: _VaultStats,
+    *,
+    v2_space: str | None,
+    v1_proj_space: str | None,
+    project: str | None,
+    now_ts: float,
+    include_tentative: bool,
+    max_items: int,
+) -> tuple[list[CandidateItem], dict[tuple[str, str, str], CandidateItem], dict[str, int]]:
+    """Stage-1 high-recall discovery + batched dependency-closed hydrate + out-of-SQL truth evaluation."""
+    not_loaded: dict[str, int] = defaultdict(int)
+    fetch_cap = min(60, max(32, 6 * max_items))
+
+    # Track best pass_hit & bm25_pos per (entity, space, ref_id)
+    pass_priority = {"exact": 5, "standing": 4, "literal_and": 3, "expanded_and": 2, "expanded_or": 1}
+    discovered: dict[tuple[str, str, str], tuple[str, float]] = {}
+
+    def _add_ref(ref: tuple[str, str, str], pass_name: str, bm25_pos: float = 0.0) -> None:
+        prev = discovered.get(ref)
+        if prev is None:
+            discovered[ref] = (pass_name, bm25_pos)
+            return
+        prev_pass, prev_bm25 = prev
+        best_pass = pass_name if pass_priority.get(pass_name, 0) > pass_priority.get(prev_pass, 0) else prev_pass
+        discovered[ref] = (best_pass, max(prev_bm25, bm25_pos))
+
+    # 1. Standing human safety constraints (indexed, <= 5 rows; skipped when vault has none)
+    if stats.has_v2_tables and stats.has_standing:
+        st_cols = "id, space" if stats.has_space_col else "id"
+        st_sql = (
+            f"SELECT {st_cols} FROM records "
+            "WHERE standing = 1 AND status = 'active' AND kind = 'constraint' AND source_type = 'user_direct'"
+        )
+        st_params: list[Any] = []
+        if v2_space:
+            st_sql += " AND space = ?"
+            st_params.append(v2_space)
+        try:
+            for srow in con.execute(st_sql, st_params).fetchall():
+                sspace = str(srow[1]) if stats.has_space_col else "general"
+                _add_ref(("record", sspace, str(srow[0])), "standing", 0.0)
+        except sqlite3.Error:
+            pass
+
+    # 2. Exact whole-token key/id lookup + leaf-property lookup (O(1) via VaultStats)
+    for ident in q_analysis.whole_idents:
+        for ref in stats.exact_address_refs.get(ident, ()):
+            _add_ref(ref, "exact", 0.0)
+
+    for g in q_analysis.groups:
+        if g.is_faint:
+            continue
+        for term in g.lit:
+            refs = stats.slot_leaf_refs.get(term, ())
+            for ref in refs[:20]:
+                _add_ref(ref, "expanded_and", 0.0)
+        for term in g.syns:
+            refs = stats.slot_leaf_refs.get(term, ())
+            for ref in refs[:12]:
+                _add_ref(ref, "expanded_or", 0.0)
+
+    # 3. Entity-inspect project fallback (for "What do we know about X?" / "Status of X")
+    if q_analysis.is_entity_inspect:
+        inspect_projects: set[str] = set()
+        if project and wording.fold(project) not in _GENERIC_PROJECT_NAMES:
+            inspect_projects.add(project)
+        for pid, ptitle in stats.project_titles.items():
+            pid_f = wording.fold(pid)
+            if pid_f in _GENERIC_PROJECT_NAMES:
+                continue
+            ptoks = set(_split_ident(pid)) | set(_split_ident(ptitle))
+            if any(g.term in ptoks for g in q_analysis.groups):
+                inspect_projects.add(pid)
+        for pid in list(inspect_projects)[:3]:
+            try:
+                if stats.has_space_col:
+                    if v2_space:
+                        for r in con.execute(
+                            "SELECT id, space FROM records WHERE project_id = ? AND space = ? AND status IN ('active','open','waiting','disputed') LIMIT 25",
+                            (pid, v2_space),
+                        ).fetchall():
+                            _add_ref(("record", str(r[1]), str(r[0])), "expanded_or", 0.0)
+                        for r in con.execute(
+                            "SELECT key, space FROM facts WHERE project_id = ? AND space = ? AND status IN ('current','disputed') LIMIT 25",
+                            (pid, v2_space),
+                        ).fetchall():
+                            _add_ref(("fact", str(r[1]), str(r[0])), "expanded_or", 0.0)
+                    else:
+                        for r in con.execute(
+                            "SELECT id, space FROM records WHERE project_id = ? AND status IN ('active','open','waiting','disputed') LIMIT 25",
+                            (pid,),
+                        ).fetchall():
+                            _add_ref(("record", str(r[1]), str(r[0])), "expanded_or", 0.0)
+                        for r in con.execute(
+                            "SELECT key, space FROM facts WHERE project_id = ? AND status IN ('current','disputed') LIMIT 25",
+                            (pid,),
+                        ).fetchall():
+                            _add_ref(("fact", str(r[1]), str(r[0])), "expanded_or", 0.0)
+                else:
+                    for r in con.execute(
+                        "SELECT id FROM records WHERE project_id = ? AND status IN ('active','open','waiting','disputed') LIMIT 25",
+                        (pid,),
+                    ).fetchall():
+                        _add_ref(("record", "general", str(r[0])), "expanded_or", 0.0)
+                    for r in con.execute(
+                        "SELECT key FROM facts WHERE project_id = ? AND status IN ('current','disputed') LIMIT 25",
+                        (pid,),
+                    ).fetchall():
+                        _add_ref(("fact", "general", str(r[0])), "expanded_or", 0.0)
+            except sqlite3.Error:
+                pass
+
+    # 4. FTS5 3-pass discovery (Pass 1 AND literal, Pass 2 AND expanded, Pass 3 OR expanded)
+    active_groups = tuple(g for g in q_analysis.groups if not g.is_faint) or q_analysis.groups
+    fts_passes: list[tuple[bool, bool, str]] = [(True, True, "literal_and"), (True, False, "expanded_and")]
+    if len(active_groups) > 1:
+        fts_passes.append((False, False, "expanded_or"))
+
+    bm25_expr = (
+        "bm25(search_fts, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0)"
+        if stats.fts_has_space
+        else "bm25(search_fts, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0)"
+    )
+
+    seen_fts_exprs: set[str] = set()
+    for req_all, lit_only, pass_name in fts_passes:
+        expr = _build_fts_expr(active_groups, require_all=req_all, literal_only=lit_only, vocab=stats.fts_vocab)
+        if not expr or expr in seen_fts_exprs:
+            continue
+        seen_fts_exprs.add(expr)
+        where = ["search_fts MATCH ?", "entity IN ('fact', 'record')"]
+        params: list[Any] = [expr]
+        if stats.fts_has_space and v2_space:
+            where.append("space = ?")
+            params.append(v2_space)
+        elif v1_proj_space:
+            where.append("project_id = ?")
+            params.append(v1_proj_space)
+        fts_select = (
+            f"SELECT entity, ref_id, space, {bm25_expr} AS rank "
+            if stats.fts_has_space
+            else f"SELECT entity, ref_id, {bm25_expr} AS rank "
+        )
+        sql = f"{fts_select}FROM search_fts WHERE {' AND '.join(where)} ORDER BY rank LIMIT ?"
+        try:
+            rows = con.execute(sql, (*params, fetch_cap)).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        for row in rows:
+            rspace = str(row["space"]) if stats.fts_has_space else "general"
+            ref = (str(row["entity"]), rspace, str(row["ref_id"]))
+            bm25_pos = max(0.0, -float(row["rank"]))
+            _add_ref(ref, pass_name, bm25_pos)
+
+    eligible_candidates, eligible_by_ref = _hydrate_and_evaluate_refs(
+        con,
+        discovered,
+        stats,
+        v2_space=v2_space,
+        v1_proj_space=v1_proj_space,
+        now_ts=now_ts,
+        include_tentative=include_tentative,
+        not_loaded=not_loaded,
+    )
     return eligible_candidates, eligible_by_ref, dict(not_loaded)
 
 
@@ -3662,20 +3820,32 @@ def evaluate_vault_recall(
     include_tentative: bool = False,
     label_scope: bool = False,
     pack: bool = True,
+    semantic_hook: Any = None,
 ) -> VaultRecallResult:
-    """Run full Stage-1 discovery + truth evaluation + Stage-2 admission + optional packing on one vault."""
+    """Run full Stage-1 discovery + truth evaluation + Stage-2 admission + optional semantic hook + packing."""
     t0 = time.perf_counter()
 
     def _elapsed_ms() -> float:
         return (time.perf_counter() - t0) * 1000.0
 
     # Fail closed on unbound, unknown, or vault-conflicting scope
+    loaded_cfg = None
     cfg_scope: str | None = None
     if isinstance(instance_dir_or_con, (str, Path)):
         try:
-            cfg_scope = str(load_config(instance_dir_or_con).scope or "shared").strip().lower()
+            loaded_cfg = load_config(instance_dir_or_con)
+            cfg_scope = str(loaded_cfg.scope or "shared").strip().lower()
         except ConfigError:
+            loaded_cfg = None
             cfg_scope = None
+
+    active_hook = semantic_hook
+    if active_hook is None and loaded_cfg is not None and loaded_cfg.semantic.enabled:
+        from brill_brain import semantic as semantic_mod
+
+        active_hook = semantic_mod.load_semantic_hook(loaded_cfg.semantic)
+    if active_hook is not None and not (active_hook.has_verifier() or active_hook.has_embedder()):
+        active_hook = None
 
     norm_scope = str(scope or "unbound").strip().lower()
     norm_sf = str(space_filter).strip().lower() if space_filter else None
@@ -3807,90 +3977,174 @@ def evaluate_vault_recall(
             include_tentative=include_tentative,
             max_items=eff_max_items,
         )
+
+        # Stage-2 deterministic candidate evaluation
+        admitted: list[AdmittedItem] = []
+        reject_reasons: Counter[str] = Counter()
+        if eligible:
+            surfaces_list: list[CandidateSurfaces] = []
+            scache = stats.surfaces_cache
+            for cand in eligible:
+                skey = (cand.entity, cand.space, cand.id, cand.updated_at, cand.is_override)
+                surf = scache.get(skey)
+                if surf is None:
+                    surf = build_candidate_surfaces(cand, stats)
+                    if len(scache) < 512:
+                        scache[skey] = surf
+                surfaces_list.append(surf)
+
+            eligible_count_by_group: dict[int, int] = Counter()
+            active_non_faint = [g for g in q_analysis.groups if not g.is_faint]
+            if mode == "explicit_recall" and len(active_non_faint) <= 3:
+                for g in active_non_faint:
+                    single_terms = frozenset(t for t in (*g.lit, *g.syns) if " " not in t)
+                    phrase_terms = tuple(t for t in (*g.lit, *g.syns) if " " in t)
+                    cnt = 0
+                    for surf in surfaces_list:
+                        if (single_terms & surf.predicate_forms) or (single_terms & surf.slot_leaf_forms) or (
+                            phrase_terms and any(_phrase_present(surf.full_folded_text, pt) for pt in phrase_terms)
+                        ):
+                            cnt += 1
+                    eligible_count_by_group[g.index] = cnt
+
+            for cand, surf in zip(eligible, surfaces_list):
+                adm, rej = _evaluate_candidate(
+                    cand,
+                    q_analysis,
+                    stats,
+                    mode=mode,
+                    project=project,
+                    eligible_count_by_group=eligible_count_by_group,
+                    surfaces=surf,
+                )
+                if adm is not None:
+                    if adm.is_disputed and cand.conflicts_with:
+                        peers: list[CandidateItem] = []
+                        all_peers_valid = True
+                        for pid in cand.conflicts_with:
+                            peer = eligible_by_ref.get(("record", cand.space, pid))
+                            if peer is None or peer.status != "disputed" or cand.id not in peer.conflicts_with:
+                                all_peers_valid = False
+                                break
+                            peers.append(peer)
+                        if not all_peers_valid or not peers:
+                            not_loaded["disputed"] = not_loaded.get("disputed", 0) + 1
+                            reject_reasons["disputed"] += 1
+                            continue
+                        adm.dispute_peers = tuple(peers)
+                    admitted.append(adm)
+                elif rej is not None:
+                    not_loaded[rej] = not_loaded.get(rej, 0) + 1
+                    reject_reasons[rej] += 1
+
+            if mode == "explicit_recall" and admitted:
+                admitted = _apply_unanchored_flood_guard(admitted, not_loaded)
+
+        # Optional opt-in local semantic hook (strictly downstream of truth.py, strictly upstream of packing!)
+        hard_utility = q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue
+        if active_hook is not None and active_hook.has_verifier() and not hard_utility and _is_specific_question(q):
+            vetoed_refs: set[tuple[str, str, str]] = set()
+            if admitted:
+                protected = [a for a in admitted if a.is_standing or a.exact_slot_or_addr]
+                verifiable = [a for a in admitted if not (a.is_standing or a.exact_slot_or_addr)]
+                if verifiable:
+                    v_scores = active_hook.verify_candidates(q, [_candidate_doc_text(a.candidate) for a in verifiable])
+                    kept: list[AdmittedItem] = []
+                    for adm, sc in zip(verifiable, v_scores):
+                        if sc.score < active_hook.tau_veto:
+                            not_loaded["below_gate"] = not_loaded.get("below_gate", 0) + 1
+                            reject_reasons["below_gate"] += 1
+                            vetoed_refs.add((adm.candidate.entity, adm.candidate.space, adm.candidate.id))
+                        else:
+                            kept.append(adm)
+                    admitted = protected + kept
+
+            # Empty-only explicit rescue (NEVER runs in auto_turn; NEVER runs when v0.2 already answered!)
+            if mode == "explicit_recall" and not admitted:
+                rescue_cap = max(8, int(getattr(active_hook, "top_k", 8)))
+                rescue_pool: list[CandidateItem] = []
+                rescue_seen: set[tuple[str, str, str]] = set(vetoed_refs)
+                rescue_by_ref: dict[tuple[str, str, str], CandidateItem] = dict(eligible_by_ref)
+
+                # Put dense-ranked truth-verified candidates FIRST so Stage-1 FTS5 distractors never crowd them out!
+                if active_hook.has_embedder() or not eligible:
+                    fb_items, fb_by_ref = _discover_semantic_fallback_candidates(
+                        con,
+                        q,
+                        stats,
+                        active_hook,
+                        v2_space=v2_space,
+                        v1_proj_space=v1_proj_space,
+                        now_ts=now_ts,
+                        include_tentative=include_tentative,
+                    )
+                    rescue_by_ref.update(fb_by_ref)
+                    for cand in fb_items:
+                        rk = (cand.entity, cand.space, cand.id)
+                        if rk not in rescue_seen:
+                            rescue_seen.add(rk)
+                            rescue_pool.append(cand)
+
+                for cand in eligible:
+                    rk = (cand.entity, cand.space, cand.id)
+                    if rk not in rescue_seen:
+                        rescue_seen.add(rk)
+                        rescue_pool.append(cand)
+
+                rescue_pool = rescue_pool[: max(12, rescue_cap + 4)]
+                if rescue_pool:
+                    r_scores = active_hook.verify_candidates(q, [_candidate_doc_text(c) for c in rescue_pool])
+                    rescued_scored: list[tuple[float, AdmittedItem]] = []
+                    for cand, sc in zip(rescue_pool, r_scores):
+                        if sc.score < active_hook.tau_rescue:
+                            continue
+                        peers_tuple: tuple[CandidateItem, ...] = ()
+                        if cand.status == "disputed":
+                            if not cand.conflicts_with:
+                                continue
+                            p_list: list[CandidateItem] = []
+                            ok_peers = True
+                            for pid in cand.conflicts_with:
+                                peer = rescue_by_ref.get(("record", cand.space, pid))
+                                if peer is None or peer.status != "disputed" or cand.id not in peer.conflicts_with:
+                                    ok_peers = False
+                                    break
+                                p_list.append(peer)
+                            if not ok_peers or not p_list:
+                                continue
+                            peers_tuple = tuple(p_list)
+                        why_txt = f"matched answer: {sc.span}" if sc.span else "semantic answer match"
+                        rescued_scored.append(
+                            (
+                                float(sc.score),
+                                AdmittedItem(
+                                    candidate=cand,
+                                    score=float(sc.score) + 15.0,
+                                    path="semantic_rescue",
+                                    match_reason=why_txt,
+                                    reason_code="semantic_rescue",
+                                    focus_matched=True,
+                                    anchored=True,
+                                    is_standing=False,
+                                    is_override=cand.is_override,
+                                    is_disputed=(cand.status == "disputed"),
+                                    dispute_peers=peers_tuple,
+                                    explicit_anchored=True,
+                                ),
+                            )
+                        )
+                    if rescued_scored:
+                        rescued_scored.sort(key=lambda pair: pair[0], reverse=True)
+                        take = 3 if q_analysis.is_plural_list else 1
+                        admitted = [adm for _, adm in rescued_scored[:take]]
     finally:
         if own_con:
             con.close()
 
-    if not eligible:
-        return VaultRecallResult(
-            abstained=True,
-            abstain_reason="utility_task" if q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue else "below_gate",
-            items=[],
-            admitted=[],
-            injected_text="",
-            tokens_injected=0,
-            not_loaded=not_loaded,
-            latency_ms=_elapsed_ms(),
-        )
-
-    # Retrieve or build candidate surfaces (cached inside _VaultStats, invalidated on every write).
-    surfaces_list: list[CandidateSurfaces] = []
-    scache = stats.surfaces_cache
-    for cand in eligible:
-        skey = (cand.entity, cand.space, cand.id, cand.updated_at, cand.is_override)
-        surf = scache.get(skey)
-        if surf is None:
-            surf = build_candidate_surfaces(cand, stats)
-            if len(scache) < 512:
-                scache[skey] = surf
-        surfaces_list.append(surf)
-
-    # Precompute per-group eligible fanout ONLY when explicit_recall can trigger single-attribute E4.
-    eligible_count_by_group: dict[int, int] = Counter()
-    active_non_faint = [g for g in q_analysis.groups if not g.is_faint]
-    if mode == "explicit_recall" and len(active_non_faint) <= 3:
-        for g in active_non_faint:
-            single_terms = frozenset(t for t in (*g.lit, *g.syns) if " " not in t)
-            phrase_terms = tuple(t for t in (*g.lit, *g.syns) if " " in t)
-            cnt = 0
-            for surf in surfaces_list:
-                if (single_terms & surf.predicate_forms) or (single_terms & surf.slot_leaf_forms) or (
-                    phrase_terms and any(_phrase_present(surf.full_folded_text, pt) for pt in phrase_terms)
-                ):
-                    cnt += 1
-            eligible_count_by_group[g.index] = cnt
-
-    # Stage-2 candidate evaluation
-    admitted: list[AdmittedItem] = []
-    reject_reasons: Counter[str] = Counter()
-    for cand, surf in zip(eligible, surfaces_list):
-        adm, rej = _evaluate_candidate(
-            cand,
-            q_analysis,
-            stats,
-            mode=mode,
-            project=project,
-            eligible_count_by_group=eligible_count_by_group,
-            surfaces=surf,
-        )
-        if adm is not None:
-            # Attach hydrated reciprocal conflicts_with peers (same space) for atomic dispute packing.
-            # Suppress orphan [DISPUTED] singletons if ANY required reciprocal peer is missing/ineligible.
-            if adm.is_disputed and cand.conflicts_with:
-                peers: list[CandidateItem] = []
-                all_peers_valid = True
-                for pid in cand.conflicts_with:
-                    peer = eligible_by_ref.get(("record", cand.space, pid))
-                    if peer is None or peer.status != "disputed" or cand.id not in peer.conflicts_with:
-                        all_peers_valid = False
-                        break
-                    peers.append(peer)
-                if not all_peers_valid or not peers:
-                    not_loaded["disputed"] = not_loaded.get("disputed", 0) + 1
-                    reject_reasons["disputed"] += 1
-                    continue
-                adm.dispute_peers = tuple(peers)
-            admitted.append(adm)
-        elif rej is not None:
-            not_loaded[rej] = not_loaded.get(rej, 0) + 1
-            reject_reasons[rej] += 1
-
-    # Explicit-recall unanchored flood guard
-    if mode == "explicit_recall" and admitted:
-        admitted = _apply_unanchored_flood_guard(admitted, not_loaded)
-
     if not admitted:
-        if reject_reasons.get("utility_task", 0) > 0 and sum(reject_reasons.values()) == reject_reasons["utility_task"]:
+        if not eligible and hard_utility:
+            abstain_reason = "utility_task"
+        elif reject_reasons.get("utility_task", 0) > 0 and sum(reject_reasons.values()) == reject_reasons["utility_task"]:
             abstain_reason = "utility_task"
         else:
             abstain_reason = "below_gate"
