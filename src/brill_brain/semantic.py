@@ -451,15 +451,22 @@ class ConfiguredSemanticHook:
     ) -> None:
         if isinstance(tau_veto, bool) or isinstance(tau_rescue, bool) or isinstance(top_k, bool):
             raise ValueError("semantic hook thresholds and top_k must not be booleans")
-        tv = float(tau_veto)
-        tr = float(tau_rescue)
+        if not isinstance(top_k, int):
+            raise ValueError("semantic hook top_k must be an integer")
+        try:
+            tv = float(tau_veto)
+            tr = float(tau_rescue)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"semantic hook thresholds must be finite numbers: {exc}") from exc
         if not math.isfinite(tv) or not math.isfinite(tr):
             raise ValueError("semantic hook tau_veto and tau_rescue must be finite numbers")
+        if top_k < 1:
+            raise ValueError("semantic hook top_k must be >= 1")
         self._verifier = verifier
         self._embedder = embedder
         self.tau_veto = tv
         self.tau_rescue = tr
-        self.top_k = max(1, int(top_k))
+        self.top_k = int(top_k)
 
     def has_embedder(self) -> bool:
         return self._embedder is not None

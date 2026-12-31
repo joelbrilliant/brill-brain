@@ -469,9 +469,40 @@ def test_config_rejects_nan_and_inf_and_no_rescue_after_veto(tmp_path: Path) -> 
     assert res["abstained"] is True
     assert spy.verify_calls == 1
 
-    # Direct Python construction with NaN threshold is also rejected
+    # Direct Python construction with NaN/Inf/bool threshold or non-int/Inf top_k is rejected
     with pytest.raises(ValueError):
         semantic.ConfiguredSemanticHook(tau_rescue=float("nan"))
+    with pytest.raises(ValueError):
+        semantic.ConfiguredSemanticHook(top_k=float("inf"))  # type: ignore[arg-type]
+
+    # Invalid [semantic] config in brain.toml MUST propagate ConfigError through recall, preview, and VaultRouter!
+    toml_path.write_text(base_toml + "\n[semantic]\nenabled = true\ntau_rescue = inf\n", encoding="utf-8")
+    with pytest.raises(config.ConfigError):
+        search.recall(d, "What is the weight excluding the bracket?", scope="work")
+    with pytest.raises(config.ConfigError):
+        preview.preview_instance(d, "What is the weight excluding the bracket?", scope="work")
+    router_bad = VaultRouter(tmp_path / "router_bad_cfg")
+    wdir = router_bad.vault_dir("work", create=True)
+    (wdir / "brain.toml").write_text(
+        (wdir / "brain.toml").read_text(encoding="utf-8") + "\n[semantic]\nenabled = true\ntau_rescue = inf\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(config.ConfigError):
+        router_bad.recall("What is the weight excluding the bracket?", scope="work")
+    with pytest.raises(config.ConfigError):
+        router_bad.preview("What is the weight excluding the bracket?", scope="work")
+    toml_path.write_text(base_toml + "\n[semantic]\nenabled = true\ntop_k = inf\n", encoding="utf-8")
+    with pytest.raises(config.ConfigError):
+        config.load_config(d)
+    toml_path.write_text(base_toml, encoding="utf-8")
+
+    # Custom hook with boolean tau_rescue or infinite top_k is rejected before rescue/veto
+    bad_bool_hook = SpySemanticHook(default_score=0.25, tau_rescue=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="booleans"):
+        search.recall(d, "Which bolt weighs 15 grams?", scope="work", semantic_hook=bad_bool_hook)
+    bad_topk_hook = SpySemanticHook(default_score=5.0, top_k=float("inf"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="integer"):
+        search.recall(d, "Which bolt weighs 15 grams?", scope="work", semantic_hook=bad_topk_hook)
 
 
 def test_embedder_cache_invalidates_across_fact_override_expiry() -> None:

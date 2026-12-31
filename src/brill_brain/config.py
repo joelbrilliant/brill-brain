@@ -317,11 +317,13 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
     raw_top_k = sem.get("top_k", 8)
     if isinstance(raw_veto, bool) or isinstance(raw_rescue, bool) or isinstance(raw_top_k, bool):
         raise ConfigError(f"{path}: numeric fields in [semantic] must not be booleans")
+    if not isinstance(raw_top_k, int):
+        raise ConfigError(f"{path}: semantic.top_k must be an integer between 1 and 32")
     try:
         tau_veto = float(raw_veto)
         tau_rescue = float(raw_rescue)
         top_k = int(raw_top_k)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ConfigError(f"{path}: invalid numeric value in [semantic]: {exc}") from exc
     if not math.isfinite(tau_veto) or not math.isfinite(tau_rescue):
         raise ConfigError(f"{path}: semantic.tau_veto and semantic.tau_rescue must be finite numbers")

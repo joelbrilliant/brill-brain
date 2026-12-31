@@ -2297,6 +2297,27 @@ def _hydrate_and_evaluate_refs(
     return eligible_candidates, eligible_by_ref
 
 
+def _validate_semantic_hook_params(hook: Any) -> tuple[float, float, int]:
+    """Validate numeric hook parameters strictly (reject bools, NaN, Inf, non-int top_k)."""
+    raw_veto = getattr(hook, "tau_veto", -0.5)
+    raw_rescue = getattr(hook, "tau_rescue", 3.5)
+    raw_top_k = getattr(hook, "top_k", 8)
+    if isinstance(raw_veto, bool) or isinstance(raw_rescue, bool) or isinstance(raw_top_k, bool):
+        raise ValueError("semantic hook tau_veto, tau_rescue, and top_k must not be booleans")
+    if not isinstance(raw_top_k, int):
+        raise ValueError("semantic hook top_k must be an integer")
+    try:
+        tau_veto = float(raw_veto)
+        tau_rescue = float(raw_rescue)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"semantic hook thresholds must be finite numbers: {exc}") from exc
+    if not math.isfinite(tau_veto) or not math.isfinite(tau_rescue):
+        raise ValueError("semantic hook tau_veto and tau_rescue must be finite numbers")
+    if raw_top_k < 1:
+        raise ValueError("semantic hook top_k must be >= 1")
+    return tau_veto, tau_rescue, int(raw_top_k)
+
+
 def _has_valid_reciprocal_peers(
     cand: CandidateItem,
     by_ref: dict[tuple[str, str, str], CandidateItem],
@@ -2398,7 +2419,7 @@ def _discover_semantic_fallback_candidates(
     if not truth_verified:
         return [], {}
 
-    top_k = max(1, int(getattr(semantic_hook, "top_k", 8)))
+    _, _, top_k = _validate_semantic_hook_params(semantic_hook)
     if semantic_hook.has_embedder() and len(truth_verified) > top_k:
         ref_map: dict[str, CandidateItem] = {}
         rank_input: list[tuple[str, str]] = []
@@ -3853,12 +3874,10 @@ def evaluate_vault_recall(
     loaded_cfg = None
     cfg_scope: str | None = None
     if isinstance(instance_dir_or_con, (str, Path)):
-        try:
+        cfg_file = Path(instance_dir_or_con) / "brain.toml"
+        if cfg_file.exists() or cfg_file.is_symlink():
             loaded_cfg = load_config(instance_dir_or_con)
             cfg_scope = str(loaded_cfg.scope or "shared").strip().lower()
-        except ConfigError:
-            loaded_cfg = None
-            cfg_scope = None
 
     active_hook = semantic_hook
     if active_hook is None and loaded_cfg is not None and loaded_cfg.semantic.enabled:
@@ -3867,6 +3886,9 @@ def evaluate_vault_recall(
         active_hook = semantic_mod.load_semantic_hook(loaded_cfg.semantic)
     if active_hook is not None and not (active_hook.has_verifier() or active_hook.has_embedder()):
         active_hook = None
+    hook_params: tuple[float, float, int] | None = None
+    if active_hook is not None:
+        hook_params = _validate_semantic_hook_params(active_hook)
 
     norm_scope = str(scope or "unbound").strip().lower()
     norm_sf = str(space_filter).strip().lower() if space_filter else None
@@ -4064,12 +4086,10 @@ def evaluate_vault_recall(
         # Optional opt-in local semantic hook (strictly downstream of truth.py, strictly upstream of packing!)
         hard_utility = q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue
         if active_hook is not None and active_hook.has_verifier() and not hard_utility and _is_specific_question(q):
+            assert hook_params is not None
+            tau_veto, tau_rescue, hook_top_k = hook_params
             had_deterministic_admitted = bool(admitted)
             vetoed_refs: set[tuple[str, str, str]] = set()
-            tau_veto = float(getattr(active_hook, "tau_veto", -0.5))
-            tau_rescue = float(getattr(active_hook, "tau_rescue", 3.5))
-            if not math.isfinite(tau_veto) or not math.isfinite(tau_rescue):
-                raise ValueError("semantic hook tau_veto and tau_rescue must be finite numbers")
             if admitted:
                 protected = [a for a in admitted if a.is_standing or a.exact_slot_or_addr]
                 verifiable = [a for a in admitted if not (a.is_standing or a.exact_slot_or_addr)]
@@ -4077,7 +4097,7 @@ def evaluate_vault_recall(
                     v_scores = active_hook.verify_candidates(q, [_candidate_doc_text(a.candidate) for a in verifiable])
                     kept: list[AdmittedItem] = []
                     for adm, sc in zip(verifiable, v_scores):
-                        if not math.isfinite(sc.score) or sc.score < tau_veto:
+                        if isinstance(sc.score, bool) or not math.isfinite(float(sc.score)) or float(sc.score) < tau_veto:
                             not_loaded["below_gate"] = not_loaded.get("below_gate", 0) + 1
                             reject_reasons["below_gate"] += 1
                             vetoed_refs.add((adm.candidate.entity, adm.candidate.space, adm.candidate.id))
@@ -4087,7 +4107,7 @@ def evaluate_vault_recall(
 
             # Empty-only explicit rescue (NEVER runs in auto_turn; NEVER runs after vetoing an existing deterministic answer!)
             if mode == "explicit_recall" and not had_deterministic_admitted and not admitted:
-                rescue_cap = max(8, int(getattr(active_hook, "top_k", 8)))
+                rescue_cap = max(8, hook_top_k)
                 rescue_pool: list[CandidateItem] = []
                 rescue_seen: set[tuple[str, str, str]] = set(vetoed_refs)
                 rescue_by_ref: dict[tuple[str, str, str], CandidateItem] = dict(eligible_by_ref)
@@ -4126,7 +4146,7 @@ def evaluate_vault_recall(
                     r_scores = active_hook.verify_candidates(q, [_candidate_doc_text(c) for c in rescue_pool])
                     rescued_scored: list[tuple[float, AdmittedItem]] = []
                     for cand, sc in zip(rescue_pool, r_scores):
-                        if not math.isfinite(sc.score) or sc.score < tau_rescue:
+                        if isinstance(sc.score, bool) or not math.isfinite(float(sc.score)) or float(sc.score) < tau_rescue:
                             continue
                         peers_tuple: tuple[CandidateItem, ...] = ()
                         if cand.status == "disputed":
