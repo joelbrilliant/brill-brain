@@ -666,11 +666,17 @@ def test_standing_compaction_never_reverses_prohibition_or_displaces_intact_rule
             assert row is not None
             assert int(row[0]) == expected_toks
 
-    # 8. Chad Pass 3 P1 #1: Multi-sentence earlier bullets + numbered + '+' bullets keep governing 'Do not:' header!
+    # 8. Chad Pass 3/4 P1 #1: Multi-sentence earlier bullets (both multiline and single-line) keep 'Do not:' header!
     for tag, body_tail in (
         ("hyphen", "Do not:\n- Share passwords. Rotate credentials immediately.\n- Send payroll records to outside partners."),
         ("plus", "Do not:\n+ Share passwords. Rotate credentials immediately.\n+ Send payroll records to outside partners."),
         ("numbered", "Do not:\n1. Share passwords. Rotate credentials immediately.\n2. Send payroll records to outside partners."),
+        ("sl-hyphen", "Do not: - Share passwords. Rotate credentials immediately. - Send payroll records to outside partners."),
+        ("sl-plus", "Do not: + Share passwords. Rotate credentials immediately. + Send payroll records to outside partners."),
+        ("sl-star", "Do not: * Share passwords. Rotate credentials immediately. * Send payroll records to outside partners."),
+        ("sl-bullet", "Do not: • Share passwords. Rotate credentials immediately. • Send payroll records to outside partners."),
+        ("sl-num-dot", "Do not: 1. Share passwords. Rotate credentials immediately. 2. Send payroll records to outside partners."),
+        ("sl-num-par", "Do not: 1) Share passwords. Rotate credentials immediately. 2) Send payroll records to outside partners."),
     ):
         d_ms = tmp_path / f"vault-ms-{tag}"
         store.init_instance(d_ms, name=f"ms-{tag}", scope="work")

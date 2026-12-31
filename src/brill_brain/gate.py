@@ -3798,14 +3798,14 @@ def _extract_complete_units(raw_body: str, body_flat: str) -> list[tuple[str, st
         # Look ahead for another list marker before any new header so multi-sentence bullets keep their header.
         has_later_list = False
         if active_header and not next_is_list:
-            for j in range(i + 2, min(len(parts), i + 10), 2):
+            for j in range(i + 2, len(parts), 2):
                 sep_j = parts[j - 1] if (j - 1) < len(parts) else ""
                 if sep_j and _LIST_SEP_RE.match(sep_j):
                     has_later_list = True
                     break
                 if parts[j].strip().endswith(":"):
                     break
-        if (is_list_item or (in_bullet and has_later_list)) and active_header:
+        if (is_list_item or (in_bullet and (next_is_list or has_later_list))) and active_header:
             sep_tok = prev_sep.strip() if is_list_item else "-"
             units.append((f"{active_header} {sep_tok} {chunk}", active_header))
             in_bullet = True
