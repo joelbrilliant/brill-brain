@@ -500,6 +500,7 @@ class CandidateItem:
     keys: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     conflicts_with: tuple[str, ...] = ()
+    raw_body: str = ""
     pass_hit: str = "expanded_or"
     bm25_pos: float = 0.0
 
@@ -2088,6 +2089,9 @@ def _hydrate_and_evaluate_refs(
                     rh = truth.normalize_content_hash(str(r["body"] or ""))
                 if rh:
                     all_hashes.add(rh)
+                rth = truth.normalize_content_hash(str(r["title"] or ""))
+                if rth:
+                    all_hashes.add(rth)
             for fr in fact_rows:
                 fkeys_cols = fr.keys()
                 fh = str(fr["content_sha256"] or "") if "content_sha256" in fkeys_cols else ""
@@ -2289,6 +2293,13 @@ def _hydrate_and_evaluate_refs(
                     continue
                 body_s = rec.body.strip()
                 title_s = rec.title.strip()
+                if title_s:
+                    title_hash = truth.normalize_content_hash(title_s)
+                    if title_hash and title_hash in space_tomb_hashes:
+                        title_s = ""
+                        if not body_s:
+                            not_loaded["forgotten"] += 1
+                            continue
                 if title_s and body_s:
                     t_fold = wording.fold(title_s)
                     b_fold = wording.fold(body_s)
@@ -2322,6 +2333,7 @@ def _hydrate_and_evaluate_refs(
                     keys=tuple(rec.keys),
                     tags=tuple(rec.tags),
                     conflicts_with=tuple(rec.conflicts_with),
+                    raw_body=body_s,
                     pass_hit=pass_hit,
                     bm25_pos=bm25_pos,
                 )
@@ -3501,10 +3513,10 @@ def _evaluate_candidate(
     return None, "below_gate"
 
 
-def render_claim_line(cand: CandidateItem, *, label_scope: bool = False) -> str:
+def render_claim_line(cand: CandidateItem, *, label_scope: bool = False, text_override: str | None = None) -> str:
     """Render one model-facing claim line with optional scope, disputed, and temporary-override prefixes."""
-    text = cand.text.strip()
-    if cand.entity == "record" and cand.title.strip():
+    text = (text_override if text_override is not None else cand.text).strip()
+    if text_override is None and cand.entity == "record" and cand.title.strip():
         t_clean = cand.title.strip()
         if len(text) < 36 and t_clean.lower() not in text.lower() and not text.lower().startswith(t_clean.lower()[:20]):
             text = f"{t_clean}: {text}"
@@ -3547,6 +3559,15 @@ def format_admitted_item(
     }
 
 
+def _trim_utf8_body(text: str, max_bytes: int) -> str:
+    """Trim UTF-8 text cleanly to <= max_bytes, preserving unspaced CJK/identifier text when no space exists."""
+    cut = text.encode("utf-8")[: max(1, max_bytes)].decode("utf-8", errors="ignore")
+    last_sp = cut.rfind(" ")
+    if last_sp > len(cut) // 2:
+        cut = cut[:last_sp]
+    return cut.rstrip(" ,;:-")
+
+
 def _compact_verbose_record_line(
     line: str,
     cand: CandidateItem,
@@ -3559,17 +3580,24 @@ def _compact_verbose_record_line(
         return line
     if truth.estimate_tokens(line) <= max_line_tokens:
         return line
-    # Preserve prefix ("- " or "- [scope] ") and headline opening, plus highest-overlap query sentence if helpful.
-    body_budget_bytes = max(96, (max_line_tokens - 2) * 4)
-    flat = " ".join(line.split())
-    if len(flat.encode("utf-8")) <= body_budget_bytes:
-        return flat
-    head_cut = flat.encode("utf-8")[:body_budget_bytes].decode("utf-8", errors="ignore")
-    if " " in head_cut:
-        head_cut = head_cut.rsplit(" ", 1)[0]
+    m_pfx = re.match(
+        r"^(-\s+(?:\[(?:personal|work|general)\]\s+)?(?:\[DISPUTED\]\s+)?(?:\[TEMPORARY OVERRIDE until [^\]]+\]\s+)?)",
+        line,
+    )
+    pfx = m_pfx.group(1) if m_pfx else "- "
+    body_flat = " ".join(line[len(pfx) :].split())
+    if not body_flat:
+        return line
+    pfx_bytes = len(pfx.encode("utf-8"))
+    # Leave room for prefix + " ..." cleanly inside max_line_tokens * 4 UTF-8 bytes
+    body_budget_bytes = max(24, (max_line_tokens * 4) - pfx_bytes - 5)
+    if len(body_flat.encode("utf-8")) <= body_budget_bytes:
+        return f"{pfx}{body_flat}"
+
+    head_cut = _trim_utf8_body(body_flat, body_budget_bytes)
     best_extra = ""
-    if query_terms and len(flat) > len(head_cut) + 40:
-        tail = flat[len(head_cut):]
+    if query_terms and len(body_flat) > len(head_cut) + 40:
+        tail = body_flat[len(head_cut) :]
         sents = re.split(r"(?<=[.!?])\s+|\s+-\s+", tail)
         best_hits = 0
         for s in sents[:30]:
@@ -3582,17 +3610,19 @@ def _compact_verbose_record_line(
                 best_hits = hits
                 best_extra = s_clean
     if best_extra and body_budget_bytes >= 220:
-        head_limit = max(100, body_budget_bytes - len(best_extra.encode("utf-8")) - 12)
-        h2 = flat.encode("utf-8")[:head_limit].decode("utf-8", errors="ignore")
-        if " " in h2:
-            h2 = h2.rsplit(" ", 1)[0]
-        candidate_line = f"{h2.rstrip(' ,;:-')} ... {best_extra}"
-        if truth.estimate_tokens(candidate_line) <= max_line_tokens:
-            return candidate_line
-    compacted = f"{head_cut.rstrip(' ,;:-')} ..."
-    while truth.estimate_tokens(compacted) > max_line_tokens and len(head_cut) > 32:
-        head_cut = head_cut[:-16].rsplit(" ", 1)[0] if " " in head_cut[:-16] else head_cut[:-16]
-        compacted = f"{head_cut.rstrip(' ,;:-')} ..."
+        head_limit = max(80, body_budget_bytes - len(best_extra.encode("utf-8")) - 12)
+        h2 = _trim_utf8_body(body_flat, head_limit)
+        if h2:
+            candidate_line = f"{pfx}{h2} ... {best_extra}"
+            if truth.estimate_tokens(candidate_line) <= max_line_tokens:
+                return candidate_line
+
+    compacted = f"{pfx}{head_cut} ..."
+    cur_bytes = body_budget_bytes
+    while truth.estimate_tokens(compacted) > max_line_tokens and cur_bytes > 12:
+        cur_bytes = max(12, cur_bytes - 16)
+        head_cut = _trim_utf8_body(body_flat, cur_bytes)
+        compacted = f"{pfx}{head_cut} ..."
     return compacted
 
 
@@ -3928,11 +3958,31 @@ def pack_admitted_units(
         u_lines = [render_claim_line(it.candidate, label_scope=label_scope) for it in u.items]
         prosp_standing = "\n".join([*standing_lines, *u_lines])
         prosp_total = "\n".join([*packed_lines, *u_lines])
-        if (
+        fits = (
             len(packed_admitted) + len(u.items) <= effective_max_items
             and truth.estimate_tokens(prosp_standing) <= standing_budget
             and truth.estimate_tokens(prosp_total) <= effective_max_tokens
-        ):
+        )
+        if not fits and any(it.candidate.raw_body and it.candidate.raw_body != it.candidate.text for it in u.items):
+            # Fall back to intact raw body when prepending a distinct title pushes a standing rule over budget.
+            u_lines_body = [
+                render_claim_line(
+                    it.candidate,
+                    label_scope=label_scope,
+                    text_override=(it.candidate.raw_body or None),
+                )
+                for it in u.items
+            ]
+            prosp_standing_b = "\n".join([*standing_lines, *u_lines_body])
+            prosp_total_b = "\n".join([*packed_lines, *u_lines_body])
+            if (
+                len(packed_admitted) + len(u.items) <= effective_max_items
+                and truth.estimate_tokens(prosp_standing_b) <= standing_budget
+                and truth.estimate_tokens(prosp_total_b) <= effective_max_tokens
+            ):
+                u_lines = u_lines_body
+                fits = True
+        if fits:
             standing_lines.extend(u_lines)
             packed_lines.extend(u_lines)
             packed_admitted.extend(u.items)

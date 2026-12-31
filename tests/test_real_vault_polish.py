@@ -144,3 +144,127 @@ def test_utility_convert_into_a_json_array_and_git_rebase_stay_silent(tmp_path: 
     )
     assert search.recall(d, "Convert these three bullet points into a JSON array.", scope="work")["abstained"] is True
     assert search.recall(d, "Why did my git rebase stop with a merge conflict?", scope="work")["abstained"] is True
+
+
+def test_forgotten_fact_repeated_in_another_record_title_is_suppressed_everywhere(tmp_path: Path) -> None:
+    """Chad P1 #1: forgotten fact value repeated in another record's title never leaks to recall, preview, or ML."""
+    from brill_brain import semantic
+
+    d = tmp_path / "vault"
+    store.init_instance(d, name="title-tombstone", scope="work")
+    ledger.remember(
+        d,
+        key="secret.token",
+        value="RedactedSecretPhrase99",
+        project="ops",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+    ledger.remember(
+        d,
+        title="RedactedSecretPhrase99",
+        text="Atlas backup schedule runs every Sunday at 02:00 UTC.",
+        kind="note",
+        project="atlas",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-atlas-backup",
+    )
+    ledger.forget(d, "secret.token", space="work", reason="user_forget")
+
+    seen_docs: list[str] = []
+
+    class SpyHook:
+        tau_veto = -0.5
+        tau_rescue = 3.5
+        top_k = 8
+
+        def has_embedder(self) -> bool:
+            return True
+
+        def has_verifier(self) -> bool:
+            return True
+
+        def rank_candidates(self, vault_key, write_seq, query, items, top_k):
+            seen_docs.extend(doc for _, doc in items)
+            return [cid for cid, _ in items[:top_k]]
+
+        def verify_candidates(self, query, docs):
+            seen_docs.extend(docs)
+            return [semantic.SemanticCandidateScore(score=5.0, span="ok") for _ in docs]
+
+    r = search.recall(d, "What is the Atlas backup schedule?", scope="work", semantic_hook=SpyHook())
+    assert "RedactedSecretPhrase99" not in r["injected_text"]
+    p = preview.preview_instance(d, "What is the Atlas backup schedule?", scope="work")
+    assert all("RedactedSecretPhrase99" not in ln["text"] for ln in p["lines"])
+    assert all("RedactedSecretPhrase99" not in doc for doc in seen_docs)
+
+
+def test_standing_rule_falls_back_to_intact_body_when_distinct_title_exceeds_budget(tmp_path: Path) -> None:
+    """Chad P1 #2: distinct title must not push a valid standing safety rule past MAX_STANDING_TOKENS."""
+    d = tmp_path / "vault"
+    store.init_instance(d, name="standing-budget", scope="work")
+    # ~86-token body + ~22-token distinct title = ~108 tokens (> 100 standing ceiling)
+    body = (
+        "Never export customer telemetry or raw billing rows to external spreadsheets without written "
+        "approval from the operations lead, security officer, and account owner during any quarterly "
+        "audit review cycle or partner onboarding check across production environments, staging mirrors, "
+        "or local developer exports."
+    )
+    title = "Strict compliance export prohibition across external partner spreadsheets and audit dumps"
+    assert estimate_tokens(f"- {body}") <= 95
+    assert estimate_tokens(f"- {title}: {body}") > 100
+    ledger.remember(
+        d,
+        title=title,
+        text=body,
+        kind="constraint",
+        project="compliance",
+        space="work",
+        standing=True,
+        triggers=("external spreadsheets",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-standing-export",
+    )
+    res = search.recall(
+        d,
+        "Can I copy these rows into external spreadsheets?",
+        scope="work",
+        project="compliance",
+        mode="auto_turn",
+    )
+    assert res["abstained"] is False
+    assert "Never export customer telemetry" in res["injected_text"]
+    assert res["tokens_injected"] <= 100
+
+
+def test_unspaced_cjk_compaction_preserves_prefix_text_and_preview_parity(tmp_path: Path) -> None:
+    """Chad P1 #3: unspaced Japanese text compacts cleanly with UTF-8 cut and keeps preview parity."""
+    d = tmp_path / "vault"
+    store.init_instance(d, name="cjk-compact", scope="work")
+    jp_body = "Atlas" + ("日本語の長文記録テストデータ確認用テキスト" * 16)
+    ledger.remember(
+        d,
+        title="Atlas日本語設計メモ",
+        text=jp_body,
+        kind="note",
+        project="atlas",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-jp-atlas",
+    )
+    res = search.recall(d, "Tell me about Atlas", scope="work", max_tokens=80)
+    assert res["abstained"] is False
+    assert res["tokens_injected"] <= 80
+    assert res["injected_text"].startswith("- ")
+    assert "日本語" in res["injected_text"]
+    assert res["injected_text"].strip() != "..."
+
+    prev = preview.preview_instance(d, "Tell me about Atlas", scope="work", max_tokens=80)
+    assert prev["would_load"] is True
+    assert prev["lines"][0]["text"] == res["injected_text"][2:].strip()
+
