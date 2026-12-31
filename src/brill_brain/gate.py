@@ -116,7 +116,7 @@ _HARD_UTILITY_RES = (
     re.compile(r"\bcount\s+(?:the\s+)?(?:words|characters|chars|letters|lines|tokens|items|vowels)\b", re.I),
     re.compile(r"\breverse\s+(?:this|the|that|these|a)\s+(?:string|text|word|sentence|list|array|order)\b", re.I),
     re.compile(r"\btranslate\b.{1,80}\b(?:into|to)\s+[A-Za-z]+", re.I),
-    re.compile(r"\bconvert\b.{1,60}\b(?:to|into)\s+(?:markdown|json|yaml|csv|xml|html|plain text|text|lowercase|uppercase|celsius|fahrenheit|km|miles|kg|lbs|utc|hex|binary)\b", re.I),
+    re.compile(r"\bconvert\b.{1,60}\b(?:to|into)\s+(?:a\s+|an\s+)?(?:markdown|json|yaml|csv|xml|html|plain text|text|lowercase|uppercase|celsius|fahrenheit|km|miles|kg|lbs|utc|hex|binary)\b", re.I),
     re.compile(r"\bcompare\s+(?:the\s+)?(?:[\w-]+\s+and\s+[\w-]+\s+)?(?:logos?|strings?|two\s+(?:strings?|lists?|numbers?|texts?)|emblems?|icons?)\b", re.I),
     re.compile(r"\b(?:write|compose|generate|create)\s+(?:a|an|me\s+a|me\s+an)\s+(?:haiku|poem|limerick|sonnet|joke|riddle|regex|regular expression|generic\s+\w+)\b", re.I),
     re.compile(r"\b(?:rename\s+(?:this|the)\s+variable|fix\s+(?:this|the)\s+typo|base64\s+(?:encode|decode)|url[- ]?encode|minify|prettify)\b", re.I),
@@ -143,6 +143,14 @@ _TEXTBOOK_UTILITY_RES = (
     re.compile(r"^\s*explain\s+(?:how|what|why|the\s+difference)\b", re.I),
     re.compile(r"^\s*what\s+(?:is|are)\s+(?:a|an|the\s+difference\s+between)\b", re.I),
     re.compile(r"^\s*how\s+does\s+(?:a|an)\s+[a-z0-9_-]+\b", re.I),
+    re.compile(
+        r"^\s*how\s+do\s+i\s+(?:check|find|list|inspect|measure)\b.{1,50}\b(?:in|on)\s+(?:zsh|bash|macos|linux|shell|terminal|git)\b",
+        re.I,
+    ),
+    re.compile(
+        r"^\s*why\s+did\s+my\s+git\s+(?:rebase|merge|push|pull|checkout|cherry-pick)\b",
+        re.I,
+    ),
     re.compile(
         r"\b(?:write|give\s+me|show\s+me)\s+(?:a|an)\s+"
         r"(?:python|javascript|typescript|rust|go|sql|css|html|bash|shell|docker|dockerfile|http|json|yaml)\s+"
@@ -401,6 +409,7 @@ _NON_ENTITY_PROPER_WORDS = frozenset({
     "pytest", "mypy", "ruff", "eslint", "prettier", "webpack", "vite",
     "mr", "mrs", "ms", "dr", "prof", "inc", "ltd", "llc", "corp", "pty", "co", "plc", "gmbh",
     "dept", "team", "group", "project", "phase", "stage", "tier", "part", "step",
+    "type", "model", "plan", "level", "class", "mode", "form", "edition", "series",
     "version", "release", "sprint", "quarter", "week", "day", "month", "year",
     "north", "south", "east", "west", "q1", "q2", "q3", "q4",
 })
@@ -445,6 +454,12 @@ def _split_ident(text: str) -> list[str]:
         if len(folded) >= 2 and folded not in seen:
             seen.add(folded)
             out.append(folded)
+        m_alnum = re.fullmatch(r"([a-z]{2,})(\d+)", folded)
+        if m_alnum:
+            stem = m_alnum.group(1)
+            if len(stem) >= 2 and stem not in seen:
+                seen.add(stem)
+                out.append(stem)
     return out
 
 
@@ -1317,6 +1332,15 @@ def extract_wh_focus(
     m_how = _HOW_ADJ_RE.search(q)
     if m_how:
         adj = wording.fold(m_how.group(1))
+        if adj == "long":
+            ftoks = {"length", "long", "duration"}
+            return WhFocus(
+                "what",
+                frozenset(ftoks),
+                _expand_focus_forms(ftoks) | _TEMPORAL_TERMS,
+                head_token="long",
+                is_multi_aspect=is_multi_clause,
+            )
         mapped = _HOW_ADJ_TO_HEAD.get(adj)
         if mapped:
             ftoks = {mapped, adj}
@@ -1848,6 +1872,8 @@ def _is_specific_question(query: str) -> bool:
 def _candidate_doc_text(cand: CandidateItem) -> str:
     """Format candidate memory with structured project/subject context for optional semantic verification."""
     body = (cand.text or "").strip()
+    if len(body) > 900:
+        body = body[:900].rsplit(" ", 1)[0].rstrip() + " ..."
     low = body.lower()
     parts: list[str] = []
     proj = (cand.project_id or "").strip()
@@ -2263,7 +2289,15 @@ def _hydrate_and_evaluate_refs(
                     continue
                 body_s = rec.body.strip()
                 title_s = rec.title.strip()
-                claim_text = body_s if body_s else title_s
+                if title_s and body_s:
+                    t_fold = wording.fold(title_s)
+                    b_fold = wording.fold(body_s)
+                    if t_fold and t_fold[:24] not in b_fold[:160]:
+                        claim_text = f"{title_s}: {body_s}"
+                    else:
+                        claim_text = body_s
+                else:
+                    claim_text = body_s if body_s else title_s
                 pass_hit, bm25_pos = discovered.get(("record", rec.space, rec.id), ("expanded_or", 0.0))
                 cand = CandidateItem(
                     id=rec.id,
@@ -2775,16 +2809,20 @@ def _evaluate_candidate(
 
     anchor_group_indices: list[int] = []
     anchor_matched_terms: list[str] = []
+    non_ambient_anchor = False
     pred_groups: list[QueryGroup] = []
+    ambient_df_cutoff = max(15, int(0.18 * stats.n_docs)) if stats.n_docs >= 25 else 0
     for g in active_groups:
         # Check literal/form match against this candidate's entity_anchors
         if any(lt in surfaces.entity_anchors for lt in g.lit):
             anchor_group_indices.append(g.index)
             anchor_matched_terms.append(g.term)
+            if not (ambient_df_cutoff and stats.df.get(g.term, 0) >= ambient_df_cutoff):
+                non_ambient_anchor = True
         else:
             pred_groups.append(g)
 
-    explicit_anchor = len(anchor_group_indices) > 0
+    explicit_anchor = non_ambient_anchor or (len(anchor_group_indices) > 0 and ambient_df_cutoff == 0)
     proj_f = wording.fold(project or "")
     cand_proj_f = wording.fold(cand.project_id)
     ambient_project_anchor = bool(
@@ -2808,6 +2846,9 @@ def _evaluate_candidate(
             | surfaces.predicate_forms
         )
         for ent in q_analysis.named_entities:
+            # On large vaults, an ambient vault-wide entity (e.g. employer name in >=18% of docs) is not a rare conflict.
+            if stats.n_docs >= 25 and stats.df.get(ent, 0) >= max(15, int(0.18 * stats.n_docs)):
+                continue
             cand_terms: list[str] = [ent, *wording.forms(ent)]
             grp = group_by_term.get(ent)
             if grp is not None:
@@ -3479,14 +3520,19 @@ def render_claim_line(cand: CandidateItem, *, label_scope: bool = False) -> str:
     return f"- {prefix_str}{text}"
 
 
-def format_admitted_item(adm: AdmittedItem, *, label_scope: bool = False) -> dict:
+def format_admitted_item(
+    adm: AdmittedItem,
+    *,
+    label_scope: bool = False,
+    rendered_line: str | None = None,
+) -> dict:
     """Serialize one packed AdmittedItem for recall() output (keeping plain-language match_reason)."""
     c = adm.candidate
     return {
         "id": c.id,
         "entity": c.entity,
         "text": c.text,
-        "line": render_claim_line(c, label_scope=label_scope),
+        "line": rendered_line if rendered_line is not None else render_claim_line(c, label_scope=label_scope),
         "scope": c.space,
         "project_id": c.project_id,
         "kind": c.kind,
@@ -3501,17 +3547,73 @@ def format_admitted_item(adm: AdmittedItem, *, label_scope: bool = False) -> dic
     }
 
 
+def _compact_verbose_record_line(
+    line: str,
+    cand: CandidateItem,
+    *,
+    max_line_tokens: int,
+    query_terms: frozenset[str],
+) -> str:
+    """Compact a verbose record (>100 tok) to fit max_line_tokens instead of dropping it with budget_exceeded."""
+    if cand.entity != "record" or max_line_tokens < 36:
+        return line
+    if truth.estimate_tokens(line) <= max_line_tokens:
+        return line
+    # Preserve prefix ("- " or "- [scope] ") and headline opening, plus highest-overlap query sentence if helpful.
+    body_budget_bytes = max(96, (max_line_tokens - 2) * 4)
+    flat = " ".join(line.split())
+    if len(flat.encode("utf-8")) <= body_budget_bytes:
+        return flat
+    head_cut = flat.encode("utf-8")[:body_budget_bytes].decode("utf-8", errors="ignore")
+    if " " in head_cut:
+        head_cut = head_cut.rsplit(" ", 1)[0]
+    best_extra = ""
+    if query_terms and len(flat) > len(head_cut) + 40:
+        tail = flat[len(head_cut):]
+        sents = re.split(r"(?<=[.!?])\s+|\s+-\s+", tail)
+        best_hits = 0
+        for s in sents[:30]:
+            s_clean = s.strip()
+            if len(s_clean) < 16 or len(s_clean) > 260:
+                continue
+            s_words = set(wording.words(s_clean))
+            hits = len(s_words & query_terms)
+            if hits > best_hits:
+                best_hits = hits
+                best_extra = s_clean
+    if best_extra and body_budget_bytes >= 220:
+        head_limit = max(100, body_budget_bytes - len(best_extra.encode("utf-8")) - 12)
+        h2 = flat.encode("utf-8")[:head_limit].decode("utf-8", errors="ignore")
+        if " " in h2:
+            h2 = h2.rsplit(" ", 1)[0]
+        candidate_line = f"{h2.rstrip(' ,;:-')} ... {best_extra}"
+        if truth.estimate_tokens(candidate_line) <= max_line_tokens:
+            return candidate_line
+    compacted = f"{head_cut.rstrip(' ,;:-')} ..."
+    while truth.estimate_tokens(compacted) > max_line_tokens and len(head_cut) > 32:
+        head_cut = head_cut[:-16].rsplit(" ", 1)[0] if " " in head_cut[:-16] else head_cut[:-16]
+        compacted = f"{head_cut.rstrip(' ,;:-')} ..."
+    return compacted
+
+
 def _rank_key(adm: AdmittedItem) -> tuple:
-    # Relevance (focus, exact attribute, explicit/self anchor, predicate coverage, score) strictly outranks weak ambient siblings.
+    # Relevance strictly outranks weak siblings; canonical facts and structured decisions break ties over sprawling logs.
+    c = adm.candidate
+    struct_bonus = 0.0
+    if not adm.is_standing:
+        if c.entity == "fact":
+            struct_bonus = 0.07
+        elif c.kind in ("decision", "preference", "constraint") and len(c.text) <= 600:
+            struct_bonus = 0.04
     return (
         1 if adm.is_standing else 0,
         1 if adm.focus_matched else 0,
         1 if adm.exact_slot_or_addr else 0,
         1 if (adm.explicit_anchored or adm.is_personal_self) else 0,
         round(adm.pred_coverage, 3),
-        round(adm.score, 4),
+        round(adm.score + struct_bonus, 4),
         1 if adm.is_override else 0,
-        adm.candidate.updated_at,
+        c.updated_at,
     )
 
 
@@ -3837,8 +3939,22 @@ def pack_admitted_units(
         else:
             not_loaded["budget"] += len(u.items)
 
-    for u in surviving_regular:
+    for u_idx, u in enumerate(surviving_regular):
         u_lines = [render_claim_line(it.candidate, label_scope=label_scope) for it in u.items]
+        used_so_far = truth.estimate_tokens("\n".join(packed_lines)) if packed_lines else 0
+        rem_tokens = max(0, effective_max_tokens - used_so_far - (1 if packed_lines else 0))
+        has_more = (u_idx + 1) < len(surviving_regular)
+        if len(u.items) == 1 and u.items[0].candidate.entity == "record":
+            raw_tok = truth.estimate_tokens(u_lines[0])
+            if raw_tok > 100:
+                per_item_cap = min(rem_tokens, 115 if has_more else rem_tokens)
+                if per_item_cap >= 36 and raw_tok > per_item_cap:
+                    u_lines[0] = _compact_verbose_record_line(
+                        u_lines[0],
+                        u.items[0].candidate,
+                        max_line_tokens=per_item_cap,
+                        query_terms=query_terms,
+                    )
         prosp_total = "\n".join([*packed_lines, *u_lines])
         if (
             len(packed_admitted) + len(u.items) <= effective_max_items
@@ -3851,7 +3967,10 @@ def pack_admitted_units(
 
     injected_text = "\n".join(packed_lines)
     tokens_injected = truth.estimate_tokens(injected_text)
-    serialized = [format_admitted_item(a, label_scope=label_scope) for a in packed_admitted]
+    serialized = [
+        format_admitted_item(a, label_scope=label_scope, rendered_line=ln)
+        for a, ln in zip(packed_admitted, packed_lines)
+    ]
     return PackedResult(
         packed=packed_admitted,
         items=serialized,

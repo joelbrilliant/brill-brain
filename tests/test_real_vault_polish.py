@@ -1,0 +1,146 @@
+"""Regression tests for real-world multi-paragraph vaults (headline titles, excerpting, duration, ambient entities)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from brill_brain import ledger, preview, search, store
+from brill_brain.truth import estimate_tokens
+
+
+def test_distinct_record_title_is_preserved_in_recall_and_preview(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="headline-test", scope="work")
+    ledger.remember(
+        d,
+        title="Never run LegacyOffice on the build Mac; use WebKit or python-docx",
+        text=(
+            "On 12 November the audit session launched an automated check at 9.15am to verify policy "
+            "exports and the converter hung for forty minutes while filling temporary disk space."
+        ),
+        kind="constraint",
+        project="ops",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-no-legacyoffice",
+    )
+    res = search.recall(d, "Should I run LegacyOffice on the build Mac to inspect docx files?", scope="work")
+    assert res["abstained"] is False
+    assert "Never run LegacyOffice" in res["injected_text"]
+    assert "WebKit" in res["injected_text"]
+
+    prev = preview.preview_instance(d, "Should I run LegacyOffice on the build Mac to inspect docx files?", scope="work")
+    assert prev["would_load"] is True
+    assert "Never run LegacyOffice" in prev["lines"][0]["text"]
+
+
+def test_verbose_record_is_compacted_instead_of_dropped_by_budget(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="verbose-test", scope="work")
+    filler = " ".join(f"background detail sentence number {i} covering quarterly rollout milestones." for i in range(95))
+    ledger.remember(
+        d,
+        title="Atlas portal redesign uses Direction D1, The Path",
+        text=f"Decision recorded 15 December. {filler} Final pick confirmed as Direction D1.",
+        kind="decision",
+        project="atlas",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-atlas-redesign",
+    )
+    res = search.recall(d, "Which redesign direction did we pick for Atlas?", scope="work", max_tokens=200)
+    assert res["abstained"] is False
+    assert "Direction D1" in res["injected_text"]
+    assert estimate_tokens(res["injected_text"]) <= 200
+    assert res["tokens_injected"] <= 200
+
+
+def test_how_long_matches_duration_and_alnum_ident_splits_cleanly(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="duration-test", scope="work")
+    ledger.remember(
+        d,
+        key="acme.data_deletion_after_termination",
+        value="Customer accounts and data are deleted within sixty (60) days of contract termination.",
+        project="compliance",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+    ledger.remember(
+        d,
+        key="company.soc2_type1_report_timing",
+        value="Expected January 2027 after initial audit window.",
+        project="compliance",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+    r_dur = search.recall(d, "How long after contract termination does Acme delete customer data?", scope="work")
+    assert r_dur["abstained"] is False
+    assert "sixty (60) days" in r_dur["injected_text"]
+
+    r_soc = search.recall(d, "When is the SOC 2 Type 1 report expected?", scope="work")
+    assert r_soc["abstained"] is False
+    assert "January 2027" in r_soc["injected_text"]
+
+
+def test_ambient_vault_company_name_does_not_block_or_outrank_higher_coverage_facts(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="ambient-test", scope="work")
+    # Seed 28 routine company-wide entries so "Kestrel" is an ambient vault-wide entity (>=18% df on >=25 docs)
+    for i in range(28):
+        ledger.remember(
+            d,
+            key=f"kestrel.routine_log_{i:02d}",
+            value=f"Kestrel routine backup database check item {i} passed.",
+            project="kestrel",
+            space="work",
+            confirmed=True,
+            source_type="user_direct",
+        )
+    ledger.remember(
+        d,
+        key="oss.github_stars",
+        value="9,703 stars on GitHub",
+        project="oss",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+    ledger.remember(
+        d,
+        key="model_api.hosting_infrastructure",
+        value="No part of inference or customer databases runs in AWS.",
+        project="model-api",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+
+    r_stars = search.recall(d, "How many GitHub stars does open-source Kestrel have?", scope="work")
+    assert r_stars["abstained"] is False
+    assert "9,703" in r_stars["injected_text"]
+
+    r_aws = search.recall(d, "Does Kestrel Model API inference or customer database run in AWS?", scope="work")
+    assert r_aws["abstained"] is False
+    assert "No part of inference" in r_aws["injected_text"]
+    assert r_aws["items"][0]["id"] == "model_api.hosting_infrastructure"
+
+
+def test_utility_convert_into_a_json_array_and_git_rebase_stay_silent(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="util-test", scope="work")
+    ledger.remember(
+        d,
+        title="Quarterly GTM notes on array pipelines and merge reviews",
+        text="Review array batch sizing and git merge gates before Q3 release.",
+        kind="note",
+        project="ops",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+    assert search.recall(d, "Convert these three bullet points into a JSON array.", scope="work")["abstained"] is True
+    assert search.recall(d, "Why did my git rebase stop with a merge conflict?", scope="work")["abstained"] is True
