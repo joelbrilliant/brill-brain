@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from brill_brain import gate, ledger, preview as preview_mod, store, truth
+from brill_brain import gate, ledger, preview as preview_mod, store, truth, wording
 from brill_brain.config import load_workspace_config, render_workspace_toml
 from brill_brain.truth import (
     VALID_VAULT_SCOPES,
@@ -284,6 +284,7 @@ class VaultRouter:
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
 
+        q_terms = frozenset(w for w in wording.words(wording.camel_split(query or "")) if len(w) >= 2)
         packed = gate.pack_admitted_units(
             combined_admitted,
             mode=mode,
@@ -292,6 +293,7 @@ class VaultRouter:
             label_scope=True,
             single_attribute_focus=False,
             is_plural_list=bool(gate._PLURAL_LIST_CUE_RE.search(query or "")),
+            query_terms=q_terms,
         )
         for k, v in packed.not_loaded.items():
             merged_not_loaded[k] += v

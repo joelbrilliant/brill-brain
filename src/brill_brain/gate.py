@@ -1015,14 +1015,62 @@ def _build_vault_stats(
 
     n_docs = 0
 
+    tomb_space_ids: set[tuple[str, str]] = set()
+    tomb_space_hashes: set[tuple[str, str]] = set()
+    sup_space_rec_ids: set[tuple[str, str]] = set()
+    redacted_source_ids: set[str] = set()
+    if has_v2_tables:
+        if has_tombstones:
+            try:
+                if space_filter:
+                    trows = con.execute(
+                        "SELECT space, target_id, content_sha256 FROM content_tombstones WHERE space = ?",
+                        (space_filter,),
+                    ).fetchall()
+                else:
+                    trows = con.execute(
+                        "SELECT space, target_id, content_sha256 FROM content_tombstones"
+                    ).fetchall()
+                for tr in trows:
+                    tsp = str(tr[0])
+                    if tr[1]:
+                        tomb_space_ids.add((tsp, str(tr[1]).lower()))
+                    if tr[2]:
+                        tomb_space_hashes.add((tsp, str(tr[2])))
+            except sqlite3.Error:
+                pass
+        if has_superseded_tombstones:
+            try:
+                if space_filter:
+                    srows = con.execute(
+                        "SELECT space, record_id FROM superseded_tombstones WHERE space = ?",
+                        (space_filter,),
+                    ).fetchall()
+                else:
+                    srows = con.execute(
+                        "SELECT space, record_id FROM superseded_tombstones"
+                    ).fetchall()
+                for sr in srows:
+                    if sr[1]:
+                        sup_space_rec_ids.add((str(sr[0]), str(sr[1])))
+            except sqlite3.Error:
+                pass
+        if has_redacted_sources:
+            try:
+                for rr in con.execute(
+                    "SELECT id FROM sources WHERE redacted_at IS NOT NULL"
+                ).fetchall():
+                    redacted_source_ids.add(str(rr[0]))
+            except sqlite3.Error:
+                pass
+
     # 2. Eligible facts
     fact_select_cols = ["key", "value", "status", "project_id", "quote"]
     if has_space_col:
         fact_select_cols.append("space")
-    if "epistemic" in fact_cols:
-        fact_select_cols.append("epistemic")
-    if "valid_from" in fact_cols:
-        fact_select_cols.extend(["valid_from", "expires_at"])
+    for opt in ("epistemic", "valid_from", "expires_at", "content_sha256", "source_id"):
+        if opt in fact_cols:
+            fact_select_cols.append(opt)
     fact_sql = f"SELECT {', '.join(fact_select_cols)} FROM facts WHERE status IN ('current', 'disputed')"
     fact_params: list[Any] = []
     if has_space_col and space_filter:
@@ -1039,6 +1087,23 @@ def _build_vault_stats(
             spaces_present.add(fspace)
         if "epistemic" in fact_cols and str(frow["epistemic"]) == "tentative" and not include_tentative:
             continue
+        if "source_id" in fact_cols and frow["source_id"] and str(frow["source_id"]) in redacted_source_ids:
+            continue
+        fkey = str(frow["key"])
+        fval = str(frow["value"] or "")
+        if tomb_space_ids or tomb_space_hashes:
+            f_chash = (
+                str(frow["content_sha256"] or "")
+                if "content_sha256" in fact_cols
+                else ""
+            ) or truth.normalize_content_hash(fval)
+            f_val_hash = truth.normalize_content_hash(fval)
+            if (
+                (fspace, fkey.lower()) in tomb_space_ids
+                or (f_chash and (fspace, f_chash) in tomb_space_hashes)
+                or (f_val_hash and (fspace, f_val_hash) in tomb_space_hashes)
+            ):
+                continue
         if "valid_from" in fact_cols:
             try:
                 vf = truth.parse_iso_utc(frow["valid_from"]) if frow["valid_from"] else None
@@ -1052,8 +1117,6 @@ def _build_vault_stats(
             if ex is not None and now_ts >= ex:
                 continue
         n_docs += 1
-        fkey = str(frow["key"])
-        fval = str(frow["value"] or "")
         fquote = str(frow["quote"] or "")
         ref = ("fact", fspace, fkey)
         _register_ident_structure(fkey, ref)
@@ -1109,7 +1172,20 @@ def _build_vault_stats(
 
     # 3. Eligible records
     rec_select_cols = ["id", "kind", "title", "body", "status", "project_id"]
-    for opt in ("space", "epistemic", "subject", "slot", "keys_json", "tags_json", "valid_from", "expires_at"):
+    for opt in (
+        "space",
+        "epistemic",
+        "subject",
+        "slot",
+        "keys_json",
+        "tags_json",
+        "valid_from",
+        "expires_at",
+        "content_sha256",
+        "source_id",
+        "supersedes",
+        "overrides_target",
+    ):
         if opt in rec_cols:
             rec_select_cols.append(opt)
     rec_sql = (
@@ -1125,12 +1201,41 @@ def _build_vault_stats(
     except sqlite3.Error:
         rrows = []
 
+    if "supersedes" in rec_cols:
+        for rrow in rrows:
+            rspace = str(rrow["space"]) if has_space_col else "general"
+            sup_target = str(rrow["supersedes"] or "").strip()
+            ov_target = str(rrow["overrides_target"] or "").strip() if "overrides_target" in rec_cols else ""
+            ep = str(rrow["epistemic"] or "settled") if "epistemic" in rec_cols else "settled"
+            if sup_target and not ov_target and ep == "settled":
+                sup_space_rec_ids.add((rspace, sup_target))
+
     for rrow in rrows:
         rspace = str(rrow["space"]) if has_space_col else "general"
         if has_space_col:
             spaces_present.add(rspace)
         if "epistemic" in rec_cols and str(rrow["epistemic"]) == "tentative" and not include_tentative:
             continue
+        if "source_id" in rec_cols and rrow["source_id"] and str(rrow["source_id"]) in redacted_source_ids:
+            continue
+        rid = str(rrow["id"])
+        title = str(rrow["title"] or "")
+        body = str(rrow["body"] or "")
+        if (rspace, rid) in sup_space_rec_ids:
+            continue
+        if tomb_space_ids or tomb_space_hashes:
+            r_chash = (
+                str(rrow["content_sha256"] or "")
+                if "content_sha256" in rec_cols
+                else ""
+            ) or truth.normalize_content_hash(body)
+            r_body_hash = truth.normalize_content_hash(body)
+            if (
+                (rspace, rid.lower()) in tomb_space_ids
+                or (r_chash and (rspace, r_chash) in tomb_space_hashes)
+                or (r_body_hash and (rspace, r_body_hash) in tomb_space_hashes)
+            ):
+                continue
         if "valid_from" in rec_cols:
             try:
                 vf = truth.parse_iso_utc(rrow["valid_from"]) if rrow["valid_from"] else None
@@ -1144,11 +1249,8 @@ def _build_vault_stats(
             if ex is not None and now_ts >= ex:
                 continue
         n_docs += 1
-        rid = str(rrow["id"])
         ref = ("record", rspace, rid)
         exact_refs_map[wording.fold(rid)].append(ref)
-        title = str(rrow["title"] or "")
-        body = str(rrow["body"] or "")
         _index_acronym_title(title)
         _index_aliases_from_text(body)
 
@@ -2764,8 +2866,25 @@ def _evaluate_candidate(
                 ),
                 default=0,
             )
+            cand_proj_toks = set(_split_ident(cand_proj_f))
+            explicit_other_proj_arg = bool(
+                proj_f and proj_f not in _GENERIC_PROJECT_NAMES and proj_f != cand_proj_f
+            )
+            query_names_other_proj = any(
+                (
+                    lt in stats.project_tokens
+                    and lt not in cand_proj_toks
+                    and lt not in surfaces.entity_anchors
+                    and lt not in _GENERIC_PROJECT_NAMES
+                )
+                for g in q_analysis.groups
+                if not g.is_faint
+                for lt in g.lit
+            )
             is_dominant_workspace = bool(
                 cand_proj_f
+                and not explicit_other_proj_arg
+                and not query_names_other_proj
                 and stats.n_docs >= 25
                 and proj_count >= max(15, int(0.25 * stats.n_docs))
                 and proj_count >= 2 * other_max_proj
@@ -3589,6 +3708,29 @@ def _trim_utf8_body(text: str, max_bytes: int) -> str:
     return cut.rstrip(" ,;:-")
 
 
+_PROHIBITION_CUE_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|must\s+not|mustn't|cannot|can't|forbid(?:den)?|prohibit(?:ed)?|refuse|avoid|only)\b",
+    re.I,
+)
+_TRAILING_NEGATION_RE = re.compile(
+    r"(?:\s+\b(?:never|not|no|do|don't|must|mustn't|cannot|can't)\b)+\s*$",
+    re.I,
+)
+
+
+def _trim_head_safely(text: str, max_bytes: int) -> str:
+    """Trim prefix text without leaving a dangling negation word at the cut point."""
+    cut = _trim_utf8_body(text, max_bytes)
+    if not cut:
+        return cut
+    # Prefer ending on a complete sentence boundary in the latter half when available.
+    m_end = list(re.finditer(r"[.!?](?=\s|$)", cut))
+    if m_end and m_end[-1].end() >= len(cut) // 2:
+        return cut[: m_end[-1].end()].rstrip()
+    cleaned = _TRAILING_NEGATION_RE.sub("", cut).rstrip(" ,;:-")
+    return cleaned or cut
+
+
 def _compact_verbose_record_line(
     line: str,
     cand: CandidateItem,
@@ -3615,34 +3757,56 @@ def _compact_verbose_record_line(
     if len(body_flat.encode("utf-8")) <= body_budget_bytes:
         return f"{pfx}{body_flat}"
 
-    head_cut = _trim_utf8_body(body_flat, body_budget_bytes)
+    head_cut = _trim_head_safely(body_flat, body_budget_bytes)
     best_extra = ""
-    if query_terms and len(body_flat) > len(head_cut) + 40:
-        tail = body_flat[len(head_cut) :]
-        sents = re.split(r"(?<=[.!?])\s+|\s+-\s+", tail)
-        best_hits = 0
-        for s in sents[:30]:
-            s_clean = s.strip()
-            if len(s_clean) < 16 or len(s_clean) > 260:
+    # Split the COMPLETE body into sentences first so a sentence-initial negation ("Never ...") is never sliced off!
+    is_rule = bool(cand.standing or cand.kind == "constraint")
+    all_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\s+-\s+", body_flat) if s.strip()]
+    if (query_terms or is_rule) and len(all_sents) > 1:
+        best_rank: tuple[int, int, int] = (0, 0, 0)
+        for s_clean in all_sents[:40]:
+            if len(s_clean) < 10 or len(s_clean) > 320:
+                continue
+            if s_clean in head_cut:
                 continue
             s_words = set(wording.words(s_clean))
-            hits = len(s_words & query_terms)
-            if hits > best_hits:
-                best_hits = hits
+            hits = len(s_words & query_terms) if query_terms else 0
+            has_prohib = 1 if (is_rule and _PROHIBITION_CUE_RE.search(s_clean)) else 0
+            if hits == 0 and not has_prohib:
+                continue
+            rank = (hits, has_prohib, 1 if len(s_clean) <= 180 else 0)
+            if rank > best_rank:
+                best_rank = rank
                 best_extra = s_clean
-    if best_extra and body_budget_bytes >= 220:
-        head_limit = max(80, body_budget_bytes - len(best_extra.encode("utf-8")) - 12)
-        h2 = _trim_utf8_body(body_flat, head_limit)
-        if h2:
-            candidate_line = f"{pfx}{h2} ... {best_extra}"
-            if truth.estimate_tokens(candidate_line) <= max_line_tokens:
-                return candidate_line
+
+    if best_extra:
+        extra_bytes = len(best_extra.encode("utf-8"))
+        pos = body_flat.find(best_extra)
+        head_src = body_flat[:pos].rstrip() if pos > 0 else ""
+        if extra_bytes + 12 <= body_budget_bytes and head_src:
+            head_limit = body_budget_bytes - extra_bytes - 8
+            if head_limit >= 24:
+                h2 = _trim_head_safely(head_src, head_limit)
+                if h2:
+                    candidate_line = f"{pfx}{h2} ... {best_extra}"
+                    if truth.estimate_tokens(candidate_line) <= max_line_tokens:
+                        return candidate_line
+        if extra_bytes <= body_budget_bytes:
+            solo_line = f"{pfx}{best_extra}"
+            if truth.estimate_tokens(solo_line) <= max_line_tokens:
+                return solo_line
+        if is_rule:
+            trimmed_extra = _trim_utf8_body(best_extra, body_budget_bytes)
+            if trimmed_extra:
+                solo_trim = f"{pfx}{trimmed_extra} ..."
+                if truth.estimate_tokens(solo_trim) <= max_line_tokens:
+                    return solo_trim
 
     compacted = f"{pfx}{head_cut} ..."
     cur_bytes = body_budget_bytes
     while truth.estimate_tokens(compacted) > max_line_tokens and cur_bytes > 12:
         cur_bytes = max(12, cur_bytes - 16)
-        head_cut = _trim_utf8_body(body_flat, cur_bytes)
+        head_cut = _trim_head_safely(body_flat, cur_bytes)
         compacted = f"{pfx}{head_cut} ..."
     return compacted
 
@@ -3975,6 +4139,8 @@ def pack_admitted_units(
     standing_lines: list[str] = []
     standing_budget = min(MAX_STANDING_TOKENS, effective_max_tokens)
 
+    # Two-pass standing packing: intact safety rules always pack first so verbose rules never displace them.
+    deferred_verbose_standing: list[tuple[_PackUnit, str]] = []
     for u in standing_units:
         u_lines = [render_claim_line(it.candidate, label_scope=label_scope) for it in u.items]
         prosp_standing = "\n".join([*standing_lines, *u_lines])
@@ -4003,41 +4169,47 @@ def pack_admitted_units(
             ):
                 u_lines = u_lines_body
                 fits = True
-        if (
-            not fits
-            and not u.is_disputed
-            and len(u.items) == 1
-            and u.items[0].candidate.entity == "record"
-            and len(packed_admitted) + 1 <= effective_max_items
-        ):
-            # Compact verbose standing safety rules to fit inside the 100-token standing ceiling
-            # instead of silently dropping human hard-stop constraints.
-            used_standing = truth.estimate_tokens("\n".join(standing_lines)) if standing_lines else 0
-            used_total = truth.estimate_tokens("\n".join(packed_lines)) if packed_lines else 0
-            rem_standing = max(0, standing_budget - used_standing - (1 if standing_lines else 0))
-            rem_total = max(0, effective_max_tokens - used_total - (1 if packed_lines else 0))
-            cap_tok = min(rem_standing, rem_total)
-            if cap_tok >= 36:
-                compacted = _compact_verbose_record_line(
-                    u_lines[0],
-                    u.items[0].candidate,
-                    max_line_tokens=cap_tok,
-                    query_terms=query_terms,
-                )
-                prosp_standing_c = "\n".join([*standing_lines, compacted])
-                prosp_total_c = "\n".join([*packed_lines, compacted])
-                if (
-                    truth.estimate_tokens(prosp_standing_c) <= standing_budget
-                    and truth.estimate_tokens(prosp_total_c) <= effective_max_tokens
-                ):
-                    u_lines = [compacted]
-                    fits = True
         if fits:
             standing_lines.extend(u_lines)
             packed_lines.extend(u_lines)
             packed_admitted.extend(u.items)
+        elif not u.is_disputed and len(u.items) == 1 and u.items[0].candidate.entity == "record":
+            deferred_verbose_standing.append((u, u_lines[0]))
         else:
             not_loaded["budget"] += len(u.items)
+
+    for v_idx, (u, raw_line) in enumerate(deferred_verbose_standing):
+        if len(packed_admitted) + 1 > effective_max_items:
+            not_loaded["budget"] += 1
+            continue
+        used_standing = truth.estimate_tokens("\n".join(standing_lines)) if standing_lines else 0
+        used_total = truth.estimate_tokens("\n".join(packed_lines)) if packed_lines else 0
+        rem_standing = max(0, standing_budget - used_standing - (1 if standing_lines else 0))
+        rem_total = max(0, effective_max_tokens - used_total - (1 if packed_lines else 0))
+        rem_count = len(deferred_verbose_standing) - v_idx
+        cap_tok = min(rem_standing, rem_total)
+        if rem_count > 1 and (cap_tok // rem_count) >= 36:
+            cap_tok = cap_tok // rem_count
+        packed_ok = False
+        if cap_tok >= 36:
+            compacted = _compact_verbose_record_line(
+                raw_line,
+                u.items[0].candidate,
+                max_line_tokens=cap_tok,
+                query_terms=query_terms,
+            )
+            prosp_standing_c = "\n".join([*standing_lines, compacted])
+            prosp_total_c = "\n".join([*packed_lines, compacted])
+            if (
+                truth.estimate_tokens(prosp_standing_c) <= standing_budget
+                and truth.estimate_tokens(prosp_total_c) <= effective_max_tokens
+            ):
+                standing_lines.append(compacted)
+                packed_lines.append(compacted)
+                packed_admitted.extend(u.items)
+                packed_ok = True
+        if not packed_ok:
+            not_loaded["budget"] += 1
 
     for u_idx, u in enumerate(surviving_regular):
         u_lines = [render_claim_line(it.candidate, label_scope=label_scope) for it in u.items]

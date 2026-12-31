@@ -325,13 +325,16 @@ def test_standing_rule_fires_for_dominant_workspace_project_without_repeating_na
         record_id="rec-standing-alpha-mon",
     )
 
-    # Dominant workspace rule fires on trigger without naming 'northstar' (even from another sub-project).
+    # Dominant workspace rule fires on trigger without repeating 'northstar' when no conflicting project is specified.
     r_dom = search.recall(d, "I'll just send the client notice on fax now", scope="work", mode="auto_turn")
     assert r_dom["abstained"] is False
     assert "Never send customer security notices over fax" in r_dom["injected_text"]
+
+    # Explicit unrelated project= MUST NOT be overridden by another project's document dominance (Chad P1 #3).
     r_sub = search.recall(d, "Send it on fax", scope="work", project="alpha", mode="auto_turn")
-    assert r_sub["abstained"] is False
-    assert "fax" in r_sub["injected_text"].lower()
+    assert "fax" not in r_sub["injected_text"].lower()
+    r_q_other = search.recall(d, "Send the alpha client notice on fax", scope="work", mode="auto_turn")
+    assert "fax" not in r_q_other["injected_text"].lower()
 
     # Narrow sub-project standing rule ('alpha', 4/34 docs) still stays scoped when 'alpha' is omitted.
     r_narrow = search.recall(d, "Can we ship our routine update on Monday?", scope="work", mode="auto_turn")
@@ -430,5 +433,145 @@ def test_verbose_standing_rule_compacts_within_100_token_ceiling_with_preview_pa
     r_tiny = search.recall(d, "Check our pen test policy", scope="work", mode="auto_turn", max_tokens=20)
     assert r_tiny["abstained"] is True
     assert r_tiny["tokens_injected"] == 0
+
+
+def test_standing_compaction_never_reverses_prohibition_or_displaces_intact_rule(tmp_path: Path) -> None:
+    """Chad P1 #1, #2, #4 + VaultRouter scope='both' query_terms regressions."""
+    from brill_brain.vaults import VaultRouter
+
+    # 1. P1 #1: Compaction must never strip sentence-initial 'Never' from a trailing prohibition!
+    d = tmp_path / "vault-prohib"
+    store.init_instance(d, name="prohib", scope="work")
+    ledger.remember(
+        d,
+        title="Payroll handling rule",
+        text=("Log all events. " * 24) + "Never send payroll records to outside partners or their representatives.",
+        kind="constraint",
+        project="work",
+        space="work",
+        standing=True,
+        triggers=("payroll",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-standing-payroll-long",
+        observed_at="2026-12-30T12:00:00Z",
+    )
+    r1 = search.recall(d, "Can I send payroll?", scope="work", mode="auto_turn")
+    assert r1["abstained"] is False
+    assert r1["tokens_injected"] <= 100
+    assert "Never send payroll records" in r1["injected_text"]
+    assert "... send payroll records" not in r1["injected_text"]
+
+    # 2. P1 #2: A newer verbose standing rule must NOT displace an older intact safety rule sharing the trigger!
+    ledger.remember(
+        d,
+        title="Payroll short ban",
+        text="Never share payroll spreadsheets.",
+        kind="constraint",
+        project="work",
+        space="work",
+        standing=True,
+        triggers=("payroll",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-standing-payroll-short",
+        observed_at="2026-12-29T12:00:00Z",
+    )
+    r2 = search.recall(d, "Can I send payroll?", scope="work", mode="auto_turn")
+    assert r2["abstained"] is False
+    assert r2["tokens_injected"] <= 100
+    assert "Never share payroll spreadsheets." in r2["injected_text"]
+    assert "Never send payroll records" in r2["injected_text"]
+
+    # 3. P1 #4: Tombstoned duplicates must NOT inflate n_docs / project_doc_counts past dominance threshold (14/24 -> 15/25).
+    d_tomb = tmp_path / "vault-tomb-dom"
+    store.init_instance(d_tomb, name="tomb-dom", scope="work")
+    for i in range(13):
+        ledger.remember(
+            d_tomb,
+            title=f"Orion entry {i}",
+            text=f"Orion routine operational record {i} logged.",
+            kind="note",
+            project="orion",
+            space="work",
+            confirmed=True,
+            source_type="user_direct",
+            record_id=f"rec-orion-{i}",
+        )
+    for i in range(10):
+        ledger.remember(
+            d_tomb,
+            title=f"Other entry {i}",
+            text=f"Separate project {i} operational entry.",
+            kind="note",
+            project=f"sub{i}",
+            space="work",
+            confirmed=True,
+            source_type="user_direct",
+            record_id=f"rec-sub-{i}",
+        )
+    ledger.remember(
+        d_tomb,
+        title="Orion pager rule",
+        text="Never page contractors on Sundays.",
+        kind="constraint",
+        project="orion",
+        space="work",
+        standing=True,
+        triggers=("pager",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-orion-pager",
+    )
+    # Currently 14 orion / 24 total (< 25). Add a record + identical duplicate, then forget the first so the duplicate is tombstoned!
+    ledger.remember(
+        d_tomb,
+        title="Dup A",
+        text="DuplicateOrionPayload999",
+        kind="note",
+        project="orion",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-dup-a",
+    )
+    ledger.remember(
+        d_tomb,
+        title="Dup B",
+        text="DuplicateOrionPayload999",
+        kind="note",
+        project="orion",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-dup-b",
+    )
+    ledger.forget(d_tomb, "rec-dup-a", space="work")
+    # Live eligible count is still 14 orion / 24 total (Dup B is suppressed by content tombstone); rule must NOT activate!
+    r_tomb = search.recall(d_tomb, "Should I test the pager?", scope="work", mode="auto_turn")
+    assert "Never page contractors" not in r_tomb["injected_text"]
+
+    # 4. VaultRouter(scope="both") passes query_terms to pack_admitted_units so trailing prohibitions survive compaction!
+    router = VaultRouter(tmp_path / "ws-both")
+    wdir = router.vault_dir("work", create=True)
+    router.vault_dir("personal", create=True)
+    ledger.remember(
+        wdir,
+        title="External rule",
+        text=("Log all outbound mail. " * 22) + "Never attach raw penetration test findings to partner messages.",
+        kind="constraint",
+        project="work",
+        space="work",
+        standing=True,
+        triggers=("pen test",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-both-pentest",
+    )
+    r_both = router.recall("Are we sharing too much with our pen test?", scope="both", mode="auto_turn")
+    assert r_both["abstained"] is False
+    assert r_both["tokens_injected"] <= 100
+    assert "Never attach raw penetration test findings" in r_both["injected_text"]
+
 
 
