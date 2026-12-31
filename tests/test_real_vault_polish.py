@@ -666,6 +666,70 @@ def test_standing_compaction_never_reverses_prohibition_or_displaces_intact_rule
             assert row is not None
             assert int(row[0]) == expected_toks
 
+    # 8. Chad Pass 3 P1 #1: Multi-sentence earlier bullets + numbered + '+' bullets keep governing 'Do not:' header!
+    for tag, body_tail in (
+        ("hyphen", "Do not:\n- Share passwords. Rotate credentials immediately.\n- Send payroll records to outside partners."),
+        ("plus", "Do not:\n+ Share passwords. Rotate credentials immediately.\n+ Send payroll records to outside partners."),
+        ("numbered", "Do not:\n1. Share passwords. Rotate credentials immediately.\n2. Send payroll records to outside partners."),
+    ):
+        d_ms = tmp_path / f"vault-ms-{tag}"
+        store.init_instance(d_ms, name=f"ms-{tag}", scope="work")
+        ledger.remember(
+            d_ms,
+            title=f"Payroll {tag} rule",
+            text=("Log all events. " * 24) + body_tail,
+            kind="constraint",
+            project="work",
+            space="work",
+            standing=True,
+            triggers=("payroll",),
+            confirmed=True,
+            source_type="user_direct",
+            record_id=f"rec-ms-{tag}",
+        )
+        r_ms = search.recall(d_ms, "Can I send payroll?", scope="work", mode="auto_turn")
+        assert r_ms["abstained"] is False
+        assert r_ms["tokens_injected"] <= 100
+        assert "Do not:" in r_ms["injected_text"], f"{tag}: {r_ms['injected_text']}"
+        assert "Send payroll records" in r_ms["injected_text"], f"{tag}: {r_ms['injected_text']}"
+        assert "... Send payroll records" not in r_ms["injected_text"], f"{tag}: {r_ms['injected_text']}"
+
+    # 9. Chad Pass 3 P2 #2: Exact-fit prohibitions (88 tokens at budget 88; 100 tokens at budget 100) must NOT truncate!
+    r_exact_88 = search.recall(d_long, "Can I send payroll?", scope="work", mode="auto_turn", max_tokens=88)
+    assert r_exact_88["abstained"] is False
+    assert r_exact_88["tokens_injected"] <= 88
+    assert "Never send raw payroll ledger exports" in r_exact_88["injected_text"]
+    assert "security operations." in r_exact_88["injected_text"]
+    assert not r_exact_88["injected_text"].endswith("...")
+
+    d_exact100 = tmp_path / "vault-exact-100"
+    store.init_instance(d_exact100, name="exact-100", scope="work")
+    exact_396 = (
+        "Never send raw payroll ledger exports, employee compensation spreadsheets, bank routing tables, "
+        "tax withholding schedules, superannuation transfer files, bonus approval memos, equity grants, "
+        "or unredacted contractor invoices to external partners, auditors, or third-party vendors without "
+        "signed written approval from both finance leadership, legal counsel, and security operations director today."
+    )
+    assert len(exact_396) == 396 and estimate_tokens(f"- {exact_396}") == 100
+    ledger.remember(
+        d_exact100,
+        title="Exact 100 rule",
+        text=("Log all routine operational events carefully. " * 14) + exact_396,
+        kind="constraint",
+        project="work",
+        space="work",
+        standing=True,
+        triggers=("payroll",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-exact-100",
+    )
+    r_exact_100 = search.recall(d_exact100, "Can I send payroll?", scope="work", mode="auto_turn")
+    assert r_exact_100["abstained"] is False
+    assert r_exact_100["tokens_injected"] == 100
+    assert r_exact_100["injected_text"] == f"- {exact_396}"
+
+
 
 
 
