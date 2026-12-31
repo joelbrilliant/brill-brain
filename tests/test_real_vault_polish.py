@@ -821,6 +821,13 @@ def test_typical_day_real_world_hardening_regressions(tmp_path: Path) -> None:
     assert r_regex["abstained"] is True and r_regex["tokens_injected"] == 0
     r_role = search.recall(d, "Split it per role, me being technical and Sam handling commercial.", scope="work", mode="auto_turn")
     assert r_role["abstained"] is True and r_role["tokens_injected"] == 0
+    r_bare_iso = search.recall(d, "What is ISO?", scope="work", mode="auto_turn")
+    assert r_bare_iso["abstained"] is True and r_bare_iso["tokens_injected"] == 0
+    # Positive full-slot direct questions MUST still admit in auto_turn (Grok Build review catch)!
+    for q_iso in ("What is the ISO 27001 status?", "ISO 27001 status?", "What is the current ISO 27001 status?"):
+        r_iso_ok = search.recall(d, q_iso, scope="work", mode="auto_turn")
+        assert r_iso_ok["abstained"] is False, f"expected admit for {q_iso!r}"
+        assert "ISO internal audit" in r_iso_ok["injected_text"]
 
     # 4. Inferred/external and cross-entity replay of forgotten content must fail with ERR_TOMBSTONED_REPLAY!
     ledger.remember(

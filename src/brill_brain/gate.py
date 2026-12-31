@@ -2988,13 +2988,15 @@ def _evaluate_candidate(
         else:
             pred_groups.append(g)
 
+    pfx_base = cand.slot.split(".", 1)[0] if (cand.slot and "." in cand.slot) else cand.project_id
+    pfx_parts_set = {
+        pt
+        for pt in _split_ident(pfx_base)
+        if len(pt) >= 2 and pt not in _GENERIC_PROJECT_NAMES and pt not in _PERSONAL_SLOT_PREFIXES
+    }
     has_compound_prefix_anchor = bool(
-        len(anchor_group_indices) >= 2
-        and (
-            ("_" in (cand.slot.split(".", 1)[0] if cand.slot else ""))
-            or ("-" in cand.project_id)
-            or ("_" in cand.project_id)
-        )
+        len(pfx_parts_set) >= 2
+        and len(set(anchor_matched_terms) & pfx_parts_set) >= 2
     )
     explicit_anchor = (
         non_ambient_anchor
@@ -3530,8 +3532,13 @@ def _evaluate_candidate(
         if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1:
             if unique_slot_anchor and not explicit_anchor:
                 # A3_unique_slot must never fire on one sub-word of a multi-word leaf (e.g. 'role' in
-                # 'partner_role' or 'iso' in 'iso27001_status') or on casual non-question statements.
-                leaf_tok_count = len(surfaces.explicit_dotted_leaf_tokens)
+                # 'partner_role' or bare 'iso' in 'iso27001_status') or on casual non-question statements,
+                # while still admitting direct full-slot questions like 'What is the ISO 27001 status?'.
+                raw_leaf_parts = [
+                    p
+                    for p in re.split(r"[_\-\s]+", wording.fold(surfaces.explicit_dotted_leaf or ""))
+                    if len(p) >= 2 and p not in wording.FAINT and p not in wording.ASKING
+                ]
                 has_multi_pred = len(matched_pred_indices) >= 2
                 has_leaf_phrase = bool(exact_phrase_hit and exact_phrase_hit in surfaces.exact_phrases)
                 is_direct_ask = bool(
@@ -3540,10 +3547,21 @@ def _evaluate_candidate(
                     or q_analysis.has_memory_cue
                     or personal_self_anchor
                 )
-                if leaf_tok_count >= 2 and not has_multi_pred and not has_leaf_phrase:
+                if len(raw_leaf_parts) >= 2 and not has_multi_pred and not has_leaf_phrase:
                     return None, "below_gate"
                 if not has_multi_pred and not is_direct_ask:
                     return None, "below_gate"
+                if len(raw_leaf_parts) == 1 and not has_multi_pred and not has_leaf_phrase:
+                    seg = raw_leaf_parts[0]
+                    seg_forms = {seg, wording.singular(seg), *wording.forms(seg), *wording.synonyms(seg)}
+                    matched_forms = {
+                        lt
+                        for g in pred_groups
+                        if g.index in matched_pred_set
+                        for lt in (g.term, *g.lit, *g.syns)
+                    }
+                    if not (seg_forms & matched_forms):
+                        return None, "below_gate"
             if (
                 wh.focus_type in ("who", "what")
                 and len(asked_pred_groups) >= 3
@@ -3933,12 +3951,15 @@ def _compact_verbose_record_line(
             if head_limit >= 24:
                 h2 = _trim_head_safely(head_src, head_limit)
                 # Never trade away a stronger or prohibition sentence already intact in head_cut for a weaker tail unit!
-                dropped_head_tail = head_cut[len(h2) :] if h2 and len(head_cut) > len(h2) else ""
-                dropped_stronger = any(
-                    u_txt in dropped_head_tail and _unit_rank(u_txt) >= best_rank
-                    for u_txt, _ in all_units[:64]
-                    if len(u_txt) >= 10 and u_txt in head_cut
-                )
+                dropped_stronger = False
+                if h2 and len(head_cut) > len(h2):
+                    for u_txt, _ in all_units[:64]:
+                        if len(u_txt) < 10:
+                            continue
+                        u_pos = head_cut.find(u_txt)
+                        if u_pos >= 0 and (u_pos + len(u_txt)) > len(h2) and _unit_rank(u_txt) >= best_rank:
+                            dropped_stronger = True
+                            break
                 if h2 and not dropped_stronger:
                     candidate_line = f"{pfx}{h2} ... {best_extra}"
                     if truth.estimate_tokens(candidate_line) <= max_line_tokens:
