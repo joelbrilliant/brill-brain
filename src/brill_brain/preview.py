@@ -6,6 +6,7 @@ numeric scores), and collapsed human not_loaded buckets.
 """
 from __future__ import annotations
 
+import inspect
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -139,31 +140,30 @@ def preview_instance(
     as_of_iso = truth.format_iso_utc(now_ts)
 
     # Support VaultRouter or any router exposing recall(..., persist_receipt=False).
+    # Inspect signature explicitly so we never drop persist_receipt=False or swallow verifier TypeErrors!
     if not isinstance(instance_dir_or_router, (str, Path)) and hasattr(instance_dir_or_router, "recall"):
+        recall_fn = instance_dir_or_router.recall
+        call_kwargs: dict[str, Any] = {
+            "mode": mode,
+            "scope": scope,
+            "project": project,
+            "as_of": as_of_iso,
+            "max_tokens": max_tokens,
+            "max_items": max_items,
+            "include_tentative": include_tentative,
+        }
         try:
-            res = instance_dir_or_router.recall(
-                query,
-                mode=mode,
-                scope=scope,
-                project=project,
-                as_of=as_of_iso,
-                max_tokens=max_tokens,
-                max_items=max_items,
-                include_tentative=include_tentative,
-                persist_receipt=False,
-                semantic_hook=semantic_hook,
-            )
-        except TypeError:
-            res = instance_dir_or_router.recall(
-                query,
-                mode=mode,
-                scope=scope,
-                project=project,
-                as_of=as_of_iso,
-                max_tokens=max_tokens,
-                max_items=max_items,
-                include_tentative=include_tentative,
-            )
+            params = inspect.signature(recall_fn).parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params = {}
+            accepts_var_kw = True
+        if accepts_var_kw or "persist_receipt" in params:
+            call_kwargs["persist_receipt"] = False
+        if semantic_hook is not None or accepts_var_kw or "semantic_hook" in params:
+            if accepts_var_kw or "semantic_hook" in params:
+                call_kwargs["semantic_hook"] = semantic_hook
+        res = recall_fn(query, **call_kwargs)
         return format_preview(res, query=query, scope=scope, mode=mode, as_of=as_of_iso)
 
     # Single-instance read-only evaluation (zero writes, zero receipts, identical space_filter to recall()).

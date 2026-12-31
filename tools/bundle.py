@@ -40,6 +40,7 @@ PACKAGE_ALLOWLIST = (
     "brill_brain/reconcile.py",
     "brill_brain/schema.sql",
     "brill_brain/search.py",
+    "brill_brain/semantic.py",
     "brill_brain/setup_cmd.py",
     "brill_brain/store.py",
     "brill_brain/truth.py",
@@ -97,6 +98,11 @@ def build_wheel_pure(engine: Path, dest: Path) -> Path:
             "Author: Joel Brilliant\n"
             "License: Apache-2.0\n"
             "Requires-Python: >=3.11\n"
+            "Provides-Extra: semantic\n"
+            'Requires-Dist: onnxruntime>=1.18; extra == "semantic"\n'
+            'Requires-Dist: tokenizers>=0.19; extra == "semantic"\n'
+            'Requires-Dist: numpy>=1.26; extra == "semantic"\n'
+            'Requires-Dist: safetensors>=0.4; extra == "semantic"\n'
             "Description-Content-Type: text/markdown\n\n"
             f"{readme_text}"
         ).encode("utf-8")

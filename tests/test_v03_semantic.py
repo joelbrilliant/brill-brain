@@ -315,3 +315,189 @@ def test_semantic_veto_blocks_unanswerable_trap_and_preserves_answerable(tmp_pat
     r_pos = search.recall(d, "What is the bracket weight?", scope="work", semantic_hook=spy_pos)
     assert r_pos["abstained"] is False
     assert "240 grams" in r_pos["injected_text"]
+
+
+def test_orphan_disputed_peer_never_reaches_ml_hooks(tmp_path: Path) -> None:
+    """Chad P1 #1: expired disputed peer suppresses surviving orphan before rank_candidates/verify_candidates."""
+    d = tmp_path / "vault"
+    store.init_instance(d, name="orphan-disp", scope="work")
+    # Create an equal-timestamp slot dispute where the first peer expires before query time
+    r1 = ledger.note(
+        d,
+        MemoryEvent(
+            event_id="disp-a",
+            timestamp="2026-12-20T10:00:00Z",
+            expires_at="2026-12-25T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="Orion database host is AlphaDB.",
+            project="orion",
+            subject="orion.db_host",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    r2 = ledger.note(
+        d,
+        MemoryEvent(
+            event_id="disp-b",
+            timestamp="2026-12-20T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="Orion database host is BetaDB.",
+            project="orion",
+            subject="orion.db_host",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    assert r1["status"] == "accept_active"
+    assert r2["status"] == "dispute"
+    # Also add unrelated live records so the vault is > top_k=1 and embedder rank_candidates genuinely runs
+    ledger.note(
+        d,
+        MemoryEvent(
+            event_id="live-other-1",
+            timestamp="2026-12-20T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="We ordered twelve office chairs.",
+            project="ops",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    ledger.note(
+        d,
+        MemoryEvent(
+            event_id="live-other-2",
+            timestamp="2026-12-20T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="The printer uses A4 paper.",
+            project="ops",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    spy = SpySemanticHook(default_score=9.0, top_k=1)
+    res = search.recall(
+        d,
+        "Which database server powers Orion?",
+        scope="work",
+        as_of="2026-12-31T12:00:00Z",
+        semantic_hook=spy,
+    )
+    assert res["abstained"] is True or ("AlphaDB" not in res["injected_text"] and "BetaDB" not in res["injected_text"])
+    assert len(spy.seen_embed_docs) >= 2
+    assert spy.verify_calls >= 1
+    all_seen = "\n".join(spy.seen_embed_docs + spy.seen_verify_docs)
+    assert "AlphaDB" not in all_seen
+    assert "BetaDB" not in all_seen
+
+
+def test_preview_legacy_router_preserves_persist_receipt_false_and_propagates_typeerror() -> None:
+    """Chad P1 #2: preview keeps persist_receipt=False on legacy routers and never swallows verifier TypeErrors."""
+    calls: list[dict] = []
+
+    class LegacyRouter:
+        def recall(self, query, *, mode="explicit_recall", scope="unbound", project=None,
+                   as_of=None, max_tokens=400, max_items=None, include_tentative=False, persist_receipt=True):
+            calls.append({"persist_receipt": persist_receipt})
+            return {"abstained": True, "abstain_reason": "below_gate", "items": [], "not_loaded": {}}
+
+    preview.preview_instance(LegacyRouter(), "What is X?", scope="work")
+    assert calls == [{"persist_receipt": False}]
+
+    class BrokenHookRouter:
+        def recall(self, query, *, mode="explicit_recall", scope="unbound", project=None,
+                   as_of=None, max_tokens=400, max_items=None, include_tentative=False,
+                   persist_receipt=True, semantic_hook=None):
+            raise TypeError("verifier bug must not be swallowed")
+
+    with pytest.raises(TypeError, match="verifier bug"):
+        preview.preview_instance(BrokenHookRouter(), "What is X?", scope="work", semantic_hook=object())
+
+
+def test_config_rejects_nan_and_inf_and_no_rescue_after_veto(tmp_path: Path) -> None:
+    """Chad defects #4 & #5: reject NaN/Inf thresholds; vetoing a v0.2 answer never triggers fallback rescue."""
+    d = tmp_path / "vault"
+    store.init_instance(d, name="nan-check", scope="work")
+    toml_path = d / "brain.toml"
+    base_toml = toml_path.read_text(encoding="utf-8")
+    for bad in ("nan", "inf", "true"):
+        toml_path.write_text(base_toml + f"\n[semantic]\nenabled = true\ntau_rescue = {bad}\n", encoding="utf-8")
+        with pytest.raises(config.ConfigError):
+            config.load_config(d)
+    toml_path.write_text(base_toml, encoding="utf-8")
+
+    ledger.note(
+        d,
+        MemoryEvent(
+            event_id="ev-wt",
+            timestamp="2026-12-30T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="The mounting bracket weight is 240 grams.",
+            project="hardware",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    ledger.note(
+        d,
+        MemoryEvent(
+            event_id="ev-other",
+            timestamp="2026-12-30T10:00:00Z",
+            space="work",
+            kind="fact",
+            content="The spare bolt weighs 15 grams.",
+            project="hardware",
+            harness="test",
+            epistemic="settled",
+            source_type="user_direct",
+        ),
+    )
+    # Veto ev-wt (-8.0) while spy would score ev-other high (+10.0) if rescue ran post-veto!
+    spy = SpySemanticHook(scores={"240 grams": -8.0, "15 grams": 10.0}, tau_veto=-0.5, tau_rescue=3.5)
+    res = search.recall(d, "What is the weight excluding the bracket?", scope="work", semantic_hook=spy)
+    assert res["abstained"] is True
+    assert spy.verify_calls == 1
+
+    # Direct Python construction with NaN threshold is also rejected
+    with pytest.raises(ValueError):
+        semantic.ConfiguredSemanticHook(tau_rescue=float("nan"))
+
+
+def test_embedder_cache_invalidates_across_fact_override_expiry() -> None:
+    """Chad defect #6: expired fact override changes effective text at same write_seq and must invalidate cache."""
+    embedder = semantic.OllamaEmbedder("dummy-model", base_url="http://127.0.0.1:11434")
+    encode_calls: list[list[str]] = []
+
+    def fake_embed(texts: list[str]) -> list[list[float]]:
+        encode_calls.append(list(texts))
+        out = []
+        for t in texts:
+            low = t.lower()
+            out.append([1.0, 0.0] if "tokyo" in low else [0.0, 1.0])
+        return out
+
+    embedder._embed_texts = fake_embed  # type: ignore[method-assign]
+
+    # Before override expiry: f1 says Tokyo, f2 says London (same write_seq=5, same IDs)
+    items_before = [("fact:work:f1", "office city is Tokyo"), ("fact:work:f2", "backup city is London")]
+    r1 = embedder.rank("vault-1", 5, "Tokyo", items_before, top_k=1)
+    assert r1 == ["fact:work:f1"]
+
+    # After override expires (same write_seq=5, same IDs, f1 reverts to Berlin, f2 stays Tokyo)
+    items_after = [("fact:work:f1", "office city is Berlin"), ("fact:work:f2", "backup city is Tokyo")]
+    r2 = embedder.rank("vault-1", 5, "Tokyo", items_after, top_k=1)
+    assert r2 == ["fact:work:f2"]
+    assert len(encode_calls) == 4  # 2 doc batches + 2 queries (cache invalidated cleanly on content change)
+
+

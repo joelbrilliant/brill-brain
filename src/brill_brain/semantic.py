@@ -11,6 +11,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -278,6 +279,17 @@ class TorchSquad2Verifier:
 # ---------------------------------------------------------------------------
 
 
+def _items_cache_digest(items: list[tuple[str, str]]) -> str:
+    """Content-sensitive digest so expired fact overrides invalidate cached document embeddings."""
+    h = hashlib.sha256()
+    for cid, text in items:
+        h.update(cid.encode("utf-8", errors="replace"))
+        h.update(b"\x1f")
+        h.update(text.encode("utf-8", errors="replace"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
 class PotionEmbedder:
     """30.9 MB static Model2Vec CPU embedder (safetensors + tokenizers + numpy, <0.3 ms)."""
 
@@ -296,7 +308,7 @@ class PotionEmbedder:
             self._emb = fh.get_tensor("embeddings").astype(np.float32)
         self._dim = int(self._emb.shape[1])
         self._lock = threading.Lock()
-        self._cache: dict[tuple[str, int, int], tuple[list[str], Any]] = {}
+        self._cache: dict[tuple[str, int, str], tuple[list[str], Any]] = {}
 
     def _encode_one(self, text: str) -> Any:
         np = self._np
@@ -329,10 +341,10 @@ class PotionEmbedder:
         if not items or top_k <= 0:
             return []
         np = self._np
-        ckey = (vault_key, write_seq, len(items))
+        ids = [it[0] for it in items]
+        ckey = (vault_key, write_seq, _items_cache_digest(items))
         with self._lock:
             cached = self._cache.get(ckey)
-        ids = [it[0] for it in items]
         if cached is not None and cached[0] == ids:
             mat = cached[1]
         else:
@@ -364,7 +376,7 @@ class OllamaEmbedder:
         self._model = str(model_name or "nomic-embed-text").strip()
         self._timeout_s = float(timeout_s)
         self._lock = threading.Lock()
-        self._cache: dict[tuple[str, int, int], tuple[list[str], list[list[float]]]] = {}
+        self._cache: dict[tuple[str, int, str], tuple[list[str], list[list[float]]]] = {}
 
     def _embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -402,7 +414,7 @@ class OllamaEmbedder:
         if not items or top_k <= 0:
             return []
         ids = [it[0] for it in items]
-        ckey = (vault_key, write_seq, len(items))
+        ckey = (vault_key, write_seq, _items_cache_digest(items))
         with self._lock:
             cached = self._cache.get(ckey)
         if cached is not None and cached[0] == ids:
@@ -437,10 +449,16 @@ class ConfiguredSemanticHook:
         tau_rescue: float = 3.5,
         top_k: int = 8,
     ) -> None:
+        if isinstance(tau_veto, bool) or isinstance(tau_rescue, bool) or isinstance(top_k, bool):
+            raise ValueError("semantic hook thresholds and top_k must not be booleans")
+        tv = float(tau_veto)
+        tr = float(tau_rescue)
+        if not math.isfinite(tv) or not math.isfinite(tr):
+            raise ValueError("semantic hook tau_veto and tau_rescue must be finite numbers")
         self._verifier = verifier
         self._embedder = embedder
-        self.tau_veto = float(tau_veto)
-        self.tau_rescue = float(tau_rescue)
+        self.tau_veto = tv
+        self.tau_rescue = tr
         self.top_k = max(1, int(top_k))
 
     def has_embedder(self) -> bool:

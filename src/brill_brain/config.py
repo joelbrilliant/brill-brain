@@ -1,6 +1,7 @@
 """Instance configuration (brain.toml), multi-vault WorkspaceConfig, and pull-only ROUTER.md."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
@@ -311,12 +312,19 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
     ollama_url = str(sem.get("ollama_url") or "http://127.0.0.1:11434").strip()
     if ollama_url and not re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/.*)?$", ollama_url, re.I):
         raise ConfigError(f"{path}: semantic.ollama_url must target localhost/127.0.0.1 to keep memory strictly local")
+    raw_veto = sem.get("tau_veto", -0.5)
+    raw_rescue = sem.get("tau_rescue", 3.5)
+    raw_top_k = sem.get("top_k", 8)
+    if isinstance(raw_veto, bool) or isinstance(raw_rescue, bool) or isinstance(raw_top_k, bool):
+        raise ConfigError(f"{path}: numeric fields in [semantic] must not be booleans")
     try:
-        tau_veto = float(sem.get("tau_veto", -0.5))
-        tau_rescue = float(sem.get("tau_rescue", 3.5))
-        top_k = int(sem.get("top_k", 8))
+        tau_veto = float(raw_veto)
+        tau_rescue = float(raw_rescue)
+        top_k = int(raw_top_k)
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"{path}: invalid numeric value in [semantic]: {exc}") from exc
+    if not math.isfinite(tau_veto) or not math.isfinite(tau_rescue):
+        raise ConfigError(f"{path}: semantic.tau_veto and semantic.tau_rescue must be finite numbers")
     if top_k < 1 or top_k > 32:
         raise ConfigError(f"{path}: semantic.top_k must be between 1 and 32")
     semantic_cfg = SemanticConfig(

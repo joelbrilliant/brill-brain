@@ -2297,6 +2297,22 @@ def _hydrate_and_evaluate_refs(
     return eligible_candidates, eligible_by_ref
 
 
+def _has_valid_reciprocal_peers(
+    cand: CandidateItem,
+    by_ref: dict[tuple[str, str, str], CandidateItem],
+) -> bool:
+    """True when a non-disputed item or a disputed item with ALL reciprocal peers live in by_ref."""
+    if cand.status != "disputed":
+        return True
+    if not cand.conflicts_with:
+        return False
+    for pid in cand.conflicts_with:
+        peer = by_ref.get(("record", cand.space, pid))
+        if peer is None or peer.status != "disputed" or cand.id not in peer.conflicts_with:
+            return False
+    return True
+
+
 def _discover_semantic_fallback_candidates(
     con: sqlite3.Connection,
     query: str,
@@ -2374,6 +2390,11 @@ def _discover_semantic_fallback_candidates(
         include_tentative=include_tentative,
         not_loaded=discard_counts,
     )
+    if not truth_verified:
+        return [], {}
+
+    # Exclude orphaned disputed claims BEFORE they can ever reach embedders or verifiers!
+    truth_verified = [c for c in truth_verified if _has_valid_reciprocal_peers(c, by_ref)]
     if not truth_verified:
         return [], {}
 
@@ -4018,9 +4039,9 @@ def evaluate_vault_recall(
                     surfaces=surf,
                 )
                 if adm is not None:
-                    if adm.is_disputed and cand.conflicts_with:
+                    if adm.is_disputed:
                         peers: list[CandidateItem] = []
-                        all_peers_valid = True
+                        all_peers_valid = bool(cand.conflicts_with)
                         for pid in cand.conflicts_with:
                             peer = eligible_by_ref.get(("record", cand.space, pid))
                             if peer is None or peer.status != "disputed" or cand.id not in peer.conflicts_with:
@@ -4043,7 +4064,12 @@ def evaluate_vault_recall(
         # Optional opt-in local semantic hook (strictly downstream of truth.py, strictly upstream of packing!)
         hard_utility = q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue
         if active_hook is not None and active_hook.has_verifier() and not hard_utility and _is_specific_question(q):
+            had_deterministic_admitted = bool(admitted)
             vetoed_refs: set[tuple[str, str, str]] = set()
+            tau_veto = float(getattr(active_hook, "tau_veto", -0.5))
+            tau_rescue = float(getattr(active_hook, "tau_rescue", 3.5))
+            if not math.isfinite(tau_veto) or not math.isfinite(tau_rescue):
+                raise ValueError("semantic hook tau_veto and tau_rescue must be finite numbers")
             if admitted:
                 protected = [a for a in admitted if a.is_standing or a.exact_slot_or_addr]
                 verifiable = [a for a in admitted if not (a.is_standing or a.exact_slot_or_addr)]
@@ -4051,7 +4077,7 @@ def evaluate_vault_recall(
                     v_scores = active_hook.verify_candidates(q, [_candidate_doc_text(a.candidate) for a in verifiable])
                     kept: list[AdmittedItem] = []
                     for adm, sc in zip(verifiable, v_scores):
-                        if sc.score < active_hook.tau_veto:
+                        if not math.isfinite(sc.score) or sc.score < tau_veto:
                             not_loaded["below_gate"] = not_loaded.get("below_gate", 0) + 1
                             reject_reasons["below_gate"] += 1
                             vetoed_refs.add((adm.candidate.entity, adm.candidate.space, adm.candidate.id))
@@ -4059,8 +4085,8 @@ def evaluate_vault_recall(
                             kept.append(adm)
                     admitted = protected + kept
 
-            # Empty-only explicit rescue (NEVER runs in auto_turn; NEVER runs when v0.2 already answered!)
-            if mode == "explicit_recall" and not admitted:
+            # Empty-only explicit rescue (NEVER runs in auto_turn; NEVER runs after vetoing an existing deterministic answer!)
+            if mode == "explicit_recall" and not had_deterministic_admitted and not admitted:
                 rescue_cap = max(8, int(getattr(active_hook, "top_k", 8)))
                 rescue_pool: list[CandidateItem] = []
                 rescue_seen: set[tuple[str, str, str]] = set(vetoed_refs)
@@ -4080,12 +4106,16 @@ def evaluate_vault_recall(
                     )
                     rescue_by_ref.update(fb_by_ref)
                     for cand in fb_items:
+                        if not _has_valid_reciprocal_peers(cand, rescue_by_ref):
+                            continue
                         rk = (cand.entity, cand.space, cand.id)
                         if rk not in rescue_seen:
                             rescue_seen.add(rk)
                             rescue_pool.append(cand)
 
                 for cand in eligible:
+                    if not _has_valid_reciprocal_peers(cand, rescue_by_ref):
+                        continue
                     rk = (cand.entity, cand.space, cand.id)
                     if rk not in rescue_seen:
                         rescue_seen.add(rk)
@@ -4096,7 +4126,7 @@ def evaluate_vault_recall(
                     r_scores = active_hook.verify_candidates(q, [_candidate_doc_text(c) for c in rescue_pool])
                     rescued_scored: list[tuple[float, AdmittedItem]] = []
                     for cand, sc in zip(rescue_pool, r_scores):
-                        if sc.score < active_hook.tau_rescue:
+                        if not math.isfinite(sc.score) or sc.score < tau_rescue:
                             continue
                         peers_tuple: tuple[CandidateItem, ...] = ()
                         if cand.status == "disputed":
