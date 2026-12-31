@@ -9,7 +9,7 @@ Every fact, preference, decision, constraint and checkpoint lives in a local SQL
 Copy this single prompt into Codex, Antigravity, Cursor, Hermes, Grok, Gemini CLI or Claude Code:
 
 ```text
-Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.2.0/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
+Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.3.0/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
 ```
 
 Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, previews planned changes if desired, asks once for your consent, sets up your local SQLite brain, connects your detected harnesses via read-only MCP and runs `brill-brain doctor --smoke`.
@@ -17,7 +17,8 @@ Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, p
 ## Why Silence-First SQLite
 
 - **Silence beats noise.** Two-stage retrieval separates broad FTS5 + synonym discovery from precision admission (`auto_turn` vs `explicit_recall`). Mechanical tasks, decoys, expired overrides, tentative guesses, and unresolved conflicts stay out of your context window.
-- **Zero background ML bloat.** `~222 KiB` offline installer, Python stdlib + SQLite only. Runs in a few milliseconds on CPU with zero third-party runtime dependencies.
+- **Zero background ML bloat.** `~232 KiB` offline installer, Python stdlib + SQLite only. Runs in a few milliseconds on CPU with zero third-party runtime dependencies by default.
+- **Optional local semantic plugin (`brill-brain[semantic]`).** Off by default. Power users with large vaults can opt into a `~65 MB` local pure-CPU INT8 ONNX + static embedder hook (or local loopback Ollama) via `[semantic]` in `brain.toml` for zero-word-overlap paraphrase recall, strictly downstream of truth, scope, and tombstone checks.
 - **Real trust boundaries and temporal truth.** Supports physically isolated `personal` and `work` vaults (fail-closed when unbound), non-destructive temporary overrides that restore their base on expiry, N-way dispute detection, and replay-proof tombstones.
 - **10-second human trust loop.** Every write refreshes a read-only `OVERVIEW.md` (`Needs you`, `Always on`, `Only when asked`). Edit safely with `export-md` and `edit-apply` (per-item version + SHA-256 checks and unified diff preview), and inspect exact injection decisions with zero-write `preview`.
 - **Safe v1-to-v2 upgrade and consent-first session archive.** `brill-brain migrate` backs up v1 ledgers (`brain.sqlite3.v1.bak`) before upgrading to schema v2. Optional cross-harness session indexing stays off until you opt in.
@@ -46,6 +47,25 @@ brill-brain forget "cloud.dashboard_2fa" --reason "Retired" --instance ~/Brains/
 # Verify health, configured harnesses, MCP handshake, and live round-trip smoke
 brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 ```
+
+## Optional Local Semantic Add-On (Off by Default)
+
+Core `brill-brain` uses zero ML models and zero runtime dependencies. If you have a large vault (500+ memories) and want paraphrase recall when your question shares no words with the saved note, install the optional extra and enable `[semantic]` in your vault's `brain.toml`:
+
+```sh
+python3 -m pip install -e ".[semantic]"
+```
+
+```toml
+[semantic]
+enabled = true
+verifier = "onnx_squad2"
+verifier_model = "/path/to/local/minilm-squad2-int8"
+embedder = "potion"
+embedder_model = "minishlab/potion-base-8M"
+```
+
+Everything stays strictly local on CPU (or loopback `127.0.0.1` if using `embedder = "ollama"`). Automatic turn recall (`auto_turn`) never triggers semantic rescue, and all truth, scope, and tombstone rules run first.
 
 ## Supported Harnesses
 
