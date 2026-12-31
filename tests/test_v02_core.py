@@ -257,6 +257,8 @@ def test_vault_router_unbound_fail_closed_and_human_md_edit_diff_toctou(tmp_path
     init_resp, _ = mcp_server.dispatch(p_vault, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, mcp_server.LATEST_VERSION)
     assert init_resp is not None
     assert "Silence starts at session creation" in init_resp["result"]["instructions"]
+    assert "widen with `search`" in init_resp["result"]["instructions"]
+    assert "[DISPUTED]" in init_resp["result"]["instructions"]
     tools_resp, _ = mcp_server.dispatch(p_vault, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, mcp_server.LATEST_VERSION)
     assert tools_resp is not None
     tool_names = {t["name"] for t in tools_resp["result"]["tools"]}

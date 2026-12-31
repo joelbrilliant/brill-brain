@@ -189,7 +189,7 @@ Local zero-model SQLite memory ledger and cross-harness session archive at `{ins
 ## Pull-only rule (silence starts at session creation)
 
 - Do not dump `toc` or `brief` at session start. Pull memory only when prior user preferences, projects, facts, or decisions would change the current task.
-- Prefer `recall` (gated, silence-by-default) or `preview` ("what would load") over raw `search`. Empty recall means unknown.
+- Start with `recall` (gated, silence-by-default) or `preview` ("what would load"). If `recall` returns empty, partial, or mixed results on a memory question, widen with `search` (including `session` in `entities`) or `fact_get("prefix.*")` and piece the dated evidence together. On `[DISPUTED]`, show both sides and ask.
 - Use `fact_get` for an exact key or prefix (`prefix.*` returns compact summaries by default; pass `detail: true` for quotes and history).
 - Use `records_query` for structured filters by `project_id`, `kind`, or `status`, and `toc` / `brief` strictly as opt-in pull tools when orienting across projects.
 - Use `search` with `entities: ["session"]` (or `sessions_query`) to recall past cross-harness sessions.
