@@ -8,7 +8,7 @@ This guide is for an AI agent installing `brill-brain` for a person from a pinne
 
 Before running any command that installs software or modifies files, summarise in plain words what will happen and wait for a clear yes:
 
-- Download the pinned `v0.3.1` self-extracting installer and verify its SHA-256 checksum against `SHA256SUMS`.
+- Download the pinned `v0.3.2` self-extracting installer and verify its SHA-256 checksum against `SHA256SUMS`.
 - Preview the exact setup plan from a temporary folder without installing anything first, if they want to inspect planned file changes.
 - Install the zero-dependency `brill-brain` CLI locally (offline, without piping remote scripts into `sh` and without fetching packages from PyPI by name).
 - Create a local SQLite ledger named after them in `~/Brains/<first-name>-ledger` (or `~/Brains/my-ledger`, or another name/folder they choose), with `personal`, `work` and `general` spaces built in.
@@ -37,13 +37,13 @@ command -v curl shasum sha256sum
 Work in a clean temporary folder:
 
 ```sh
-mkdir -p ~/Downloads/brill-brain-v0.3.1 && cd ~/Downloads/brill-brain-v0.3.1
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.1/install-brill-brain-0.3.1.sh
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.1/SHA256SUMS
+mkdir -p ~/Downloads/brill-brain-v0.3.2 && cd ~/Downloads/brill-brain-v0.3.2
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.2/install-brill-brain-0.3.2.sh
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.2/SHA256SUMS
 shasum -a 256 -c SHA256SUMS    # on Linux: sha256sum -c SHA256SUMS
 ```
 
-Stop immediately if checksum verification does not print `install-brill-brain-0.3.1.sh: OK`. Never pipe this file into `sh` from `curl`.
+Stop immediately if checksum verification does not print `install-brill-brain-0.3.2.sh: OK`. Never pipe this file into `sh` from `curl`.
 
 Do **not** run `uvx brill-brain` or `pip install brill-brain` from a package index unless the release explicitly states that official PyPI Trusted Publishing is live.
 
@@ -52,13 +52,13 @@ Do **not** run `uvx brill-brain` or `pip install brill-brain` from a package ind
 To preview the exact planned paths and harness config edits without installing anything:
 
 ```sh
-sh install-brill-brain-0.3.1.sh --principal "<Person's Name>"
+sh install-brill-brain-0.3.2.sh --principal "<Person's Name>"
 ```
 
 Once the person consents, run with `--yes`:
 
 ```sh
-sh install-brill-brain-0.3.1.sh --yes --principal "<Person's Name>"
+sh install-brill-brain-0.3.2.sh --yes --principal "<Person's Name>"
 ```
 
 Optional flags:

@@ -9,7 +9,7 @@ Every fact, preference, decision, constraint and checkpoint lives in a local SQL
 Copy this single prompt into Codex, Antigravity, Cursor, Hermes, Grok, Gemini CLI or Claude Code:
 
 ```text
-Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.3.1/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
+Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.3.2/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
 ```
 
 Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, previews planned changes if desired, asks once for your consent, sets up your local SQLite brain, connects your detected harnesses via read-only MCP and runs `brill-brain doctor --smoke`.
