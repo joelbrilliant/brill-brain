@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from brill_brain import ledger, preview, search, store
 from brill_brain.truth import estimate_tokens
 
@@ -734,6 +736,127 @@ def test_standing_compaction_never_reverses_prohibition_or_displaces_intact_rule
     assert r_exact_100["abstained"] is False
     assert r_exact_100["tokens_injected"] == 100
     assert r_exact_100["injected_text"] == f"- {exact_396}"
+
+
+def test_typical_day_real_world_hardening_regressions(tmp_path: Path) -> None:
+    """Regressions found by 300-turn + Typical Day walk-forward simulation:
+    1. Multi-word key prefix ('model_api') not broken by compound joining ('modelapi' in vault).
+    2. Compound query words ('pen test' -> 'pentest') still match split tokens during standing compaction.
+    3. Pure coding utility ('Write a Python regex to parse ISO timestamps') + single sub-word of multi-word
+       dotted leaf ('partner_role' / 'iso27001_status') must NOT fire A3_unique_slot in auto_turn.
+    4. Auto-ID remember(text=...) must block forgotten content replay with ERR_TOMBSTONED_REPLAY unless explicitly allowed.
+    """
+    d = tmp_path / "vault-day"
+    store.init_instance(d, name="day-hardening", scope="work")
+
+    # 1. Compound word in an unrelated note ('modelapi') must not break 'Model API hosting regions' lookup!
+    ledger.remember(
+        d,
+        title="Legacy typo note",
+        text="Old migration memo referenced modelapi once during early testing.",
+        kind="note",
+        project="work",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-typo-modelapi",
+    )
+    ledger.remember(
+        d,
+        key="model_api.hosting_regions",
+        value="Sydney primary; Singapore failover active",
+        project="model-api",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+    r_ma = search.recall(d, "What are the current Model API hosting regions?", scope="work", mode="explicit_recall")
+    assert r_ma["abstained"] is False
+    assert "Singapore failover active" in r_ma["injected_text"]
+
+    # 2. Compound query ('pen test' when vault contains 'pentest') still selects the pen-test prohibition in compaction!
+    ledger.remember(
+        d,
+        title="External emails: answer only what was asked",
+        text=(
+            "Applies to every outbound partner message and attachment across all external regions.\n\n"
+            "1. Answer only what was asked. Cut internal tooling, staging mechanics, internal timelines, and side threads.\n"
+            "2. Never attach raw technical pen test reports, unpatched exploit PoCs, or internal audit workbooks to external drafts without approval.\n"
+            "3. Enforce automatically via standing reminders and pentest review gates."
+        ),
+        kind="constraint",
+        project="work",
+        space="work",
+        standing=True,
+        triggers=("pen test", "pentest"),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-ext-pentest",
+    )
+    r_pt = search.recall(d, "Are we sharing too much with our partner about our pen test?", scope="work", mode="auto_turn")
+    assert r_pt["abstained"] is False
+    assert r_pt["tokens_injected"] <= 100
+    assert "Never attach raw technical pen test reports" in r_pt["injected_text"]
+
+    # 3. Coding regex utility + single sub-word of multi-word dotted leaf must stay silent in auto_turn!
+    ledger.remember(
+        d,
+        key="company.iso27001_status",
+        value="ISO internal audit scheduled for January",
+        project="company",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+    ledger.remember(
+        d,
+        key="org.acme.partner_role",
+        value="reseller-partner",
+        project="org",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+    )
+    r_regex = search.recall(d, "Write a Python regex to parse ISO timestamps", scope="work", mode="auto_turn")
+    assert r_regex["abstained"] is True and r_regex["tokens_injected"] == 0
+    r_role = search.recall(d, "Split it per role, me being technical and Sam handling commercial.", scope="work", mode="auto_turn")
+    assert r_role["abstained"] is True and r_role["tokens_injected"] == 0
+
+    # 4. Inferred/external and cross-entity replay of forgotten content must fail with ERR_TOMBSTONED_REPLAY!
+    ledger.remember(
+        d,
+        title="Private errand",
+        text="Evening reservation at Riverfront Bistro at 7:30pm.",
+        kind="note",
+        project="work",
+        space="work",
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-bistro",
+    )
+    ledger.forget(d, "rec-bistro", space="work")
+    with pytest.raises(ledger.LedgerError, match="ERR_TOMBSTONED_REPLAY"):
+        ledger.remember(
+            d,
+            title="Private errand inferred replay",
+            text="Evening reservation at Riverfront Bistro at 7:30pm.",
+            kind="note",
+            project="work",
+            space="work",
+            confirmed=False,
+            source_type="assistant_inferred",
+        )
+    with pytest.raises(ledger.LedgerError, match="ERR_TOMBSTONED_REPLAY"):
+        ledger.remember(
+            d,
+            key="personal.dinner",
+            value="Evening reservation at Riverfront Bistro at 7:30pm.",
+            project="work",
+            space="work",
+            confirmed=True,
+            source_type="user_direct",
+        )
+
 
 
 

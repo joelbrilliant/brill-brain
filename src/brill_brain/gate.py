@@ -118,7 +118,7 @@ _HARD_UTILITY_RES = (
     re.compile(r"\btranslate\b.{1,80}\b(?:into|to)\s+[A-Za-z]+", re.I),
     re.compile(r"\bconvert\b.{1,60}\b(?:to|into)\s+(?:a\s+|an\s+)?(?:markdown|json|yaml|csv|xml|html|plain text|text|lowercase|uppercase|celsius|fahrenheit|km|miles|kg|lbs|utc|hex|binary)\b", re.I),
     re.compile(r"\bcompare\s+(?:the\s+)?(?:[\w-]+\s+and\s+[\w-]+\s+)?(?:logos?|strings?|two\s+(?:strings?|lists?|numbers?|texts?)|emblems?|icons?)\b", re.I),
-    re.compile(r"\b(?:write|compose|generate|create)\s+(?:a|an|me\s+a|me\s+an)\s+(?:haiku|poem|limerick|sonnet|joke|riddle|regex|regular expression|generic\s+\w+)\b", re.I),
+    re.compile(r"\b(?:write|compose|generate|create)\s+(?:a|an|me\s+a|me\s+an)\s+(?:(?:python|javascript|typescript|rust|go|sql|bash|shell|perl|ruby)\s+)?(?:haiku|poem|limerick|sonnet|joke|riddle|regex|regular expression|generic\s+\w+)\b", re.I),
     re.compile(r"\b(?:rename\s+(?:this|the)\s+variable|fix\s+(?:this|the)\s+typo|base64\s+(?:encode|decode)|url[- ]?encode|minify|prettify)\b", re.I),
     re.compile(
         r"\b(?:format|reformat|pretty[- ]?print|beautify|validate|indent|reindent|lint|parse|escape|unescape|serialize|deseriali[sz]e|compact)\s+"
@@ -154,7 +154,7 @@ _TEXTBOOK_UTILITY_RES = (
     re.compile(
         r"\b(?:write|give\s+me|show\s+me)\s+(?:a|an)\s+"
         r"(?:python|javascript|typescript|rust|go|sql|css|html|bash|shell|docker|dockerfile|http|json|yaml)\s+"
-        r"(?:function|script|decorator|snippet|query|grid|example|sample|loop|class|template|one-liner)\b",
+        r"(?:function|script|decorator|snippet|query|grid|example|sample|loop|class|template|one-liner|regex|regular expression|pattern)\b",
         re.I,
     ),
 )
@@ -1588,11 +1588,18 @@ def analyze_query(query: str, stats: _VaultStats) -> QueryAnalysis:
     whole_idents = frozenset(raw_idents)
 
     # Vocabulary-grounded adjacent compound-word joining (e.g. "ear muffs" -> "earmuffs", "time zone" -> "timezone")
+    # Never consume structured multi-word vault prefixes/projects (e.g. "model_api" / "model-api") into a single blob!
     joined_compounds: list[tuple[str, str, str]] = []
     joined_consumed: set[str] = set()
     for idx_t in range(len(raw_tokens) - 1):
         t1, t2 = raw_tokens[idx_t], raw_tokens[idx_t + 1]
         if t1.asking or t2.asking or len(t1.word) < 2 or len(t2.word) < 2:
+            continue
+        if (
+            f"{t1.word}_{t2.word}" in stats.key_prefixes
+            or f"{t1.word}-{t2.word}" in stats.project_tokens
+            or f"{t1.word}_{t2.word}" in stats.project_tokens
+        ):
             continue
         joined = t1.word + t2.word
         joined_sing = wording.singular(joined)
@@ -1774,9 +1781,16 @@ def build_candidate_surfaces(
             else:
                 if first_seg not in _GENERIC_PROJECT_NAMES:
                     entity_anchors.add(first_seg)
-                for ptok in _split_ident(prefix):
-                    if ptok not in _GENERIC_PROJECT_NAMES and ptok not in _PERSONAL_SLOT_PREFIXES:
-                        entity_anchors.add(ptok)
+                pfx_parts = [
+                    ptok
+                    for ptok in _split_ident(prefix)
+                    if ptok not in _GENERIC_PROJECT_NAMES and ptok not in _PERSONAL_SLOT_PREFIXES
+                ]
+                for ptok in pfx_parts:
+                    entity_anchors.add(ptok)
+                if len(pfx_parts) >= 2:
+                    entity_anchors.add("".join(pfx_parts))
+                    entity_anchors.add(" ".join(pfx_parts))
             leaf_toks = _split_ident(leaf)
             slot_attribute.add(leaf)
             slot_attribute.update(leaf_toks)
@@ -2974,7 +2988,19 @@ def _evaluate_candidate(
         else:
             pred_groups.append(g)
 
-    explicit_anchor = non_ambient_anchor or (len(anchor_group_indices) > 0 and ambient_df_cutoff == 0)
+    has_compound_prefix_anchor = bool(
+        len(anchor_group_indices) >= 2
+        and (
+            ("_" in (cand.slot.split(".", 1)[0] if cand.slot else ""))
+            or ("-" in cand.project_id)
+            or ("_" in cand.project_id)
+        )
+    )
+    explicit_anchor = (
+        non_ambient_anchor
+        or has_compound_prefix_anchor
+        or (len(anchor_group_indices) > 0 and ambient_df_cutoff == 0)
+    )
     proj_f = wording.fold(project or "")
     cand_proj_f = wording.fold(cand.project_id)
     ambient_project_anchor = bool(
@@ -3502,6 +3528,22 @@ def _evaluate_candidate(
 
         # A1 / A3: Anchored decision/fact/task OR unique in-scope slot direct question (NEVER ambient project alone!)
         if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1:
+            if unique_slot_anchor and not explicit_anchor:
+                # A3_unique_slot must never fire on one sub-word of a multi-word leaf (e.g. 'role' in
+                # 'partner_role' or 'iso' in 'iso27001_status') or on casual non-question statements.
+                leaf_tok_count = len(surfaces.explicit_dotted_leaf_tokens)
+                has_multi_pred = len(matched_pred_indices) >= 2
+                has_leaf_phrase = bool(exact_phrase_hit and exact_phrase_hit in surfaces.exact_phrases)
+                is_direct_ask = bool(
+                    wh.focus_type != "none"
+                    or "?" in q_analysis.raw
+                    or q_analysis.has_memory_cue
+                    or personal_self_anchor
+                )
+                if leaf_tok_count >= 2 and not has_multi_pred and not has_leaf_phrase:
+                    return None, "below_gate"
+                if not has_multi_pred and not is_direct_ask:
+                    return None, "below_gate"
             if (
                 wh.focus_type in ("who", "what")
                 and len(asked_pred_groups) >= 3
@@ -3854,11 +3896,19 @@ def _compact_verbose_record_line(
     head_cut = _trim_head_safely(body_flat, body_budget_bytes)
     best_extra = ""
     best_anchor = ""
+    best_rank: tuple[int, int, int] = (0, 0, 0)
     # Split the COMPLETE body into header-preserving sentence/list units so negation is never sliced off!
     is_rule = bool(cand.standing or cand.kind == "constraint")
     all_units = _extract_complete_units(raw_body_part, body_flat)
+
+    def _unit_rank(s_clean: str) -> tuple[int, int, int]:
+        s_words = set(wording.words(s_clean))
+        hits = len(s_words & query_terms) if query_terms else 0
+        has_prohib = 1 if (is_rule and _PROHIBITION_CUE_RE.search(s_clean)) else 0
+        fits_intact = 1 if truth.estimate_tokens(f"{pfx}{s_clean}") <= max_line_tokens else 0
+        return (hits, has_prohib, fits_intact)
+
     if (query_terms or is_rule) and len(all_units) > 1:
-        best_rank: tuple[int, int, int] = (0, 0, 0)
         for s_clean, s_anchor in all_units[:64]:
             if len(s_clean) < 10:
                 continue
@@ -3866,13 +3916,9 @@ def _compact_verbose_record_line(
                 continue
             if s_clean in head_cut:
                 continue
-            s_words = set(wording.words(s_clean))
-            hits = len(s_words & query_terms) if query_terms else 0
-            has_prohib = 1 if (is_rule and _PROHIBITION_CUE_RE.search(s_clean)) else 0
-            if hits == 0 and not has_prohib:
+            rank = _unit_rank(s_clean)
+            if rank[0] == 0 and rank[1] == 0:
                 continue
-            fits_intact = 1 if truth.estimate_tokens(f"{pfx}{s_clean}") <= max_line_tokens else 0
-            rank = (hits, has_prohib, fits_intact)
             if rank > best_rank:
                 best_rank = rank
                 best_extra = s_clean
@@ -3886,19 +3932,29 @@ def _compact_verbose_record_line(
             head_limit = exact_budget_bytes - extra_bytes - 5
             if head_limit >= 24:
                 h2 = _trim_head_safely(head_src, head_limit)
-                if h2:
+                # Never trade away a stronger or prohibition sentence already intact in head_cut for a weaker tail unit!
+                dropped_head_tail = head_cut[len(h2) :] if h2 and len(head_cut) > len(h2) else ""
+                dropped_stronger = any(
+                    u_txt in dropped_head_tail and _unit_rank(u_txt) >= best_rank
+                    for u_txt, _ in all_units[:64]
+                    if len(u_txt) >= 10 and u_txt in head_cut
+                )
+                if h2 and not dropped_stronger:
                     candidate_line = f"{pfx}{h2} ... {best_extra}"
                     if truth.estimate_tokens(candidate_line) <= max_line_tokens:
                         return candidate_line
-        solo_line = f"{pfx}{best_extra}"
-        if truth.estimate_tokens(solo_line) <= max_line_tokens:
-            return solo_line
-        if is_rule:
-            trimmed_extra = _trim_utf8_body(best_extra, body_budget_bytes)
-            if trimmed_extra:
-                solo_trim = f"{pfx}{trimmed_extra} ..."
-                if truth.estimate_tokens(solo_trim) <= max_line_tokens:
-                    return solo_trim
+                elif dropped_stronger:
+                    best_extra = ""
+        if best_extra:
+            solo_line = f"{pfx}{best_extra}"
+            if truth.estimate_tokens(solo_line) <= max_line_tokens:
+                return solo_line
+            if is_rule:
+                trimmed_extra = _trim_utf8_body(best_extra, body_budget_bytes)
+                if trimmed_extra:
+                    solo_trim = f"{pfx}{trimmed_extra} ..."
+                    if truth.estimate_tokens(solo_trim) <= max_line_tokens:
+                        return solo_trim
 
     compacted = f"{pfx}{head_cut} ..."
     cur_bytes = body_budget_bytes
@@ -4731,7 +4787,15 @@ def evaluate_vault_recall(
         and not q_analysis.wh_focus.is_multi_aspect
         and not q_analysis.is_plural_list
     )
-    q_terms = frozenset(g.term for g in q_analysis.groups)
+    q_terms = frozenset(
+        w
+        for w in (
+            *(g.term for g in q_analysis.groups),
+            *(tok for g in q_analysis.groups for lt in g.lit for tok in lt.split()),
+            *(w for w in wording.words(wording.camel_split(q)) if len(w) >= 2 and w not in wording.ASKING),
+        )
+        if len(w) >= 2
+    )
     packed = pack_admitted_units(
         admitted,
         mode=mode,
