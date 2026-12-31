@@ -20,6 +20,11 @@ def _word_set(text: str) -> frozenset[str]:
     return frozenset(text.split())
 
 
+_WHOLE_CONTRACTIONS = _word_set(
+    "cant wont dont doesnt didnt isnt arent wasnt werent havent hasnt hadnt shouldnt wouldnt couldnt mustnt lets im ive ill id youre youve youll youd were weve well wed theyre theyve theyll theyd hes shes its whats whos wheres whens whys hows thats theres heres"
+)
+
+
 ASKING = _word_set("""
 what whats who whos whom whose when where why how which tell show give find know remind please could would should shall can may
 might must will do does did done doing is are was were be been being am has have had having get got gets getting go goes going gone went let
@@ -78,15 +83,15 @@ invoice bill | cost price fee charge rate | budget allocation | salary pay wage 
 expense expenses spending | revenue income turnover | sales sale | profit margin earnings | discount reduction rebate | deposit down_payment | tax vat gst
 contract agreement | vendor supplier provider | customer client | staff employee personnel headcount team_member | manager boss supervisor line_manager
 colleague coworker teammate | contractor freelancer consultant | candidate applicant | recruit hire recruitment | onboarding induction orientation
-holiday vacation annual_leave pto time_off day_off leave | absence sick_leave sick_day | deadline due_date cutoff cut_off | shift rota roster schedule
+holiday vacation annual_leave pto time_off day_off leave | absence sick_leave sick_day | deadline due_date cutoff cut_off | shift rota roster schedule availability
 launch release rollout golive go_live | deploy ship | meeting call sync catchup catch_up huddle | appointment booking reservation | agenda running_order
-approval signoff sign_off green_light authorisation go_ahead | permission consent clearance | rule policy guideline | procedure process protocol sop
+approval signoff sign_off green_light authorisation go_ahead | approver reviewer signoff_owner | permission consent clearance | rule policy guideline | procedure process protocol sop
 car vehicle automobile | van truck lorry | bike bicycle cycle | flat apartment unit | house home | rent lease tenancy | landlord letting_agent
 doctor gp physician | dentist dental orthodontist | vet veterinarian | hospital clinic | medicine medication prescription drug tablet | jab vaccine vaccination injection
 allergy allergic intolerance | child kid son daughter children kids | parent mum dad mother father mom | wife husband spouse | baby infant newborn
 photo picture image photograph | document doc file paper paperwork | email mail | letter correspondence | spreadsheet workbook excel_sheet | presentation slides slide_deck slideshow deck
 warehouse depot distribution_centre | shipment delivery parcel package consignment | factory plant | shop store outlet | office workplace
-training course workshop | hotel accommodation lodging | flight plane | train rail | taxi cab | airport terminal | passport travel_document
+training course workshop lesson class | hotel accommodation lodging | flight plane | train rail | taxi cab | airport terminal | passport travel_document
 insurance cover policy_cover | electricity power | water plumbing | heating boiler radiator | air_conditioning aircon cooling | coffee espresso | tea brew
 rubbish trash garbage waste bin | lift elevator | stairs staircase stairwell | toilet bathroom restroom washroom | kitchen canteen cafeteria | parking car_park carpark parking_lot
 fridge refrigerator | freezer deep_freeze | sofa couch settee | cupboard cabinet closet wardrobe | desk workstation | chair seat | school college | exam test assessment
@@ -101,6 +106,8 @@ address location whereabouts | entrance door entry way_in | key fob keycard acce
 summary recap overview digest | report write_up writeup | minutes meeting_notes | feedback comments response | complaint grievance | survey questionnaire poll | newsletter bulletin
 logo emblem | brand branding | advert advertisement ad advertising | website web_site site webpage | blog article post | social_media socials | audience readership
 risk hazard threat | breach leak compromise | vulnerability weakness security_hole | encryption encrypted | audit inspection | regulation regulatory legislation | gdpr data_protection
+duplicate double duplicated | reconcile clean_up deduplicate | heading title headline | revert rollback undo backout | collect pickup pick_up | overwrite append_only immutable | interpreter runtime version | wording spelling phrasing | release binary binaries | patch patches change changes | entry entries journal ledger | diet dietary allergen | limit ceiling cap maximum
+pram stroller buggy | timezone tz | make made maker manufacturer builder craft crafted | sew sewing sewed stitch stitching stitched stitcher | stash stashed stow stowed keep kept store stored left | pick picks plectrum plectra | wide width broad breadth | heavy weight weigh weighs mass | capacity volume | mesh aperture opening hole holes | monocular telescope optics
 """
 
 _COMPOUNDS = """
@@ -233,9 +240,10 @@ def tokens(text: str) -> list[Token]:
     for match in _RAW.finditer(text):
         raw = match.group(0)
         if "'" not in raw:
-            out.append(Token(match.start(), match.end(), raw, fold(raw)))
+            w = fold(raw)
+            out.append(Token(match.start(), match.end(), raw, w, w in _WHOLE_CONTRACTIONS))
             continue
-        shortened = bool(_CONTRACTION.search(raw.lower()))
+        shortened = bool(_CONTRACTION.search(raw.lower())) or raw.lower().replace("'", "") in _WHOLE_CONTRACTIONS
         for at, part in enumerate(re.finditer(r"[^']+", raw)):
             word = fold(part.group(0))
             out.append(
@@ -338,10 +346,15 @@ def synonyms(word: str) -> tuple[str, ...]:
         for other in _SYNONYM_OF.get(form, ()):
             if other not in found:
                 found.append(other)
-        if len(found) >= 8:
+            # Include plural/inflected primary forms for everyday synonyms (e.g. refund -> refunds)
+            if " " not in other and len(found) < 10:
+                for inf in forms(other)[:3]:
+                    if inf not in found:
+                        found.append(inf)
+        if len(found) >= 10:
             break
     mine = set(forms(word))
-    return tuple(other for other in found if other not in mine)[:8]
+    return tuple(other for other in found if other not in mine)[:10]
 
 
 def runs(found: list[Token], at: int) -> tuple[int, str] | None:

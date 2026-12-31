@@ -1,21 +1,87 @@
-"""Zero-model SQLite retrieval: deterministic UTF-8 byte-bounded TOC, wording-expanded FTS5 search
-(covering facts, records, projects, sources, and sessions), compact fact_get, structured records_query,
-and full item lookup with explicit truncation disclosure.
+"""Zero-model SQLite retrieval: gated two-stage recall & preview, deterministic UTF-8 byte-bounded TOC,
+wording-expanded FTS5 diagnostic search (7-column space-isolated), space-scoped fact_get (zero history leak),
+structured records_query, and full item lookup.
 """
 from __future__ import annotations
 
 import shlex
 import sqlite3
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Literal
 
-from brill_brain import wording
-from brill_brain.config import load_config
+from brill_brain import gate, preview as preview_mod, truth, wording
+from brill_brain.config import BrainConfig, load_config
 from brill_brain.store import connect_ro
 
 MAX_LIMIT = 100
 DEFAULT_LIMIT = 8
 MAX_TOC_BYTES = 4096
+
+
+def _resolve_read_space(cfg: BrainConfig, requested_space: str | None) -> tuple[str | None, bool]:
+    """Enforce dedicated vault scope boundaries on read operations.
+
+    Returns (effective_space_filter, blocked). When blocked is True, the caller
+    requested a space that conflicts with this vault's scope and MUST fail closed.
+    """
+    cfg_scope = str(cfg.scope or "shared").strip().lower()
+    req = str(requested_space).strip().lower() if requested_space else None
+    if cfg_scope in ("personal", "work"):
+        if req is None or req == cfg_scope:
+            return cfg_scope, False
+        return None, True
+    if cfg_scope == "unbound":
+        if req is None or req == "unbound":
+            return None, True
+        return req, False
+    if req == "unbound":
+        return None, True
+    return req, False
+
+
+def _session_space_allowed(cfg: BrainConfig, requested_space: str | None) -> bool:
+    """Validate whether session archive reads/searches are permitted for requested_space.
+
+    sessions.sqlite3 has no per-row space column:
+    - Dedicated personal/work vaults only allow omitted space or matching cfg.scope.
+    - Unbound vaults always fail closed.
+    - Shared vaults allow unscoped session access (space=None) and fail closed when an
+      explicit space filter is requested so unscoped transcripts never leak across spaces.
+    """
+    cfg_scope = str(cfg.scope or "shared").strip().lower()
+    if cfg_scope == "unbound":
+        return False
+    req = str(requested_space).strip().lower() if requested_space else None
+    if req is None:
+        return True
+    if cfg_scope in ("personal", "work"):
+        return req == cfg_scope
+    return False
+
+
+def _resolve_recall_scope(
+    instance_dir: str | Path,
+    scope: str | None,
+    project: str | None = None,
+) -> str:
+    """Resolve effective scope identically for recall() and preview() on a single instance."""
+    cfg = load_config(instance_dir)
+    cfg_scope = str(cfg.scope or "shared").strip().lower()
+    req = str(scope).strip().lower() if scope is not None else None
+
+    if req == "unbound":
+        return "unbound"
+    if cfg_scope == "unbound":
+        return req if req in ("personal", "work", "both", "general") else "unbound"
+    if cfg_scope in ("personal", "work"):
+        return cfg_scope if req is None else req
+
+    # Shared / general ledger: never infer personal or work scope from a project hint.
+    if req is not None:
+        return req
+    return "general"
 
 
 def _fts_quote(term: str) -> str:
@@ -43,7 +109,6 @@ def _build_fts_expr(
 
 
 def _public_score(raw_pos: float) -> float:
-    """Format positive score cleanly: 3 decimals normally, preserving sub-milliscale values."""
     if raw_pos <= 0.0:
         return 0.0
     rounded = round(raw_pos, 3)
@@ -60,8 +125,9 @@ def _expand_query_acronyms(
     groups: list[tuple[tuple[str, ...], tuple[str, ...]]],
     *,
     project: str | None = None,
+    space: str | None = None,
 ) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
-    """Expand uppercase 2-5 letter query acronyms strictly within the active project scope."""
+    """Expand uppercase 2-5 letter query acronyms strictly within the active project/space scope."""
     raw_acronyms = {
         tok.word
         for tok in wording.tokens(query[:500])
@@ -70,25 +136,37 @@ def _expand_query_acronyms(
     if not raw_acronyms:
         return groups
 
-    # M4: Scope acronym title discovery strictly to `project` when set so other spaces never leak into expanded_terms!
     acronym_phrases: dict[str, list[str]] = defaultdict(list)
     if project:
+        if space:
+            title_rows = con.execute(
+                "SELECT title FROM projects WHERE id = ? AND space = ? AND status = 'active' "
+                "UNION ALL SELECT title FROM records WHERE project_id = ? AND space = ? AND status != 'forgotten' ORDER BY 1 LIMIT 1000",
+                (project, space, project, space),
+            ).fetchall()
+        else:
+            title_rows = con.execute(
+                "SELECT title FROM projects WHERE id = ? AND status = 'active' "
+                "UNION ALL SELECT title FROM records WHERE project_id = ? AND status != 'forgotten' ORDER BY 1 LIMIT 1000",
+                (project, project),
+            ).fetchall()
+    elif space:
         title_rows = con.execute(
-            "SELECT title FROM projects WHERE id = ? AND status = 'active' "
-            "UNION ALL SELECT title FROM records WHERE project_id = ? AND status != 'forgotten' ORDER BY 1 LIMIT 1000",
-            (project, project),
+            "SELECT title FROM projects WHERE space = ? AND status = 'active' "
+            "UNION ALL SELECT title FROM records WHERE space = ? AND status != 'forgotten' ORDER BY 1 LIMIT 1000",
+            (space, space),
         ).fetchall()
     else:
         title_rows = con.execute(
             "SELECT title FROM projects WHERE status = 'active' "
             "UNION ALL SELECT title FROM records WHERE status != 'forgotten' ORDER BY 1 LIMIT 1000"
         ).fetchall()
+
     for row in title_rows:
         title = str(row[0] or "")
         words = [w for w in wording.words(title) if w not in {"the", "of", "and", "for", "to", "in", "on", "at", "a", "an"}]
         if len(words) < 2:
             continue
-        # Match contiguous spans of words whose initials match a queried acronym (e.g. "Central Data Exchange" -> "cde")
         for n in range(2, min(6, len(words) + 1)):
             for i in range(0, len(words) - n + 1):
                 initials = "".join(w[0] for w in words[i : i + n])
@@ -134,10 +212,10 @@ def build_toc(instance_dir: str | Path) -> str:
             "SELECT id, title, parent_id FROM projects WHERE status = 'active' ORDER BY id"
         ).fetchall()
         facts = con.execute(
-            "SELECT key, value, confidence FROM facts WHERE status = 'current' ORDER BY key"
+            "SELECT key, value, confidence FROM facts WHERE status = 'current' AND epistemic = 'settled' ORDER BY key"
         ).fetchall()
         records = con.execute(
-            "SELECT id, kind, status, project_id, title FROM records WHERE status != 'forgotten' ORDER BY updated_at DESC"
+            "SELECT id, kind, status, project_id, title FROM records WHERE status IN ('active', 'open', 'waiting', 'done', 'parked', 'disputed') AND epistemic = 'settled' ORDER BY updated_at DESC"
         ).fetchall()
         write_count = int(con.execute("SELECT count(*) FROM write_log").fetchone()[0])
     finally:
@@ -167,7 +245,7 @@ def build_toc(instance_dir: str | Path) -> str:
                 f'- Correct or supersede later: `brill-brain correct <key-or-id> "<new value>" --reason "..." --instance {inst_q}`',
                 f"- Forget and redact: `brill-brain forget <key-or-id> --instance {inst_q}`",
                 "",
-                "Tools available over MCP: `toc`, `brief`, `search`, `fact_get`, `records_query`, `get`, `sessions_query`.",
+                "Tools available over MCP: `recall`, `preview`, `toc`, `brief`, `search`, `fact_get`, `records_query`, `get`, `sessions_query`.",
             ]) + "\n",
             MAX_TOC_BYTES,
         )
@@ -213,10 +291,11 @@ def build_toc(instance_dir: str | Path) -> str:
         sess_line,
         "",
         "## Read Tools",
-        "- `fact_get(key, detail?)`: exact key or `prefix.*` (compact summary by default; `detail: true` for quotes/history).",
-        "- `search(query, entities?, limit?)`: FTS5 + synonym expansion (`mfa`/`2fa`, word families). Use 2 to 5 crisp content words.",
-        "- `records_query(entity, filters?, limit?)`: filter `record`, `fact`, `project` by `project_id`, `kind`, `status`, `contains`.",
-        "- Skip brain calls on generic coding questions unrelated to this user or their projects.",
+        "- `recall(query, mode?)`: gated two-stage recall (silence by default; returns empty on miss).",
+        "- `preview(query, mode?)`: side-effect-free 'what would load' debugger with plain reasons.",
+        "- `fact_get(key, space?, detail?)`: exact key or `prefix.*` (compact summary by default; `detail: true` for quotes/history).",
+        "- `search(query, entities?, limit?)`: diagnostic high-recall FTS5 + synonym expansion.",
+        "- `records_query(entity, filters?, limit?)`: filter `record`, `fact`, `project` by `space`, `project_id`, `kind`, `status`, `contains`.",
         "",
         "## Active Projects",
         *(proj_lines or ["- general (General)"]),
@@ -245,19 +324,22 @@ def brief(instance_dir: str | Path) -> dict:
     cfg = load_config(instance_dir)
     con = connect_ro(instance_dir)
     try:
-        facts_n = int(con.execute("SELECT count(*) FROM facts WHERE status = 'current'").fetchone()[0])
-        recs_n = int(con.execute("SELECT count(*) FROM records WHERE status != 'forgotten'").fetchone()[0])
+        facts_n = int(con.execute("SELECT count(*) FROM facts WHERE status = 'current' AND epistemic = 'settled'").fetchone()[0])
+        recs_n = int(con.execute("SELECT count(*) FROM records WHERE status IN ('active', 'open', 'waiting', 'done', 'parked', 'disputed') AND epistemic = 'settled'").fetchone()[0])
         projs_n = int(con.execute("SELECT count(*) FROM projects WHERE status = 'active'").fetchone()[0])
         open_act = int(
             con.execute(
                 "SELECT count(*) FROM records WHERE kind = 'action' AND status IN ('open', 'waiting')"
             ).fetchone()[0]
         )
+        inbox_n = int(con.execute("SELECT count(*) FROM records WHERE status = 'inbox'").fetchone()[0])
+        disp_n = int(con.execute("SELECT count(*) FROM records WHERE status = 'disputed'").fetchone()[0])
         last = con.execute("SELECT seq, created_at, agent, op FROM write_log ORDER BY seq DESC LIMIT 1").fetchone()
     finally:
         con.close()
     return {
         "name": cfg.name,
+        "scope": cfg.scope,
         "principal": cfg.principal,
         "timezone": cfg.timezone,
         "counts": {
@@ -265,6 +347,8 @@ def brief(instance_dir: str | Path) -> dict:
             "facts": facts_n,
             "records": recs_n,
             "open_actions": open_act,
+            "inbox": inbox_n,
+            "disputed": disp_n,
         },
         "last_write": dict(last) if last else None,
         "toc": build_toc(instance_dir),
@@ -275,11 +359,13 @@ def fact_get(
     instance_dir: str | Path,
     key: str,
     *,
+    space: str | None = None,
     detail: bool = False,
     limit: int = MAX_LIMIT,
     history_limit: int = 20,
+    as_of: str | None = None,
 ) -> dict:
-    """Fetch a single fact (with full source content & history disclosure) or a compact prefix wildcard listing."""
+    """Fetch a single fact (with space-isolated source content & history disclosure) or a compact prefix wildcard listing."""
     k = str(key or "").strip()
     if not k:
         return {"key": k, "compact": False, "total": 0, "truncated": False, "facts": []}
@@ -287,34 +373,45 @@ def fact_get(
     hcap = max(1, min(int(history_limit), 200))
     is_prefix = k.endswith("*")
     prefix = k[:-1] if is_prefix else k
+    want_detail = detail or (not is_prefix)
+    cfg = load_config(instance_dir)
+    eff_space, blocked = _resolve_read_space(cfg, space)
+    if blocked:
+        return {"key": k, "compact": not want_detail, "total": 0, "truncated": False, "facts": []}
+    now_ts = truth.parse_iso_utc(as_of) if as_of else datetime.now(timezone.utc).timestamp()
+    assert now_ts is not None
 
     con = connect_ro(instance_dir)
     try:
+        where_space = " AND f.space = ?" if eff_space else ""
+        sp_params: tuple = (eff_space,) if eff_space else ()
+
         if is_prefix:
             like = prefix.replace("%", "").replace("_", r"\_") + "%"
             total = int(
                 con.execute(
-                    "SELECT count(*) FROM facts WHERE status = 'current' AND key LIKE ? ESCAPE '\\'",
-                    (like,),
+                    f"SELECT count(*) FROM facts f WHERE f.status = 'current' AND f.epistemic = 'settled' AND f.key LIKE ? ESCAPE '\\'{where_space}",
+                    (like, *sp_params),
                 ).fetchone()[0]
             )
             rows = con.execute(
-                """
+                f"""
                 SELECT f.*, s.author AS source_author, s.kind AS source_kind, s.content AS source_content
                 FROM facts f JOIN sources s ON s.id = f.source_id
-                WHERE f.status = 'current' AND f.key LIKE ? ESCAPE '\\'
-                ORDER BY f.key LIMIT ?
+                WHERE f.status = 'current' AND f.epistemic = 'settled' AND f.key LIKE ? ESCAPE '\\'{where_space}
+                ORDER BY f.space, f.key LIMIT ?
                 """,
-                (like, cap),
+                (like, *sp_params, cap),
             ).fetchall()
         else:
             rows = con.execute(
-                """
+                f"""
                 SELECT f.*, s.author AS source_author, s.kind AS source_kind, s.content AS source_content
                 FROM facts f JOIN sources s ON s.id = f.source_id
-                WHERE f.key = ? AND f.status = 'current'
+                WHERE f.key = ? AND f.status = 'current' AND f.epistemic = 'settled'{where_space}
+                ORDER BY f.space
                 """,
-                (prefix,),
+                (prefix, *sp_params),
             ).fetchall()
             total = len(rows)
 
@@ -322,29 +419,60 @@ def fact_get(
         want_detail = detail or (not is_prefix)
         any_history_truncated = False
         for row in rows:
-            item = {
-                "key": row["key"],
-                "value": row["value"],
-                "unit": row["unit"],
-                "confidence": row["confidence"],
-                "project_id": row["project_id"],
-                "version": row["version"],
-                "updated_at": row["updated_at"],
+            fspace = str(row["space"])
+            ovs = con.execute(
+                "SELECT * FROM fact_overrides WHERE space = ? AND fact_key = ? AND status = 'active'",
+                (fspace, row["key"]),
+            ).fetchall()
+            fview = truth.evaluate_fact_truth(row, ovs, now_ts=now_ts)
+            if fview is None:
+                continue
+            item: dict[str, Any] = {
+                "key": fview.key,
+                "space": fview.space,
+                "value": fview.value,
+                "unit": fview.unit,
+                "confidence": fview.confidence,
+                "project_id": fview.project_id,
+                "version": fview.version,
+                "updated_at": fview.updated_at,
             }
+            if fview.is_override:
+                item["is_override"] = True
+                item["override_id"] = fview.override_id
+                item["expires_at"] = fview.expires_at
+                item["base_value"] = fview.base_value
             if want_detail:
+                # Space-scoped history query permanently prevents cross-space history bleed (B08)!
                 htotal = int(
-                    con.execute("SELECT count(*) FROM fact_history WHERE fact_key = ?", (row["key"],)).fetchone()[0]
+                    con.execute(
+                        "SELECT count(*) FROM fact_history WHERE space = ? AND fact_key = ?",
+                        (fspace, row["key"]),
+                    ).fetchone()[0]
                 )
                 hist = con.execute(
-                    "SELECT version, old_value, new_value, reason, changed_by, changed_at FROM fact_history WHERE fact_key = ? ORDER BY version DESC LIMIT ?",
-                    (row["key"], hcap),
+                    "SELECT version, old_value, new_value, reason, changed_by, changed_at "
+                    "FROM fact_history WHERE space = ? AND fact_key = ? ORDER BY version DESC LIMIT ?",
+                    (fspace, row["key"], hcap),
                 ).fetchall()
-                item["source_id"] = row["source_id"]
-                item["source_author"] = row["source_author"]
-                item["source_kind"] = row["source_kind"]
-                item["quote"] = row["quote"]
-                item["source_content"] = row["source_content"]
-                item["updated_by"] = row["updated_by"]
+                if fview.is_override and fview.source_id != row["source_id"]:
+                    ov_src = con.execute(
+                        "SELECT author, kind, content FROM sources WHERE id = ? AND redacted_at IS NULL",
+                        (fview.source_id,),
+                    ).fetchone()
+                    item["source_id"] = fview.source_id
+                    item["source_author"] = str(ov_src["author"]) if ov_src else fview.updated_by
+                    item["source_kind"] = str(ov_src["kind"]) if ov_src else "user"
+                    item["quote"] = fview.quote
+                    item["source_content"] = str(ov_src["content"]) if ov_src else fview.quote
+                    item["updated_by"] = fview.updated_by
+                else:
+                    item["source_id"] = row["source_id"]
+                    item["source_author"] = row["source_author"]
+                    item["source_kind"] = row["source_kind"]
+                    item["quote"] = row["quote"]
+                    item["source_content"] = row["source_content"]
+                    item["updated_by"] = row["updated_by"]
                 item["history_total"] = htotal
                 item["history_truncated"] = htotal > len(hist)
                 if item["history_truncated"]:
@@ -372,8 +500,14 @@ def records_query(
 ) -> dict:
     """Structured filter queries over record, fact, project, or write_log (no raw SQL)."""
     ent = str(entity or "record").strip().lower()
+    if ent not in ("record", "fact", "project", "write_log"):
+        raise ValueError(f"unsupported entity {ent!r}; use record, fact, project, or write_log")
     flt = filters if isinstance(filters, dict) else {}
     cap = max(1, min(int(limit), MAX_LIMIT))
+    cfg = load_config(instance_dir)
+    eff_space, blocked = _resolve_read_space(cfg, str(flt["space"]) if flt.get("space") else None)
+    if blocked:
+        return {"entity": ent, "count": 0, "rows": []}
 
     con = connect_ro(instance_dir)
     try:
@@ -382,6 +516,9 @@ def records_query(
 
         if ent == "record":
             where.append("status != 'forgotten'")
+            if eff_space:
+                where.append("space = ?")
+                params.append(eff_space)
             if flt.get("project_id"):
                 where.append("project_id = ?")
                 params.append(str(flt["project_id"]))
@@ -405,12 +542,16 @@ def records_query(
                 where.append("(title LIKE ? OR body LIKE ?)")
                 params.extend([pat, pat])
             sql = (
-                "SELECT id, kind, title, body, status, confidence, project_id, source_id, next_step, due_date, owner, version, updated_at "
+                "SELECT id, space, kind, title, body, status, epistemic, confidence, project_id, source_id, "
+                "next_step, due_date, owner, version, updated_at "
                 f"FROM records WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT ?"
             )
             rows = [dict(r) for r in con.execute(sql, (*params, cap)).fetchall()]
         elif ent == "fact":
             where.append("status = 'current'")
+            if eff_space:
+                where.append("space = ?")
+                params.append(eff_space)
             if flt.get("project_id"):
                 where.append("project_id = ?")
                 params.append(str(flt["project_id"]))
@@ -421,11 +562,14 @@ def records_query(
                 where.append("key LIKE ?")
                 params.append(f"{flt['prefix']}%")
             sql = (
-                "SELECT key, value, unit, confidence, project_id, version, updated_at "
-                f"FROM facts WHERE {' AND '.join(where)} ORDER BY key LIMIT ?"
+                "SELECT space, key, value, unit, confidence, project_id, version, updated_at "
+                f"FROM facts WHERE {' AND '.join(where)} ORDER BY space, key LIMIT ?"
             )
             rows = [dict(r) for r in con.execute(sql, (*params, cap)).fetchall()]
         elif ent == "project":
+            if eff_space:
+                where.append("space = ?")
+                params.append(eff_space)
             if flt.get("status"):
                 where.append("status = ?")
                 params.append(str(flt["status"]))
@@ -433,11 +577,14 @@ def records_query(
             rows = [
                 dict(r)
                 for r in con.execute(
-                    f"SELECT id, title, parent_id, status, description, updated_at FROM projects {clause} ORDER BY id LIMIT ?",
+                    f"SELECT id, space, title, parent_id, status, description, updated_at FROM projects {clause} ORDER BY id LIMIT ?",
                     (*params, cap),
                 ).fetchall()
             ]
         elif ent == "write_log":
+            if eff_space:
+                where.append("space = ?")
+                params.append(eff_space)
             if flt.get("target_id"):
                 where.append("target_id = ?")
                 params.append(str(flt["target_id"]))
@@ -445,26 +592,32 @@ def records_query(
             rows = [
                 dict(r)
                 for r in con.execute(
-                    f"SELECT seq, change_id, agent, intent, op, target_type, target_id, payload_sha256, created_at FROM write_log {clause} ORDER BY seq DESC LIMIT ?",
+                    f"SELECT seq, space, change_id, agent, intent, op, target_type, target_id, payload_sha256, created_at FROM write_log {clause} ORDER BY seq DESC LIMIT ?",
                     (*params, cap),
                 ).fetchall()
             ]
-        else:
-            raise ValueError(f"unsupported entity {ent!r}; use record, fact, project, or write_log")
     finally:
         con.close()
 
     return {"entity": ent, "count": len(rows), "rows": rows}
 
 
-def get_item(instance_dir: str | Path, entity: str, item_id: str) -> dict:
-    """Fetch a single fact, record, project, source, or session with full context."""
+def get_item(instance_dir: str | Path, entity: str, item_id: str, *, space: str | None = None) -> dict:
+    """Fetch a single fact, record, project, source, or session with strict space boundary enforcement."""
     ent = str(entity or "").strip().lower()
+    if ent not in ("fact", "record", "project", "source", "session"):
+        raise ValueError(f"unsupported entity {ent!r}")
     iid = str(item_id or "").strip()
+    cfg = load_config(instance_dir)
+    eff_space, blocked = _resolve_read_space(cfg, space)
+    if blocked:
+        return {"entity": ent, "found": False, "item": None}
     if ent == "fact":
-        res = fact_get(instance_dir, iid, detail=True)
+        res = fact_get(instance_dir, iid, space=eff_space, detail=True)
         return {"entity": "fact", "found": bool(res["facts"]), "item": res["facts"][0] if res["facts"] else None}
     if ent == "session":
+        if not _session_space_allowed(cfg, space):
+            return {"entity": "session", "found": False, "item": None}
         from brill_brain.sessions.store import get_session
 
         return get_session(instance_dir, iid)
@@ -472,20 +625,48 @@ def get_item(instance_dir: str | Path, entity: str, item_id: str) -> dict:
     con = connect_ro(instance_dir)
     try:
         if ent == "record":
-            row = con.execute(
-                """
-                SELECT r.*, s.author AS source_author, s.kind AS source_kind, s.content AS source_content
-                FROM records r JOIN sources s ON s.id = r.source_id
-                WHERE r.id = ? AND r.status != 'forgotten' AND s.redacted_at IS NULL
-                """,
-                (iid,),
-            ).fetchone()
+            if eff_space:
+                row = con.execute(
+                    """
+                    SELECT r.*, s.author AS source_author, s.kind AS source_kind, s.content AS source_content
+                    FROM records r JOIN sources s ON s.id = r.source_id
+                    WHERE r.id = ? AND r.space = ? AND r.status != 'forgotten' AND s.redacted_at IS NULL
+                    """,
+                    (iid, eff_space),
+                ).fetchone()
+            else:
+                row = con.execute(
+                    """
+                    SELECT r.*, s.author AS source_author, s.kind AS source_kind, s.content AS source_content
+                    FROM records r JOIN sources s ON s.id = r.source_id
+                    WHERE r.id = ? AND r.status != 'forgotten' AND s.redacted_at IS NULL
+                    """,
+                    (iid,),
+                ).fetchone()
             return {"entity": "record", "found": row is not None, "item": dict(row) if row else None}
         if ent == "source":
             row = con.execute("SELECT * FROM sources WHERE id = ? AND redacted_at IS NULL", (iid,)).fetchone()
+            if row is not None and eff_space:
+                # Enforce space boundary on source lookups (never disclose another space's source!)
+                fts_sp = con.execute(
+                    "SELECT space FROM search_fts WHERE entity = 'source' AND ref_id = ? LIMIT 1",
+                    (iid,),
+                ).fetchone()
+                src_spaces: set[str] = set()
+                if fts_sp and fts_sp["space"]:
+                    src_spaces.add(str(fts_sp["space"]))
+                for tbl in ("facts", "fact_history", "fact_overrides", "records", "record_history"):
+                    for r in con.execute(f"SELECT DISTINCT space FROM {tbl} WHERE source_id = ?", (iid,)).fetchall():
+                        if r["space"]:
+                            src_spaces.add(str(r["space"]))
+                if eff_space not in src_spaces:
+                    row = None
             return {"entity": "source", "found": row is not None, "item": dict(row) if row else None}
         if ent == "project":
-            row = con.execute("SELECT * FROM projects WHERE id = ?", (iid,)).fetchone()
+            if eff_space:
+                row = con.execute("SELECT * FROM projects WHERE id = ? AND space = ?", (iid, eff_space)).fetchone()
+            else:
+                row = con.execute("SELECT * FROM projects WHERE id = ?", (iid,)).fetchone()
             return {"entity": "project", "found": row is not None, "item": dict(row) if row else None}
         raise ValueError(f"unsupported entity {ent!r}")
     finally:
@@ -498,12 +679,13 @@ def search(
     *,
     entities: list[str] | None = None,
     project: str | None = None,
+    space: str | None = None,
     limit: int = DEFAULT_LIMIT,
 ) -> dict:
-    """Zero-model SQLite FTS5 search with wording.py synonym/family expansion.
+    """Zero-model SQLite FTS5 diagnostic search with wording.py synonym/family expansion.
 
-    Covers facts, records, projects, sources, and (when requested) sessions.
-    Returns explicit empty lists when nothing matches instead of padding weak noise.
+    Preserves full v0.1.1 diagnostic behavior across facts, records, projects, sources, and sessions.
+    For gated model-facing injection with anti-cruft abstention, use `recall()` or `preview()`.
     """
     q = str(query or "").strip()
     cap = max(1, min(int(limit), MAX_LIMIT))
@@ -512,6 +694,11 @@ def search(
     ledger_entities = [e for e in wanted if e in ("fact", "record", "project", "source")]
 
     if not q:
+        return {"query": q, "expanded_terms": [], "hits": [], "sessions": []}
+
+    cfg = load_config(instance_dir)
+    eff_space, blocked = _resolve_read_space(cfg, space)
+    if blocked:
         return {"query": q, "expanded_terms": [], "hits": [], "sessions": []}
 
     groups = wording.query_groups(q)
@@ -527,13 +714,13 @@ def search(
     if ledger_entities:
         con = connect_ro(instance_dir)
         try:
-            groups = _expand_query_acronyms(con, q, groups, project=project)
+            groups = _expand_query_acronyms(con, q, groups, project=project, space=eff_space)
             expanded_preview = [list(lit[:2] + syns[:2]) for lit, syns in groups]
             asks_recent = bool(wording.RECENT.search(q))
             ent_marks = ",".join("?" for _ in ledger_entities)
             fetch_cap = max(cap * 8, 60)
 
-            candidates: dict[tuple[str, str], dict] = {}
+            candidates: dict[tuple[str, str, str], dict] = {}
             passes: list[tuple[bool, bool]] = [(True, True), (True, False)]
             if len(groups) > 1:
                 passes.append((False, False))
@@ -544,13 +731,16 @@ def search(
                     continue
                 sql_where = ["search_fts MATCH ?", f"entity IN ({ent_marks})"]
                 params: list = [expr, *ledger_entities]
+                if eff_space:
+                    sql_where.append("space = ?")
+                    params.append(eff_space)
                 if project:
                     sql_where.append("project_id = ?")
                     params.append(project)
                 sql = (
-                    "SELECT entity, ref_id, project_id, kind, title, body, "
-                    "snippet(search_fts, 5, '[', ']', '...', 24) AS snippet, "
-                    "bm25(search_fts, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank "
+                    "SELECT entity, ref_id, space, project_id, kind, title, body, "
+                    "snippet(search_fts, 6, '[', ']', '...', 24) AS snippet, "
+                    "bm25(search_fts, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank "
                     f"FROM search_fts WHERE {' AND '.join(sql_where)} "
                     "ORDER BY rank LIMIT ?"
                 )
@@ -559,7 +749,7 @@ def search(
                 except sqlite3.OperationalError:
                     rows = []
                 for row in rows:
-                    k = (row["entity"], row["ref_id"])
+                    k = (row["entity"], row["space"], row["ref_id"])
                     bm25_pos = max(0.0, -float(row["rank"]))
                     prev = candidates.get(k)
                     if prev is None:
@@ -575,13 +765,13 @@ def search(
                             prev["bm25_pos"] = bm25_pos
                             prev["row"] = row
 
-            # Collect raw candidate metadata first so recency normalization is pool-relative (zero arbitrary epoch magic).
             enriched: list[dict] = []
-            for (_ent, _ref_id), entry_data in candidates.items():
+            for (_ent, _sp, _ref_id), entry_data in candidates.items():
                 row = entry_data["row"]
                 item: dict = {
                     "entity": row["entity"],
                     "id": row["ref_id"],
+                    "space": row["space"],
                     "kind": row["kind"],
                     "project_id": row["project_id"],
                     "title": row["title"],
@@ -591,8 +781,8 @@ def search(
                 is_historical = False
                 if row["entity"] == "fact":
                     frow = con.execute(
-                        "SELECT value, unit, confidence, source_id, updated_at FROM facts WHERE key = ? AND status = 'current'",
-                        (row["ref_id"],),
+                        "SELECT value, unit, confidence, source_id, updated_at FROM facts WHERE space = ? AND key = ? AND status = 'current'",
+                        (row["space"], row["ref_id"]),
                     ).fetchone()
                     if frow is None:
                         continue
@@ -603,10 +793,16 @@ def search(
                     item["updated_at"] = frow["updated_at"]
                     updated_at = str(frow["updated_at"] or "")
                 elif row["entity"] == "record":
-                    rrow = con.execute(
-                        "SELECT status, confidence, source_id, updated_at FROM records WHERE id = ? AND status != 'forgotten'",
-                        (row["ref_id"],),
-                    ).fetchone()
+                    if eff_space:
+                        rrow = con.execute(
+                            "SELECT status, confidence, source_id, updated_at FROM records WHERE id = ? AND space = ? AND status != 'forgotten'",
+                            (row["ref_id"], eff_space),
+                        ).fetchone()
+                    else:
+                        rrow = con.execute(
+                            "SELECT status, confidence, source_id, updated_at FROM records WHERE id = ? AND status != 'forgotten'",
+                            (row["ref_id"],),
+                        ).fetchone()
                     if rrow is None:
                         continue
                     item["status"] = rrow["status"]
@@ -621,16 +817,28 @@ def search(
                     ).fetchone()
                     if srow is None:
                         continue
-                    is_current = (
-                        con.execute(
-                            "SELECT 1 FROM facts WHERE source_id = ? AND status = 'current' LIMIT 1",
-                            (row["ref_id"],),
-                        ).fetchone() is not None
-                        or con.execute(
-                            "SELECT 1 FROM records WHERE source_id = ? AND status != 'forgotten' LIMIT 1",
-                            (row["ref_id"],),
-                        ).fetchone() is not None
-                    )
+                    if eff_space:
+                        is_current = (
+                            con.execute(
+                                "SELECT 1 FROM facts WHERE source_id = ? AND space = ? AND status = 'current' LIMIT 1",
+                                (row["ref_id"], eff_space),
+                            ).fetchone() is not None
+                            or con.execute(
+                                "SELECT 1 FROM records WHERE source_id = ? AND space = ? AND status != 'forgotten' LIMIT 1",
+                                (row["ref_id"], eff_space),
+                            ).fetchone() is not None
+                        )
+                    else:
+                        is_current = (
+                            con.execute(
+                                "SELECT 1 FROM facts WHERE source_id = ? AND status = 'current' LIMIT 1",
+                                (row["ref_id"],),
+                            ).fetchone() is not None
+                            or con.execute(
+                                "SELECT 1 FROM records WHERE source_id = ? AND status != 'forgotten' LIMIT 1",
+                                (row["ref_id"],),
+                            ).fetchone() is not None
+                        )
                     item["author"] = srow["author"]
                     item["created_at"] = srow["created_at"]
                     item["historical"] = not is_current
@@ -681,7 +889,6 @@ def search(
                     "bm25_pos": entry_data["bm25_pos"],
                 })
 
-            # Rank candidate dates cleanly from 0.0 (oldest) to 1.0 (newest) so newer notes win lexical near-ties.
             unique_dates = sorted({e["updated_at"] for e in enriched if e["updated_at"]})
             date_rank = (
                 {d: i / (len(unique_dates) - 1) for i, d in enumerate(unique_dates)}
@@ -726,7 +933,7 @@ def search(
             con.close()
 
     sessions_out: list[dict] = []
-    if want_sessions:
+    if want_sessions and _session_space_allowed(cfg, space):
         from brill_brain.sessions.store import search_sessions
 
         sessions_out = search_sessions(instance_dir, q, limit=cap)
@@ -737,3 +944,91 @@ def search(
         "hits": hits,
         "sessions": sessions_out,
     }
+
+
+def recall(
+    instance_dir_or_router: str | Path | Any,
+    query: str,
+    *,
+    mode: Literal["auto_turn", "explicit_recall"] = "explicit_recall",
+    as_of: str | None = None,
+    max_tokens: int = 400,
+    max_items: int | None = None,
+    scope: str | None = None,
+    project: str | None = None,
+    include_tentative: bool = False,
+) -> dict[str, Any]:
+    """Gated, silence-by-default two-stage recall over a single instance or a VaultRouter."""
+    if not isinstance(instance_dir_or_router, (str, Path)) and hasattr(instance_dir_or_router, "recall"):
+        return instance_dir_or_router.recall(
+            query,
+            mode=mode,
+            scope=scope or "unbound",
+            project=project,
+            as_of=as_of,
+            max_tokens=max_tokens,
+            max_items=max_items,
+            include_tentative=include_tentative,
+        )
+
+    eff_scope = _resolve_recall_scope(instance_dir_or_router, scope, project)
+    now_ts = truth.parse_iso_utc(as_of) if as_of else datetime.now(timezone.utc).timestamp()
+    assert now_ts is not None
+    as_of_iso = truth.format_iso_utc(now_ts)
+
+    res = gate.evaluate_vault_recall(
+        instance_dir_or_router,
+        query,
+        mode=mode,
+        scope=eff_scope,
+        space_filter=eff_scope if eff_scope in ("personal", "work", "general") else None,
+        project=project,
+        as_of=as_of_iso,
+        max_tokens=max_tokens,
+        max_items=max_items,
+        include_tentative=include_tentative,
+        label_scope=(eff_scope == "both"),
+        pack=True,
+    )
+    return {
+        "query": query,
+        "mode": mode,
+        "scope": eff_scope,
+        "as_of": as_of_iso,
+        "abstained": res.abstained,
+        "abstain_reason": res.abstain_reason,
+        "items": res.items,
+        "injected_text": res.injected_text,
+        "tokens_injected": res.tokens_injected,
+        "not_loaded": gate.collapse_not_loaded(res.not_loaded),
+        "latency_ms": round(res.latency_ms, 3),
+    }
+
+
+def preview(
+    instance_dir_or_router: str | Path | Any,
+    query: str,
+    *,
+    mode: Literal["auto_turn", "explicit_recall"] = "explicit_recall",
+    as_of: str | None = None,
+    max_tokens: int = 400,
+    max_items: int | None = None,
+    scope: str | None = None,
+    project: str | None = None,
+    include_tentative: bool = False,
+) -> dict[str, Any]:
+    """Side-effect-free 'what would load' debugger sharing the exact recall() path."""
+    eff_scope = scope
+    if isinstance(instance_dir_or_router, (str, Path)):
+        eff_scope = _resolve_recall_scope(instance_dir_or_router, scope, project)
+    return preview_mod.preview_instance(
+        instance_dir_or_router,
+        query,
+        mode=mode,
+        scope=eff_scope or "unbound",
+        project=project,
+        as_of=as_of,
+        max_tokens=max_tokens,
+        max_items=max_items,
+        include_tentative=include_tentative,
+    )

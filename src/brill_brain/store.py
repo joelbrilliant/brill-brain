@@ -24,6 +24,7 @@ from brill_brain.config import (
     render_router_md,
     sanitize_name,
 )
+from brill_brain.migrations import MigrationError, migrate_instance, migrate_v1_to_v2, schema_version
 
 DB_FILENAME = "brain.sqlite3"
 SESSIONS_FILENAME = "sessions.sqlite3"
@@ -48,7 +49,7 @@ def _chmod_private(path: Path) -> None:
         pass
 
 
-def connect_rw(instance_dir: str | Path) -> sqlite3.Connection:
+def connect_rw(instance_dir: str | Path, *, auto_migrate: bool = True) -> sqlite3.Connection:
     path = db_path(instance_dir)
     if not path.is_file():
         raise StoreError(f"brain database not found at {path}; run `brill-brain init` first")
@@ -58,6 +59,26 @@ def connect_rw(instance_dir: str | Path) -> sqlite3.Connection:
     con.execute("PRAGMA secure_delete = ON")
     con.execute("PRAGMA busy_timeout = 5000")
     con.execute("PRAGMA journal_mode = WAL")
+    ver = schema_version(con)
+    if ver > SCHEMA_VERSION:
+        con.close()
+        raise StoreError(f"unsupported schema version {ver}; upgrade brill-brain")
+    if ver == 1:
+        if auto_migrate:
+            con.close()
+            try:
+                migrate_instance(instance_dir, backup=True)
+            except MigrationError as exc:
+                raise StoreError(str(exc)) from exc
+            con = sqlite3.connect(str(path), timeout=5.0)
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA foreign_keys = ON")
+            con.execute("PRAGMA secure_delete = ON")
+            con.execute("PRAGMA busy_timeout = 5000")
+            con.execute("PRAGMA journal_mode = WAL")
+        else:
+            con.close()
+            raise StoreError("ledger is schema v1; run `brill-brain migrate` to upgrade to v2")
     return con
 
 
@@ -232,7 +253,7 @@ def run_physical_vacuum_and_checkpoint(con: sqlite3.Connection) -> tuple[bool, s
             pass
 
 
-def connect_ro(instance_dir: str | Path) -> sqlite3.Connection:
+def connect_ro(instance_dir: str | Path, *, allow_v1: bool = False) -> sqlite3.Connection:
     path = db_path(instance_dir)
     if not path.is_file():
         raise StoreError(f"brain database not found at {path}; run `brill-brain init` first")
@@ -241,6 +262,13 @@ def connect_ro(instance_dir: str | Path) -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout = 5000")
     con.execute("PRAGMA query_only = ON")
+    ver = schema_version(con)
+    if ver > SCHEMA_VERSION:
+        con.close()
+        raise StoreError(f"unsupported schema version {ver}; upgrade brill-brain")
+    if ver == 1 and not allow_v1:
+        con.close()
+        raise StoreError("ledger is schema v1; run `brill-brain migrate` or a write command to upgrade to v2")
     return con
 
 
@@ -351,9 +379,10 @@ def init_instance(
     timezone_name: str | None = None,
     record_sessions: bool | None = None,
     antigravity_profiles: dict[str, str] | None = None,
+    scope: str = "shared",
     exist_ok: bool = False,
 ) -> dict:
-    """Create (or update opt-in flags on) a brill-brain instance with schema, starter projects, brain.toml, and ROUTER.md."""
+    """Create (or update opt-in flags on) a brill-brain v2 instance with schema, starter projects, brain.toml, ROUTER.md, and OVERVIEW.md."""
     root = Path(instance_dir).expanduser().resolve()
     brain_name = sanitize_name(name or root.name or default_ledger_name(principal))
     tz = (timezone_name or local_timezone()).strip() or "UTC"
@@ -375,6 +404,7 @@ def init_instance(
                 timezone=tz,
                 record_sessions=bool(record_sessions) if record_sessions is not None else False,
                 antigravity_profiles=antigravity_profiles,
+                scope=scope,
             ),
             encoding="utf-8",
         )
@@ -394,19 +424,31 @@ def init_instance(
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA journal_mode = WAL")
-        con.executescript(_load_schema_sql())
+        ver = schema_version(con)
+        if ver == 0:
+            con.executescript(_load_schema_sql())
+        elif ver == 1:
+            try:
+                migrate_v1_to_v2(con)
+            except MigrationError as exc:
+                raise StoreError(str(exc)) from exc
+        elif ver > SCHEMA_VERSION:
+            raise StoreError(f"unsupported schema version {ver}; upgrade brill-brain")
+
         now = utc_now()
-        for pid, title, desc in (
-            ("personal", "Personal", "Personal preferences, life admin and working style."),
-            ("work", "Work", "Work projects, colleagues, systems and employer context."),
-            ("general", "General", "Shared notes, actions and facts across spaces."),
-        ):
+        starter_projects = (
+            ("personal", "Personal", "Personal preferences, life admin and working style.", "personal"),
+            ("work", "Work", "Work projects, colleagues, systems and employer context.", "work"),
+            ("general", "General", "Shared notes, actions and facts across spaces.", "general"),
+        )
+        for pid, title, desc, proj_space in starter_projects:
+            eff_space = cfg.scope if cfg.scope in ("personal", "work") else proj_space
             con.execute(
                 """
-                INSERT OR IGNORE INTO projects (id, title, parent_id, status, description, created_at, updated_at)
-                VALUES (?, ?, NULL, 'active', ?, ?, ?)
+                INSERT OR IGNORE INTO projects (id, title, parent_id, status, description, created_at, updated_at, space)
+                VALUES (?, ?, NULL, 'active', ?, ?, ?, ?)
                 """,
-                (pid, title, desc, now, now),
+                (pid, title, desc, now, now, eff_space),
             )
             con.execute(
                 "DELETE FROM search_fts WHERE entity = 'project' AND ref_id = ?",
@@ -414,19 +456,27 @@ def init_instance(
             )
             con.execute(
                 """
-                INSERT INTO search_fts (entity, ref_id, project_id, kind, title, body)
-                VALUES ('project', ?, ?, 'project', ?, ?)
+                INSERT INTO search_fts (entity, ref_id, space, project_id, kind, title, body)
+                VALUES ('project', ?, ?, ?, 'project', ?, ?)
                 """,
-                (pid, pid, title, desc),
+                (pid, eff_space, pid, title, desc),
             )
         con.commit()
     finally:
         con.close()
     _chmod_private(db)
 
+    try:
+        from brill_brain.human_md import write_overview_md
+
+        write_overview_md(root)
+    except Exception:
+        pass
+
     return {
         "status": "existing" if already else "created",
         "name": cfg.name,
+        "scope": cfg.scope,
         "instance": str(root),
         "principal": cfg.principal,
         "timezone": cfg.timezone,
@@ -440,7 +490,7 @@ def verify_integrity(instance_dir: str | Path) -> dict:
     """Verify SQLite integrity, schema version, config readability, and write log chain."""
     root = Path(instance_dir).expanduser().resolve()
     cfg: BrainConfig = load_config(root)
-    con = connect_ro(root)
+    con = connect_ro(root, allow_v1=True)
     try:
         check = con.execute("PRAGMA integrity_check").fetchone()[0]
         schema_ver = int(con.execute("PRAGMA user_version").fetchone()[0])
@@ -451,6 +501,10 @@ def verify_integrity(instance_dir: str | Path) -> dict:
             "sources": int(con.execute("SELECT count(*) FROM sources WHERE redacted_at IS NULL").fetchone()[0]),
             "write_log": int(con.execute("SELECT count(*) FROM write_log").fetchone()[0]),
         }
+        if schema_ver >= 2:
+            counts["inbox"] = int(con.execute("SELECT count(*) FROM records WHERE status = 'inbox'").fetchone()[0])
+            counts["disputed"] = int(con.execute("SELECT count(*) FROM records WHERE status = 'disputed'").fetchone()[0])
+            counts["tombstones"] = int(con.execute("SELECT count(*) FROM content_tombstones").fetchone()[0])
         fts_ok = True
         try:
             con.execute("SELECT count(*) FROM search_fts").fetchone()
@@ -463,8 +517,10 @@ def verify_integrity(instance_dir: str | Path) -> dict:
         "ok": check == "ok" and schema_ver == SCHEMA_VERSION and fts_ok,
         "integrity_check": check,
         "schema_version": schema_ver,
+        "needs_migration": schema_ver == 1,
         "fts_ok": fts_ok,
         "name": cfg.name,
+        "scope": cfg.scope,
         "counts": counts,
         "pending_physical_scrub": pending_scrub,
     }

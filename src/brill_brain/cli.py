@@ -1,17 +1,19 @@
-"""Command-line interface for brill-brain."""
+"""Command-line interface for brill-brain v0.2."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import secrets
 import sys
 from pathlib import Path
 
-from brill_brain import __version__, doctor, ledger, mcp_server, search, setup_cmd
+from brill_brain import __version__, doctor, ledger, mcp_server, migrations, search, setup_cmd
 from brill_brain.config import ConfigError, default_ledger_name, resolve_instance, sanitize_name
 from brill_brain.connect import HARNESSES, ConnectError, connect_all
 from brill_brain.sessions.store import search_sessions, sessions_status, sync_sessions
-from brill_brain.store import StoreError, backup_instance, init_instance
+from brill_brain.store import StoreError, backup_instance, init_instance, utc_now
+from brill_brain.truth import MemoryEvent, TruthValidationError
 
 
 def _out(data, *, as_json: bool = False) -> None:
@@ -34,7 +36,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--name", help="Ledger name slug (default <first-name>-ledger or my-ledger).")
     sp.add_argument("--principal", default="", help="Owner full name.")
     sp.add_argument("--timezone", help="IANA timezone name (auto-detected if omitted).")
+    sp.add_argument("--scope", default="shared", choices=["personal", "work", "shared"], help="Vault trust boundary scope.")
     sp.add_argument("--import-sessions", action="store_true", help="Enable local past-session indexing.")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("migrate", help="Upgrade a schema v1 SQLite ledger atomically to schema v2.")
+    sp.add_argument("--instance")
+    sp.add_argument("--no-backup", action="store_true", help="Skip creating brain.sqlite3.v1.bak before migrating.")
     sp.add_argument("--json", action="store_true", dest="as_json")
 
     sp = sub.add_parser("setup", help="Consent-first setup: create ledger, optionally connect harnesses and verify.")
@@ -54,11 +62,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--key", help="Dotted fact key (for example app.region).")
     sp.add_argument("--value", help="Typed fact value.")
     sp.add_argument("--unit", default="", help="Optional unit for numeric facts.")
-    sp.add_argument("--kind", default="note", choices=["note", "preference", "decision", "checkpoint", "action", "fact"])
+    sp.add_argument(
+        "--kind",
+        default="note",
+        choices=["note", "preference", "decision", "checkpoint", "action", "fact", "constraint", "task", "hypothesis", "episode"],
+    )
     sp.add_argument("--project", default="general")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
+    sp.add_argument("--subject")
     sp.add_argument("--title")
     sp.add_argument("--source", dest="source_text", help="Optional exact source text or quote.")
     sp.add_argument("--confirmed", action="store_true", help="Mark as user-confirmed truth rather than agent observation.")
+    sp.add_argument("--expires-at", dest="expires_at")
+    sp.add_argument("--valid-from", dest="valid_from")
+    sp.add_argument("--standing", action="store_true")
+    sp.add_argument("--triggers", help="Comma-separated trigger tokens for standing constraints.")
     sp.add_argument("--author")
     sp.add_argument("--agent", default="assistant")
     sp.add_argument("--next", dest="next_step", default="")
@@ -69,23 +87,82 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--change-id", dest="change_id")
     sp.add_argument("--json", action="store_true", dest="as_json")
 
+    sp = sub.add_parser("note", help="Ingest a reconciled v2 MemoryEvent with commit barrier, quarantine, and conflict detection.")
+    sp.add_argument("text", help="Claim or event text.")
+    sp.add_argument("--instance")
+    sp.add_argument("--space", default="personal", choices=["personal", "work", "general"])
+    sp.add_argument(
+        "--kind",
+        default="fact",
+        choices=["note", "preference", "decision", "checkpoint", "action", "fact", "constraint", "task", "hypothesis", "episode", "correction", "chatter"],
+    )
+    sp.add_argument("--project", default="general")
+    sp.add_argument("--subject")
+    sp.add_argument("--id", dest="event_id")
+    sp.add_argument("--supersedes")
+    sp.add_argument("--overrides")
+    sp.add_argument("--expires-at", dest="expires_at")
+    sp.add_argument("--valid-from", dest="valid_from")
+    sp.add_argument("--epistemic", default="settled", choices=["settled", "tentative", "raw"])
+    sp.add_argument(
+        "--source-type",
+        dest="source_type",
+        default="user_direct",
+        choices=["user_direct", "tool_verified", "file_canonical", "assistant_inferred", "untrusted_external"],
+    )
+    sp.add_argument("--standing", action="store_true")
+    sp.add_argument("--triggers", help="Comma-separated trigger words.")
+    sp.add_argument("--tags", help="Comma-separated tags.")
+    sp.add_argument("--agent", default="assistant")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
     sp = sub.add_parser("correct", help="Supersede an existing fact or update an existing record cleanly.")
     sp.add_argument("target", help="Fact key or record id.")
     sp.add_argument("new_value", help="Replacement value or body.")
     sp.add_argument("--instance")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
+    sp.add_argument("--project")
     sp.add_argument("--reason", default="")
     sp.add_argument("--title")
     sp.add_argument("--confirmed", action="store_true")
+    sp.add_argument("--expires-at", dest="expires_at")
     sp.add_argument("--status")
     sp.add_argument("--next", dest="next_step")
     sp.add_argument("--agent", default="assistant")
     sp.add_argument("--json", action="store_true", dest="as_json")
 
-    sp = sub.add_parser("forget", help="Redact and tombstone a fact, record, or past session.")
-    sp.add_argument("target", help="Fact key, record id, or harness:session_id.")
+    sp = sub.add_parser("forget", help="Redact and tombstone a fact, record, topic, or past session.")
+    sp.add_argument("target", nargs="?", default=None, help="Fact key, record id, or harness:session_id.")
     sp.add_argument("--instance")
-    sp.add_argument("--reason", default="")
+    sp.add_argument("--topic", help="Bounded-token topic selector for scoped forget.")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
+    sp.add_argument("--project")
+    sp.add_argument("--all-in-space", action="store_true", dest="all_in_space")
+    sp.add_argument("--reason", default="user_forget")
     sp.add_argument("--agent", default="assistant")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("settle", help="Promote a non-expired inbox proposal to settled truth.")
+    sp.add_argument("record_id")
+    sp.add_argument("--instance")
+    sp.add_argument("--expires-at", dest="expires_at")
+    sp.add_argument("--actor", default="human")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("resolve", help="Resolve a mutually disputed pair of records.")
+    sp.add_argument("left_id")
+    sp.add_argument("right_id")
+    sp.add_argument("resolution", choices=["keep_left", "keep_right", "both_true", "delete_both"])
+    sp.add_argument("--instance")
+    sp.add_argument("--actor", default="human")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("retract", help="Retract a fact or record cleanly without resurrecting ancestors.")
+    sp.add_argument("target")
+    sp.add_argument("--instance")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
+    sp.add_argument("--reason", default="retracted")
+    sp.add_argument("--actor", default="human")
     sp.add_argument("--json", action="store_true", dest="as_json")
 
     sp = sub.add_parser("checkpoint", help="Record current project state and next step.")
@@ -100,22 +177,68 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--agent", default="assistant")
     sp.add_argument("--json", action="store_true", dest="as_json")
 
+    sp = sub.add_parser("recall", help="Gated, silence-by-default two-stage memory recall.")
+    sp.add_argument("query")
+    sp.add_argument("--instance")
+    sp.add_argument("--mode", default="explicit_recall", choices=["auto_turn", "explicit_recall"])
+    sp.add_argument("--scope", choices=["personal", "work", "both", "unbound"])
+    sp.add_argument("--project")
+    sp.add_argument("--as-of", dest="as_of")
+    sp.add_argument("--max-tokens", type=int, default=400, dest="max_tokens")
+    sp.add_argument("--max-items", type=int, default=None, dest="max_items")
+    sp.add_argument("--include-tentative", action="store_true", dest="include_tentative")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("preview", help="Side-effect-free 'what would load' debugger (no raw scores).")
+    sp.add_argument("query")
+    sp.add_argument("--instance")
+    sp.add_argument("--mode", default="explicit_recall", choices=["auto_turn", "explicit_recall"])
+    sp.add_argument("--scope", choices=["personal", "work", "both", "unbound"])
+    sp.add_argument("--project")
+    sp.add_argument("--as-of", dest="as_of")
+    sp.add_argument("--max-tokens", type=int, default=400, dest="max_tokens")
+    sp.add_argument("--max-items", type=int, default=None, dest="max_items")
+    sp.add_argument("--include-tentative", action="store_true", dest="include_tentative")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("overview", help="Render or regenerate the 1-screen read-only OVERVIEW.md.")
+    sp.add_argument("--instance")
+    sp.add_argument("--write", action="store_true", help="Atomically regenerate OVERVIEW.md on disk.")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("export-md", help="Export active memory to a version-checked Markdown edit file.")
+    sp.add_argument("--instance")
+    sp.add_argument("--out", help="Destination Markdown file path.")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
+    sp.add_argument("--include-inbox", action="store_true", dest="include_inbox", default=True)
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("edit-apply", help="Preview unified diff (default) or atomically commit an edited Markdown export (--yes).")
+    sp.add_argument("file", help="Edited Markdown export file.")
+    sp.add_argument("--instance")
+    sp.add_argument("--yes", action="store_true", help="Commit changes atomically to SQLite after version check.")
+    sp.add_argument("--plan-sha256", dest="plan_sha256")
+    sp.add_argument("--cleanup", action="store_true", help="Remove exported file after successful commit.")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
     for cname, chelp in (("toc", "Print deterministic Brain Table of Contents."), ("brief", "Print brain overview and TOC.")):
         sp = sub.add_parser(cname, help=chelp)
         sp.add_argument("--instance")
         sp.add_argument("--json", action="store_true", dest="as_json")
 
-    sp = sub.add_parser("search", help="Zero-model FTS5 search with synonym expansion.")
+    sp = sub.add_parser("search", help="Zero-model FTS5 diagnostic search with synonym expansion.")
     sp.add_argument("query")
     sp.add_argument("--instance")
     sp.add_argument("--entities", help="Comma-separated: fact,record,project,source,session")
     sp.add_argument("--project")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
     sp.add_argument("--limit", type=int, default=8)
     sp.add_argument("--json", action="store_true", dest="as_json")
 
     sp = sub.add_parser("fact-get", help="Fetch one fact (detailed) or prefix.* (compact by default).")
     sp.add_argument("key")
     sp.add_argument("--instance")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
     sp.add_argument("--detail", action="store_true")
     sp.add_argument("--limit", type=int, default=100)
     sp.add_argument("--history-limit", type=int, default=20, dest="history_limit")
@@ -124,6 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("query", help="Structured filter query over record, fact, project, or write_log.")
     sp.add_argument("entity", choices=["record", "fact", "project", "write_log"])
     sp.add_argument("--instance")
+    sp.add_argument("--space")
     sp.add_argument("--project", dest="project_id")
     sp.add_argument("--kind")
     sp.add_argument("--status")
@@ -136,6 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("entity", choices=["fact", "record", "project", "source", "session"])
     sp.add_argument("id")
     sp.add_argument("--instance")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
     sp.add_argument("--json", action="store_true", dest="as_json")
 
     sp = sub.add_parser("sessions", help="Manage cross-harness session archive.")
@@ -206,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
                 principal=ns.principal,
                 timezone_name=ns.timezone,
                 record_sessions=ns.import_sessions,
+                scope=ns.scope,
             )
             _out(res, as_json=True)
             return 0
@@ -227,7 +353,13 @@ def main(argv: list[str] | None = None) -> int:
 
         inst = resolve_instance(getattr(ns, "instance", None))
 
+        if ns.cmd == "migrate":
+            res = migrations.migrate_instance(inst, backup=not ns.no_backup)
+            _out(res, as_json=True)
+            return 0
+
         if ns.cmd == "remember":
+            trigs = tuple(t.strip() for t in (ns.triggers or "").split(",") if t.strip())
             res = ledger.remember(
                 inst,
                 ns.text,
@@ -236,9 +368,15 @@ def main(argv: list[str] | None = None) -> int:
                 unit=ns.unit,
                 kind=ns.kind,
                 project=ns.project,
+                space=ns.space,
+                subject=ns.subject,
                 title=ns.title,
                 source_text=ns.source_text,
                 confirmed=ns.confirmed,
+                expires_at=ns.expires_at,
+                valid_from=ns.valid_from,
+                standing=ns.standing,
+                triggers=trigs,
                 author=ns.author,
                 agent=ns.agent,
                 record_id=ns.record_id,
@@ -251,14 +389,43 @@ def main(argv: list[str] | None = None) -> int:
             _out(res, as_json=True)
             return 0
 
+        if ns.cmd == "note":
+            trigs = tuple(t.strip() for t in (ns.triggers or "").split(",") if t.strip())
+            tags = tuple(t.strip() for t in (ns.tags or "").split(",") if t.strip())
+            ev = MemoryEvent(
+                event_id=ns.event_id or f"rec-note-{secrets.token_hex(6)}",
+                timestamp=utc_now(),
+                space=ns.space,
+                kind=ns.kind,
+                content=ns.text,
+                project=ns.project,
+                subject=ns.subject,
+                harness=ns.agent,
+                supersedes=ns.supersedes,
+                overrides=ns.overrides,
+                expires_at=ns.expires_at,
+                valid_from=ns.valid_from,
+                tags=tags,
+                epistemic=ns.epistemic,
+                source_type=ns.source_type,
+                standing=ns.standing,
+                triggers=trigs,
+            )
+            res = ledger.note(inst, ev)
+            _out(res, as_json=True)
+            return 0
+
         if ns.cmd == "correct":
             res = ledger.correct(
                 inst,
                 ns.target,
                 ns.new_value,
+                space=ns.space,
+                project=ns.project,
                 reason=ns.reason,
                 title=ns.title,
                 confirmed=ns.confirmed,
+                expires_at=ns.expires_at,
                 agent=ns.agent,
                 status=ns.status,
                 next_step=ns.next_step,
@@ -267,7 +434,35 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "forget":
-            res = ledger.forget(inst, ns.target, reason=ns.reason, agent=ns.agent)
+            if ns.topic is not None or ns.all_in_space:
+                res = ledger.forget_scoped(
+                    inst,
+                    target_id=ns.target,
+                    topic=ns.topic,
+                    space=ns.space,
+                    forget_all_in_space=ns.all_in_space,
+                    reason=ns.reason,
+                    actor=ns.agent,
+                )
+            else:
+                if not ns.target:
+                    raise ledger.LedgerError("provide a target id/key or pass --topic / --all-in-space")
+                res = ledger.forget(inst, ns.target, space=ns.space, project=ns.project, reason=ns.reason, agent=ns.agent)
+            _out(res, as_json=True)
+            return 0
+
+        if ns.cmd == "settle":
+            res = ledger.settle_inbox(inst, ns.record_id, expires_at=ns.expires_at, actor=ns.actor)
+            _out(res, as_json=True)
+            return 0
+
+        if ns.cmd == "resolve":
+            res = ledger.resolve_conflict(inst, ns.left_id, ns.right_id, ns.resolution, actor=ns.actor)
+            _out(res, as_json=True)
+            return 0
+
+        if ns.cmd == "retract":
+            res = ledger.retract(inst, ns.target, space=ns.space, reason=ns.reason, actor=ns.actor)
             _out(res, as_json=True)
             return 0
 
@@ -286,6 +481,85 @@ def main(argv: list[str] | None = None) -> int:
             _out(res, as_json=True)
             return 0
 
+        if ns.cmd == "recall":
+            res = search.recall(
+                inst,
+                ns.query,
+                mode=ns.mode,
+                scope=ns.scope,
+                project=ns.project,
+                as_of=ns.as_of,
+                max_tokens=ns.max_tokens,
+                max_items=ns.max_items,
+                include_tentative=ns.include_tentative,
+            )
+            _out(res if ns.as_json else (res["injected_text"] or "Nothing loaded.\n"), as_json=ns.as_json)
+            return 0
+
+        if ns.cmd == "preview":
+            from brill_brain.preview import preview_text
+
+            res = search.preview(
+                inst,
+                ns.query,
+                mode=ns.mode,
+                scope=ns.scope,
+                project=ns.project,
+                as_of=ns.as_of,
+                max_tokens=ns.max_tokens,
+                max_items=ns.max_items,
+                include_tentative=ns.include_tentative,
+            )
+            _out(res if ns.as_json else preview_text(res), as_json=ns.as_json)
+            return 0
+
+        if ns.cmd == "overview":
+            from brill_brain import human_md
+
+            if ns.write:
+                path = human_md.write_overview_md(inst)
+                _out({"status": "written", "path": str(path)}, as_json=True)
+            else:
+                text = human_md.render_overview_md(inst)
+                _out({"overview": text} if ns.as_json else text, as_json=ns.as_json)
+            return 0
+
+        if ns.cmd == "export-md":
+            from brill_brain import human_md
+
+            res = human_md.export_markdown(inst, ns.out, space=ns.space, include_inbox=ns.include_inbox)
+            _out(res, as_json=True)
+            return 0
+
+        if ns.cmd == "edit-apply":
+            from brill_brain import human_md
+
+            if ns.yes:
+                res = human_md.commit_edit_apply(
+                    inst,
+                    ns.file,
+                    plan_sha256=ns.plan_sha256,
+                    cleanup_file=ns.cleanup,
+                )
+                _out(res, as_json=True)
+            else:
+                plan = human_md.plan_edit_apply(inst, ns.file)
+                payload = {
+                    "applied": False,
+                    "instance": plan.instance,
+                    "export_seq": plan.export_seq,
+                    "live_seq": plan.live_seq,
+                    "plan_sha256": plan.plan_sha256,
+                    "creates": len(plan.creates),
+                    "updates": len(plan.updates),
+                    "retracts": len(plan.retracts),
+                    "forgets": len(plan.forgets),
+                    "unchanged": plan.unchanged_count,
+                    "unified_diff": plan.unified_diff,
+                }
+                _out(payload if ns.as_json else (plan.unified_diff or "No changes.\n"), as_json=ns.as_json)
+            return 0
+
         if ns.cmd == "toc":
             toc = search.build_toc(inst)
             _out({"toc": toc, "bytes": len(toc.encode("utf-8"))} if ns.as_json else toc, as_json=ns.as_json)
@@ -298,17 +572,25 @@ def main(argv: list[str] | None = None) -> int:
 
         if ns.cmd == "search":
             ents = [e.strip() for e in ns.entities.split(",") if e.strip()] if ns.entities else None
-            res = search.search(inst, ns.query, entities=ents, project=ns.project, limit=ns.limit)
+            res = search.search(inst, ns.query, entities=ents, project=ns.project, space=ns.space, limit=ns.limit)
             _out(res, as_json=True)
             return 0
 
         if ns.cmd == "fact-get":
-            res = search.fact_get(inst, ns.key, detail=ns.detail, limit=ns.limit, history_limit=ns.history_limit)
+            res = search.fact_get(
+                inst,
+                ns.key,
+                space=ns.space,
+                detail=ns.detail,
+                limit=ns.limit,
+                history_limit=ns.history_limit,
+            )
             _out(res, as_json=True)
             return 0
 
         if ns.cmd == "query":
             flt = {k: v for k, v in (
+                ("space", ns.space),
                 ("project_id", ns.project_id),
                 ("kind", ns.kind),
                 ("status", ns.status),
@@ -320,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "get":
-            res = search.get_item(inst, ns.entity, ns.id)
+            res = search.get_item(inst, ns.entity, ns.id, space=ns.space)
             _out(res, as_json=True)
             return 0 if res.get("found") else 1
 
@@ -332,7 +614,6 @@ def main(argv: list[str] | None = None) -> int:
             elif ns.sessions_cmd == "search":
                 res = {"query": ns.query, "sessions": search_sessions(inst, ns.query, limit=ns.limit)}
             else:
-                # Route session deletion through ledger.forget so redactions + audit receipts stay consistent!
                 res = ledger.forget(inst, ns.session_id, reason=ns.reason, agent=ns.agent)
             _out(res, as_json=True)
             return 0
@@ -353,9 +634,14 @@ def main(argv: list[str] | None = None) -> int:
             _out(res, as_json=True)
             return 0
 
-    except (ConfigError, StoreError, ledger.LedgerError, ConnectError, ValueError) as exc:
+    except (ConfigError, StoreError, ledger.LedgerError, migrations.MigrationError, ConnectError, TruthValidationError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
+    except Exception as exc:
+        if type(exc).__name__ == "EditConflictError":
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            return 1
+        raise
     return 0
 
 

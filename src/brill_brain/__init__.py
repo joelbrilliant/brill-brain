@@ -1,4 +1,4 @@
-"""brill-brain: zero-model local SQLite memory ledger and cross-harness session archive."""
+"""brill-brain: a zero-model, local SQLite memory ledger and cross-harness session archive."""
 
-__version__ = "0.1.1"
-SCHEMA_VERSION = 1
+__version__ = "0.2.0"
+SCHEMA_VERSION = 2
