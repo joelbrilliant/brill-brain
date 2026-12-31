@@ -3731,6 +3731,38 @@ def _trim_head_safely(text: str, max_bytes: int) -> str:
     return cleaned or cut
 
 
+_LIST_SEP_RE = re.compile(r"^\s+(?:[-*•]|\d+[.)])\s+$")
+
+
+def _extract_complete_units(body_flat: str) -> list[tuple[str, str]]:
+    """Split flattened text into complete (unit_text, head_anchor) pairs without severing list headers."""
+    parts = re.split(r"(\s+[-*•]\s+|\s+\d+[.)]\s+|(?<=[.!?])\s+)", body_flat)
+    units: list[tuple[str, str]] = []
+    active_header = ""
+    prev_sep = ""
+    for i in range(0, len(parts), 2):
+        chunk = parts[i].strip()
+        next_sep = parts[i + 1] if (i + 1) < len(parts) else ""
+        if not chunk:
+            prev_sep = next_sep
+            continue
+        is_list_item = bool(prev_sep and _LIST_SEP_RE.match(prev_sep))
+        next_is_list = bool(next_sep and _LIST_SEP_RE.match(next_sep))
+        if is_list_item and active_header:
+            sep_tok = prev_sep.strip()
+            units.append((f"{active_header} {sep_tok} {chunk}", active_header))
+            if not next_is_list:
+                active_header = ""
+        else:
+            if next_is_list and (chunk.endswith(":") or not chunk[-1] in ".!?"):
+                active_header = chunk
+            else:
+                active_header = ""
+            units.append((chunk, chunk))
+        prev_sep = next_sep
+    return units
+
+
 def _compact_verbose_record_line(
     line: str,
     cand: CandidateItem,
@@ -3759,13 +3791,16 @@ def _compact_verbose_record_line(
 
     head_cut = _trim_head_safely(body_flat, body_budget_bytes)
     best_extra = ""
-    # Split the COMPLETE body into sentences first so a sentence-initial negation ("Never ...") is never sliced off!
+    best_anchor = ""
+    # Split the COMPLETE body into header-preserving sentence/list units so negation is never sliced off!
     is_rule = bool(cand.standing or cand.kind == "constraint")
-    all_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\s+-\s+", body_flat) if s.strip()]
-    if (query_terms or is_rule) and len(all_sents) > 1:
+    all_units = _extract_complete_units(body_flat)
+    if (query_terms or is_rule) and len(all_units) > 1:
         best_rank: tuple[int, int, int] = (0, 0, 0)
-        for s_clean in all_sents[:40]:
-            if len(s_clean) < 10 or len(s_clean) > 320:
+        for s_clean, s_anchor in all_units[:48]:
+            if len(s_clean) < 10:
+                continue
+            if not is_rule and len(s_clean.encode("utf-8")) > body_budget_bytes:
                 continue
             if s_clean in head_cut:
                 continue
@@ -3774,14 +3809,16 @@ def _compact_verbose_record_line(
             has_prohib = 1 if (is_rule and _PROHIBITION_CUE_RE.search(s_clean)) else 0
             if hits == 0 and not has_prohib:
                 continue
-            rank = (hits, has_prohib, 1 if len(s_clean) <= 180 else 0)
+            fits_intact = 1 if len(s_clean.encode("utf-8")) <= body_budget_bytes else 0
+            rank = (hits, has_prohib, fits_intact)
             if rank > best_rank:
                 best_rank = rank
                 best_extra = s_clean
+                best_anchor = s_anchor
 
     if best_extra:
         extra_bytes = len(best_extra.encode("utf-8"))
-        pos = body_flat.find(best_extra)
+        pos = body_flat.find(best_anchor) if best_anchor else body_flat.find(best_extra)
         head_src = body_flat[:pos].rstrip() if pos > 0 else ""
         if extra_bytes + 12 <= body_budget_bytes and head_src:
             head_limit = body_budget_bytes - extra_bytes - 8

@@ -573,5 +573,99 @@ def test_standing_compaction_never_reverses_prohibition_or_displaces_intact_rule
     assert r_both["tokens_injected"] <= 100
     assert "Never attach raw penetration test findings" in r_both["injected_text"]
 
+    # 5. Chad Pass 2 P1 #1: Markdown bullets under a governing negation ('Do not:\n- Send payroll...') stay glued!
+    d_md = tmp_path / "vault-md-neg"
+    store.init_instance(d_md, name="md-neg", scope="work")
+    ledger.remember(
+        d_md,
+        title="Payroll list rule",
+        text=("Log all events. " * 24) + "Do not:\n- Share passwords.\n- Send payroll records to outside partners.",
+        kind="constraint",
+        project="work",
+        space="work",
+        standing=True,
+        triggers=("payroll",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-md-neg",
+    )
+    r_md = search.recall(d_md, "Can I send payroll?", scope="work", mode="auto_turn")
+    assert r_md["abstained"] is False
+    assert r_md["tokens_injected"] <= 100
+    assert "Do not:" in r_md["injected_text"]
+    assert "Send payroll records" in r_md["injected_text"]
+    assert "... Send payroll records" not in r_md["injected_text"]
+
+    # 6. Chad Pass 2 P1 #2: Long prohibition sentence (348 chars = 88 tokens) fits intact instead of returning filler!
+    d_long = tmp_path / "vault-long-prohib"
+    store.init_instance(d_long, name="long-prohib", scope="work")
+    long_prohib = (
+        "Never send raw payroll ledger exports, employee compensation spreadsheets, bank routing tables, "
+        "tax withholding schedules, superannuation transfer files, bonus approval memos, or unredacted "
+        "contractor invoices to external partners, auditors, or third-party vendors without signed "
+        "written approval from both finance leadership and security operations."
+    )
+    assert len(long_prohib) > 330 and estimate_tokens(f"- {long_prohib}") <= 95
+    ledger.remember(
+        d_long,
+        title="Extended payroll ban",
+        text=("Log all routine operational events carefully. " * 14) + long_prohib,
+        kind="constraint",
+        project="work",
+        space="work",
+        standing=True,
+        triggers=("payroll",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-long-prohib",
+    )
+    r_long = search.recall(d_long, "Can I send payroll?", scope="work", mode="auto_turn")
+    assert r_long["abstained"] is False
+    assert r_long["tokens_injected"] <= 100
+    assert "Never send raw payroll ledger exports" in r_long["injected_text"]
+    assert "security operations." in r_long["injected_text"]
+
+    # 7. Chad Pass 2 P2 #3: VaultRouter(scope="both") receipts record compacted rendered-line tokens, not raw text!
+    router2 = VaultRouter(tmp_path / "ws-receipts")
+    w2 = router2.vault_dir("work", create=True)
+    p2 = router2.vault_dir("personal", create=True)
+    ledger.remember(
+        w2,
+        title="Work verbose rule",
+        text=("Work operational filler line. " * 18) + "Never transmit payroll bundles externally.",
+        kind="constraint",
+        project="work",
+        space="work",
+        standing=True,
+        triggers=("payroll",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-w-rec",
+    )
+    ledger.remember(
+        p2,
+        title="Personal verbose rule",
+        text=("Personal archival filler line. " * 18) + "Never share personal payroll slips online.",
+        kind="constraint",
+        project="personal",
+        space="personal",
+        standing=True,
+        triggers=("payroll",),
+        confirmed=True,
+        source_type="user_direct",
+        record_id="rec-p-rec",
+    )
+    r_rec = router2.recall("Can I share payroll?", scope="both", mode="auto_turn", persist_receipt=True)
+    assert r_rec["abstained"] is False
+    assert r_rec["tokens_injected"] <= 100
+    for sc, vd in (("work", w2), ("personal", p2)):
+        sc_lines = [it["line"] for it in r_rec["items"] if it["scope"] == sc]
+        expected_toks = estimate_tokens("\n".join(sc_lines))
+        with store.connect_ro(vd) as con:
+            row = con.execute("SELECT tokens_injected FROM recall_receipts ORDER BY rowid DESC LIMIT 1").fetchone()
+            assert row is not None
+            assert int(row[0]) == expected_toks
+
+
 
 

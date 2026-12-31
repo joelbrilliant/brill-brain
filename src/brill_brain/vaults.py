@@ -317,7 +317,9 @@ class VaultRouter:
             for sc in ("personal", "work"):
                 sc_items = [it for it in packed.items if it.get("scope") == sc]
                 if sc_items and self._vault_exists(sc):
-                    sc_toks = sum(truth.estimate_tokens(f"- [{sc}] {it['text']}") for it in sc_items)
+                    sc_toks = truth.estimate_tokens(
+                        "\n".join(str(it.get("line") or f"- [{sc}] {it['text']}") for it in sc_items)
+                    )
                     self._record_receipt(sc, mode=mode, harness=harness, items=sc_items, tokens=sc_toks)
 
         return {
