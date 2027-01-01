@@ -365,6 +365,45 @@ class PotionEmbedder:
         self._adapter_cache: dict[str, tuple[int, int, Any]] = {}
         self._cache_epoch = 0
 
+    def _adapter_workspace_valid(self, vault_dir: Path) -> bool:
+        """Verify `potion_adapter.npy` still matches the vault's live workspace boundary configuration."""
+        try:
+            from brill_brain.config import load_config
+
+            cfg = load_config(vault_dir)
+            cur_sig = json.dumps(
+                {
+                    "scope": str(getattr(cfg, "scope", "shared") or "shared"),
+                    "include": list(cfg.sessions.include_cwd_prefixes or ()),
+                    "exclude": list(cfg.sessions.exclude_cwd_prefixes or ()),
+                },
+                sort_keys=True,
+            )
+            has_ws_rules = bool(cfg.sessions.include_cwd_prefixes or cfg.sessions.exclude_cwd_prefixes)
+        except Exception:
+            return False
+        sess_db = vault_dir / "sessions.sqlite3"
+        stored_sig: str | None = None
+        if sess_db.is_file() and not sess_db.is_symlink():
+            import sqlite3
+
+            try:
+                con = sqlite3.connect(f"{sess_db.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+                try:
+                    row = con.execute(
+                        "SELECT value FROM maintenance_state WHERE key = 'potion_adapter_ws_sig'"
+                    ).fetchone()
+                    if row is not None:
+                        stored_sig = str(row[0] or "")
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                return False
+        if stored_sig is not None:
+            return stored_sig == cur_sig
+        # Manually written adapter without stored workspace signature: fail closed if workspace exclusions exist.
+        return not has_ws_rules
+
     def _load_vault_adapter(self, vault_key: str) -> Any | None:
         """Load optional vault-local `potion_adapter.npy` strictly for this vault (never cross-vault)."""
         if not vault_key or not vault_key.startswith("sessions:"):
@@ -373,7 +412,10 @@ class PotionEmbedder:
         if not vault_dir_raw:
             return None
         adapter_cache = getattr(self, "_adapter_cache", None)
-        adapter_file = Path(vault_dir_raw) / "potion_adapter.npy"
+        vault_dir = Path(vault_dir_raw)
+        adapter_file = vault_dir / "potion_adapter.npy"
+        toml_file = vault_dir / "brain.toml"
+        sess_db = vault_dir / "sessions.sqlite3"
         try:
             if adapter_file.is_symlink() or not adapter_file.is_file():
                 if adapter_cache is not None:
@@ -381,14 +423,25 @@ class PotionEmbedder:
                         adapter_cache.pop(vault_dir_raw, None)
                 return None
             st = adapter_file.stat()
+            if toml_file.is_symlink() or sess_db.is_symlink():
+                return None
+            toml_digest = hashlib.sha256(toml_file.read_bytes()).hexdigest() if toml_file.is_file() else ""
+            sst = sess_db.stat() if sess_db.is_file() else None
+            sess_sig = (sst.st_dev, sst.st_ino, sst.st_mtime_ns, sst.st_size) if sst is not None else (-1, -1, -1, -1)
         except OSError:
             return None
+        cache_key_meta = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, toml_digest, sess_sig)
         cached = None
         if adapter_cache is not None:
             with self._lock:
                 cached = adapter_cache.get(vault_dir_raw)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return cached[2]
+        if cached is not None and cached[0] == cache_key_meta:
+            return cached[1]
+        if not self._adapter_workspace_valid(vault_dir):
+            if adapter_cache is not None:
+                with self._lock:
+                    adapter_cache.pop(vault_dir_raw, None)
+            return None
         np = self._np
         try:
             mat = np.load(str(adapter_file), allow_pickle=False)
@@ -408,7 +461,7 @@ class PotionEmbedder:
             with self._lock:
                 if len(adapter_cache) >= 32:
                     adapter_cache.clear()
-                adapter_cache[vault_dir_raw] = (st.st_mtime_ns, st.st_size, mat_f32)
+                adapter_cache[vault_dir_raw] = (cache_key_meta, mat_f32)
         return mat_f32
 
     def _encode_one(self, text: str) -> Any:

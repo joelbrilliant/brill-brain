@@ -2698,8 +2698,15 @@ def _ledger_session_guards(
                     tc = int(er["token_count"])
                     hm = str(er["phrase_hmac"] or "")
                     if tc >= 1 and hm:
-                        eff_k = -tc if hm.startswith("sub:") else tc
-                        eff_hm = hm[4:] if hm.startswith("sub:") else hm
+                        if hm.startswith("exact:"):
+                            eff_k = 0
+                            eff_hm = hm[6:]
+                        elif hm.startswith("sub:"):
+                            eff_k = -tc
+                            eff_hm = hm[4:]
+                        else:
+                            eff_k = tc
+                            eff_hm = hm
                         if sfk:
                             hmacs_by_session.setdefault(sfk, {}).setdefault(eff_k, set()).add(eff_hm)
                         else:
@@ -3149,6 +3156,7 @@ def _scrub_feedback_rows_in_tx(
         return False
     purged_sid_set = {str(s) for s in purged_sids if s}
     clean_texts = [str(t) for t in purged_texts if t and not truth.is_trivial_scalar_value(str(t))]
+    exact_norms = {" ".join(str(t).strip().lower().split()) for t in purged_texts if str(t or "").strip()}
     fb_matchers = _compile_canary_matchers(clean_texts) if clean_texts else []
     fb_tok_seqs = _compile_canary_phrase_tokens(clean_texts) if clean_texts else []
     fb_global_hm = (
@@ -3156,7 +3164,7 @@ def _scrub_feedback_rows_in_tx(
         if hmac_key is not None
         else {}
     )
-    if not (purged_sid_set or fb_matchers or fb_tok_seqs or fb_global_hm or (hmac_key is not None and hmacs_by_session)):
+    if not (purged_sid_set or exact_norms or fb_matchers or fb_tok_seqs or fb_global_hm or (hmac_key is not None and hmacs_by_session)):
         return False
     deleted_any = False
     for fb_row in con.execute("SELECT id, session_fk, query_text FROM session_feedback").fetchall():
@@ -3165,8 +3173,10 @@ def _scrub_feedback_rows_in_tx(
         fb_q = str(fb_row["query_text"] or "")
         hit = fb_sid in purged_sid_set
         if not hit and fb_q:
+            fb_q_norm = " ".join(fb_q.strip().lower().split())
             if (
-                (fb_matchers and any(rx.search(fb_q) for rx in fb_matchers))
+                (exact_norms and fb_q_norm in exact_norms)
+                or (fb_matchers and any(rx.search(fb_q) for rx in fb_matchers))
                 or (fb_tok_seqs and _text_matches_canary_tokens(fb_q, fb_tok_seqs))
                 or (fb_global_hm and _text_hits_erased_phrase(fb_q, hmac_key, fb_global_hm))
             ):
@@ -3386,6 +3396,11 @@ def _matched_erased_phrase_hmacs(
     for k, target_set in hmacs_by_len.items():
         if not target_set:
             continue
+        if k == 0:
+            ch = compute_content_hmac(hmac_key, raw_str)
+            if ch and ch in target_set:
+                hits.add(ch)
+            continue
         if k < 0:
             neg_items.append((-k, target_set))
             continue
@@ -3422,6 +3437,11 @@ def _text_hits_erased_phrase(
     neg_items: list[tuple[int, set[str]]] = []
     for k, target_set in hmacs_by_len.items():
         if not target_set:
+            continue
+        if k == 0:
+            ch = compute_content_hmac(hmac_key, raw_str)
+            if ch and ch in target_set:
+                return True
             continue
         if k < 0:
             neg_items.append((-k, target_set))
@@ -5291,19 +5311,22 @@ def forget_session(
             if mr_f["content"]:
                 scrubbed_texts.append(str(mr_f["content"]))
         fb_canaries = [t for t in (*scrubbed_texts, *extra_canaries) if t and not truth.is_trivial_scalar_value(t)]
+        fb_exact_norms = {" ".join(str(t).strip().lower().split()) for t in (*scrubbed_texts, *extra_canaries) if str(t or "").strip()}
         fb_matchers = _compile_canary_matchers(fb_canaries)
         fb_tok_seqs = _compile_canary_phrase_tokens(fb_canaries)
         has_fb_hmacs = bool(hmac_key is not None and target_hmacs)
 
         con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
         con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (sid,))
-        if fb_matchers or fb_tok_seqs or has_fb_hmacs:
+        if fb_exact_norms or fb_matchers or fb_tok_seqs or has_fb_hmacs:
             for fb_row in con.execute("SELECT id, query_text FROM session_feedback").fetchall():
                 fb_q = str(fb_row["query_text"] or "")
                 if not fb_q:
                     continue
+                fb_q_norm = " ".join(fb_q.strip().lower().split())
                 if (
-                    (fb_matchers and any(rx.search(fb_q) for rx in fb_matchers))
+                    (fb_exact_norms and fb_q_norm in fb_exact_norms)
+                    or (fb_matchers and any(rx.search(fb_q) for rx in fb_matchers))
                     or (fb_tok_seqs and _text_matches_canary_tokens(fb_q, fb_tok_seqs))
                     or (has_fb_hmacs and _text_hits_erased_phrase(fb_q, hmac_key, target_hmacs or {}))
                 ):
@@ -6381,6 +6404,7 @@ def scrub_sessions_for_forget(
                 feedback_scrubbed = True
         else:
             fb_scrub_cands = [t for t in scrubbed_texts if t and not truth.is_trivial_scalar_value(t)]
+            fb_exact_norms = {" ".join(str(t).strip().lower().split()) for t in (*scrubbed_texts, *canary_values) if str(t or "").strip()}
             fb_scrub_matchers = _compile_canary_matchers(fb_scrub_cands)
             fb_scrub_tok_seqs = _compile_canary_phrase_tokens(fb_scrub_cands)
             for fb_row in con.execute("SELECT id, session_fk, query_text FROM session_feedback").fetchall():
@@ -6389,8 +6413,10 @@ def scrub_sessions_for_forget(
                 fb_q = str(fb_row["query_text"] or "")
                 hit_fb = fb_sid in touched_sessions
                 if not hit_fb and fb_q:
+                    fb_q_norm = " ".join(fb_q.strip().lower().split())
                     if (
-                        (matchers and any(rx.search(fb_q) for rx in matchers))
+                        (fb_exact_norms and fb_q_norm in fb_exact_norms)
+                        or (matchers and any(rx.search(fb_q) for rx in matchers))
                         or (canary_tok_seqs and _text_matches_canary_tokens(fb_q, canary_tok_seqs))
                         or (fb_scrub_matchers and any(rx.search(fb_q) for rx in fb_scrub_matchers))
                         or (fb_scrub_tok_seqs and _text_matches_canary_tokens(fb_q, fb_scrub_tok_seqs))
@@ -6556,8 +6582,15 @@ def _check_ledger_lifecycle_suppression(
                     tc = int(er["token_count"])
                     hm = str(er["phrase_hmac"] or "")
                     if tc >= 1 and hm:
-                        eff_k = -tc if hm.startswith("sub:") else tc
-                        eff_hm = hm[4:] if hm.startswith("sub:") else hm
+                        if hm.startswith("exact:"):
+                            eff_k = 0
+                            eff_hm = hm[6:]
+                        elif hm.startswith("sub:"):
+                            eff_k = -tc
+                            eff_hm = hm[4:]
+                        else:
+                            eff_k = tc
+                            eff_hm = hm
                         if sfk:
                             hmacs_by_session.setdefault(sfk, {}).setdefault(eff_k, set()).add(eff_hm)
                         else:

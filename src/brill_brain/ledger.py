@@ -1687,7 +1687,7 @@ def _finalize_forget_everywhere(
         rcon = connect_rw(root)
         try:
             matching_phrase_vals = _filter_erasure_canaries([*raw_canaries, *extra_scrubbed_matching]) if mode == "matching" else []
-            feedback_phrase_vals = _filter_erasure_canaries([*raw_canaries, *extra_scrubbed_all])
+            feedback_phrase_vals = [str(v).strip() for v in (*raw_canaries, *extra_scrubbed_all) if str(v or "").strip()]
             linked_echo_by_sid: dict[str, list[str]] = {}
             if mode == "linked" and sessions_scrub_ok and linked_refs:
                 from brill_brain.sessions.store import session_has_surviving_match
@@ -5071,7 +5071,7 @@ def forget(
                 record_erased_phrase_tombstones_in_tx(
                     con,
                     space=sess_space,
-                    values=_filter_erasure_canaries([*sess_canaries, *cascaded_canaries]),
+                    values=[str(v).strip() for v in (*sess_canaries, *cascaded_canaries) if str(v or "").strip()],
                     now=now,
                     include_plain_single_words=True,
                     session_fk="__feedback__",
@@ -5152,7 +5152,7 @@ def forget(
                             record_erased_phrase_tombstones_in_tx(
                                 ucon,
                                 space=sess_space,
-                                values=_filter_erasure_canaries(sess_canaries),
+                                values=[str(v).strip() for v in sess_canaries if str(v or "").strip()],
                                 now=now,
                                 include_plain_single_words=True,
                                 session_fk="__feedback__",
@@ -5191,7 +5191,7 @@ def forget(
                         record_erased_phrase_tombstones_in_tx(
                             fb_tcon,
                             space=sess_space,
-                            values=_filter_erasure_canaries(fres.get("scrubbed_texts") or ()),
+                            values=[str(v).strip() for v in (fres.get("scrubbed_texts") or ()) if str(v or "").strip()],
                             now=now,
                             include_plain_single_words=True,
                             session_fk="__feedback__",

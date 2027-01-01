@@ -46,6 +46,7 @@ from brill_brain.sessions.store import (
 )
 from brill_brain.store import (
     StoreError,
+    connect_ro as connect_ledger_ro,
     connect_rw as connect_ledger_rw,
     db_path as ledger_db_path,
     reject_vault_symlinks,
@@ -53,7 +54,34 @@ from brill_brain.store import (
 )
 
 ADAPTER_FILENAME = "potion_adapter.npy"
+ADAPTER_WS_SIG_KEY = "potion_adapter_ws_sig"
 MAX_FEEDBACK_QUERY_CHARS = 2000
+
+
+def _workspace_policy_json(root: Path) -> str:
+    """Canonical JSON fingerprint of the vault's workspace boundary policy."""
+    cfg = load_config(root)
+    return json.dumps(
+        {
+            "scope": str(getattr(cfg, "scope", "shared") or "shared"),
+            "include": list(cfg.sessions.include_cwd_prefixes or ()),
+            "exclude": list(cfg.sessions.exclude_cwd_prefixes or ()),
+        },
+        sort_keys=True,
+    )
+
+
+def _fresh_vault_erase_epoch(root: Path) -> tuple[Any, ...]:
+    """Read `_vault_erase_epoch` via fresh on-disk file handles (detects late file/inode swaps)."""
+    l_ro = connect_ledger_ro(root) if ledger_db_path(root).is_file() else None
+    s_ro = _connect_ro(root)
+    try:
+        return _vault_erase_epoch(root, l_ro, s_ro)
+    finally:
+        if s_ro is not None:
+            s_ro.close()
+        if l_ro is not None:
+            l_ro.close()
 
 
 def adapter_path(instance_dir: str | Path) -> Path:
@@ -570,8 +598,9 @@ def train_vault_potion_adapter(
     W = W.astype(np.float32)
     train_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-    # Phase 3: Re-verify erasure epoch + pending scrubs + symlink check under exclusive ledger + session locks
-    # BEFORE writing or publishing `potion_adapter.npy`. Any concurrent forget/exclusion aborts cleanly with zero stale bytes.
+    # Phase 3: Re-verify erasure epoch + pending scrubs + fresh on-disk archive identity + symlink check under
+    # exclusive ledger + session locks BEFORE and AFTER publishing `potion_adapter.npy`.
+    # Any concurrent forget, archive swap, or workspace exclusion aborts cleanly and invalidates stale weights.
     tmp_path: Path | None = None
     lcon_c = connect_ledger_rw(root) if ledger_db_path(root).is_file() else None
     scon_c = _connect_rw(root)
@@ -584,6 +613,7 @@ def train_vault_potion_adapter(
             raise StoreError("cannot publish potion adapter while pending session erasure scrubs remain")
         epoch_after = _vault_erase_epoch(root, lcon_c, scon_c)
         if epoch_after != epoch_before:
+            remove_vault_potion_adapter(root)
             raise StoreError(
                 "vault erasure, session, or workspace state changed during adapter training; retry adapt"
             )
@@ -594,21 +624,31 @@ def train_vault_potion_adapter(
         with tmp_path.open("wb") as fh:
             np.save(fh, W, allow_pickle=False)
         os.chmod(tmp_path, 0o600)
-        if _brain_toml_bytes(root) != toml_before_train:
+        epoch_pub = _fresh_vault_erase_epoch(root)
+        if epoch_pub != epoch_before or _brain_toml_bytes(root) != toml_before_train:
+            remove_vault_potion_adapter(root)
             raise StoreError(
-                "vault workspace configuration changed during adapter training; retry adapt"
+                "vault erasure, session, or workspace state changed during adapter training; retry adapt"
             )
         reject_vault_symlinks(root, ADAPTER_FILENAME)
         os.replace(tmp_path, out_path)
-        if _brain_toml_bytes(root) != toml_before_train:
+        epoch_post = _fresh_vault_erase_epoch(root)
+        if epoch_post != epoch_before or _brain_toml_bytes(root) != toml_before_train:
             try:
                 if not out_path.is_symlink() and out_path.is_file():
                     out_path.unlink()
             except OSError:
                 pass
+            clear_semantic_cache(f"sessions:{root}")
             raise StoreError(
-                "vault workspace configuration changed during adapter publish; retry adapt"
+                "vault erasure, session, or workspace state changed during adapter publish; retry adapt"
             )
+        ws_sig_json = _workspace_policy_json(root)
+        scon_c.execute(
+            "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES (?, ?, ?)",
+            (ADAPTER_WS_SIG_KEY, ws_sig_json, utc_now()),
+        )
+        scon_c.commit()
         adapter_bytes = out_path.stat().st_size
     finally:
         try:

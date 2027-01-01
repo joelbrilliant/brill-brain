@@ -724,6 +724,7 @@ def test_v11_pass2_adapter_race_exclusions_trailing_space_and_int32(tmp_path: Pa
         "kestrel", "nats", "jetstream", "billing", "queue", "payment", "broker", "pipeline",
         "bramble", "rainwater", "pump", "october", "council", "rates", "rental", "property",
         "quartz", "signing", "keys", "secret", "work", "private", "project", "garden",
+        "#7", "@q", "@Q", "🔥",
     ]
     model_dir = _make_tiny_potion_model(tmp_path / "tiny-potion", vocab, dim=16)
 
@@ -839,6 +840,7 @@ def test_v11_pass3_archive_swap_same_counts_and_mid_op_exclusion(tmp_path: Path,
         "kestrel", "nats", "jetstream", "billing", "queue", "payment", "broker", "pipeline",
         "bramble", "rainwater", "pump", "october", "council", "rates", "rental", "property",
         "quartz", "signing", "keys", "secret", "work", "private", "project", "garden",
+        "#7", "@q", "@Q", "🔥",
     ]
     model_dir = _make_tiny_potion_model(tmp_path / "tiny-potion", vocab, dim=16)
 
@@ -938,7 +940,7 @@ def test_v11_pass3_archive_swap_same_counts_and_mid_op_exclusion(tmp_path: Path,
         return out
 
     monkeypatch.setattr(adapter.os, "chmod", _chmod_exclude)
-    with pytest.raises(adapter.StoreError, match="workspace configuration changed"):
+    with pytest.raises(adapter.StoreError, match="changed during adapter training"):
         adapter.train_vault_potion_adapter(vault2, model_spec=str(model_dir), l2=0.05, epochs=10)
     monkeypatch.setattr(adapter.os, "chmod", orig_chmod)
     assert not (vault2 / adapter.ADAPTER_FILENAME).exists()
@@ -1148,5 +1150,138 @@ def test_v11_pass3_interrupted_fk_migration_and_triple_twins(tmp_path: Path):
         after_replay = [m["content"] for m in get_session(vt, "import:s3")["item"]["messages"]]
         assert after_replay == [x, x]
         assert sessions_query(vt, "SELECT content FROM messages")["count"] == 2
+
+
+def test_v11_pass4_late_archive_swap_short_symbol_feedback_and_stale_adapter_invalidation(tmp_path: Path, monkeypatch):
+    """Covers Pass 3 P0 late archive swap during np.save, P0 short/symbol/emoji feedback tombstones (#7/@Q/emoji), and P1 stale adapter invalidation on exclusion."""
+    import shutil
+
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("safetensors")
+    pytest.importorskip("tokenizers")
+
+    vocab = [
+        "kestrel", "nats", "jetstream", "billing", "queue", "payment", "broker", "pipeline",
+        "bramble", "rainwater", "pump", "october", "council", "rates", "rental", "property",
+        "quartz", "signing", "keys", "secret", "work", "private", "project", "garden",
+        "#7", "@q", "@Q", "🔥",
+    ]
+    model_dir = _make_tiny_potion_model(tmp_path / "tiny-potion", vocab, dim=16)
+
+    # 1. P0: Late archive swap DURING `np.save` with identical counts & max IDs MUST abort publish!
+    v_late = tmp_path / "late_swap"
+    init_instance(v_late, name="late_swap", principal="Alex Rivera", scope="personal")
+    jl1 = tmp_path / "l1.jsonl"
+    jl1.write_text(
+        "\n".join([
+            json.dumps({"session_id": "s1", "cwd": "/Personal/home", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "kestrel billing queue nats jetstream"}]}),
+            json.dumps({"session_id": "s2", "cwd": "/Personal/home", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "m2", "role": "user", "content": "bramble rainwater pump october council rates"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(v_late, jl1)
+    adapter.record_session_feedback(v_late, "payment broker pipeline", "import:s1")
+    adapter.record_session_feedback(v_late, "rental property rainwater", "import:s2")
+
+    v_alt = tmp_path / "late_alt"
+    init_instance(v_alt, name="late_alt", principal="Alex Rivera", scope="personal")
+    import_sessions_jsonl(v_alt, jl1)
+    adapter.record_session_feedback(v_alt, "garden secret project", "import:s1")
+    adapter.record_session_feedback(v_alt, "quartz signing keys", "import:s2")
+    alt_db = v_alt / "sessions.sqlite3"
+
+    orig_save = np.save
+    swapped = {"done": False}
+
+    def _save_and_swap(fh, arr, *args, **kwargs):
+        out = orig_save(fh, arr, *args, **kwargs)
+        if not swapped["done"]:
+            swapped["done"] = True
+            shutil.copy2(alt_db, v_late / "sessions.sqlite3")
+        return out
+
+    monkeypatch.setattr(np, "save", _save_and_swap)
+    with pytest.raises(adapter.StoreError, match="changed during adapter training"):
+        adapter.train_vault_potion_adapter(v_late, model_spec=str(model_dir), l2=0.05, epochs=10)
+    monkeypatch.setattr(np, "save", orig_save)
+    assert swapped["done"] is True
+    assert not (v_late / adapter.ADAPTER_FILENAME).exists()
+
+    # 2. P0: Short/symbol/emoji-only feedback (`#7`, `@Q`, emoji) on B from forgotten A MUST NOT be consumed on retrain after archive restore!
+    for sym in ("#7", "@Q", "🔥"):
+        v_sym = tmp_path / f"sym_{abs(hash(sym))}"
+        init_instance(v_sym, name="sym", principal="Alex Rivera", scope="personal")
+        jl_sym = v_sym / "sym.jsonl"
+        jl_sym.write_text(
+            "\n".join([
+                json.dumps({"session_id": "sA", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "a1", "role": "user", "content": sym}]}),
+                json.dumps({"session_id": "sB", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "b1", "role": "user", "content": "kestrel billing queue nats jetstream"}]}),
+                json.dumps({"session_id": "sC", "started_at": "2027-01-01T10:10:00Z", "messages": [{"id": "c1", "role": "user", "content": "bramble rainwater pump october council rates"}]}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(v_sym, jl_sym)
+        adapter.record_session_feedback(v_sym, "payment broker pipeline", "import:sB")
+        adapter.record_session_feedback(v_sym, "rental property rainwater", "import:sC")
+        adapter.record_session_feedback(v_sym, sym, "import:sB")
+
+        pre_db = v_sym / "pre.sqlite3"
+        shutil.copy2(v_sym / "sessions.sqlite3", pre_db)
+        ledger.forget(v_sym, "import:sA", reason="user_forget")
+
+        # Restore pre-forget archive and retrain BEFORE sync -> must skip erased symbol feedback (only 2 pairs used)!
+        shutil.copy2(pre_db, v_sym / "sessions.sqlite3")
+        res_sym = adapter.train_vault_potion_adapter(v_sym, model_spec=str(model_dir), l2=0.05, epochs=10)
+        assert res_sym["pairs_used"] == 2
+        assert res_sym["pairs_skipped"] >= 1
+
+    # 3. P1: Existing pre-exclusion adapter MUST be invalidated both on aborted retrain (chmod race) AND directly in search!
+    v_ex = tmp_path / "ex_inval"
+    init_instance(v_ex, name="ex_inval", principal="Alex Rivera", scope="personal")
+    jl_ex = v_ex / "ex.jsonl"
+    jl_ex.write_text(
+        "\n".join([
+            json.dumps({"session_id": "s1", "cwd": "/Personal/home", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "kestrel billing queue nats jetstream"}]}),
+            json.dumps({"session_id": "s2", "cwd": "/Work/secret", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "m2", "role": "user", "content": "quartz signing keys secret work project"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(v_ex, jl_ex)
+    adapter.record_session_feedback(v_ex, "payment broker pipeline", "import:s1")
+    adapter.record_session_feedback(v_ex, "secret work project", "import:s2")
+    adapter.train_vault_potion_adapter(v_ex, model_spec=str(model_dir), l2=0.02, epochs=25)
+    assert (v_ex / adapter.ADAPTER_FILENAME).is_file()
+
+    emb = semantic.PotionEmbedder(str(model_dir))
+    vkey = f"sessions:{v_ex.resolve()}"
+    assert emb._load_vault_adapter(vkey) is not None
+
+    # Exclude /Work mid-retrain at chmod -> aborts AND removes stale pre-existing adapter!
+    toml_ex = v_ex / "brain.toml"
+    orig_toml = toml_ex.read_text(encoding="utf-8")
+    orig_chmod = adapter.os.chmod
+    hit_chmod = {"done": False}
+
+    def _chmod_add_excl(p, mode):
+        out = orig_chmod(p, mode)
+        if not hit_chmod["done"] and ".potion-adapter-" in str(p):
+            hit_chmod["done"] = True
+            toml_ex.write_text(orig_toml + '\nexclude_cwd_prefixes = ["/Work"]\n', encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(adapter.os, "chmod", _chmod_add_excl)
+    with pytest.raises(adapter.StoreError, match="changed during adapter training"):
+        adapter.train_vault_potion_adapter(v_ex, model_spec=str(model_dir), l2=0.05, epochs=10)
+    monkeypatch.setattr(adapter.os, "chmod", orig_chmod)
+    assert not (v_ex / adapter.ADAPTER_FILENAME).exists()
+    assert emb._load_vault_adapter(vkey) is None
+
+    # Also verify: train with open workspace, then add exclude_cwd_prefixes WITHOUT retraining or syncing -> semantic ignores stale adapter immediately!
+    toml_ex.write_text(orig_toml, encoding="utf-8")
+    adapter.train_vault_potion_adapter(v_ex, model_spec=str(model_dir), l2=0.02, epochs=20)
+    assert emb._load_vault_adapter(vkey) is not None
+    toml_ex.write_text(orig_toml + '\nexclude_cwd_prefixes = ["/Work"]\n', encoding="utf-8")
+    assert emb._load_vault_adapter(vkey) is None
+
 
 

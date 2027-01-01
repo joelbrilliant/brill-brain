@@ -381,7 +381,20 @@ def record_erased_phrase_tombstones_in_tx(
     inserted = 0
     for raw in values:
         s = str(raw or "").strip()
-        if not s or s == "[redacted]" or is_trivial_scalar_value(s):
+        if not s or s == "[redacted]":
+            continue
+        if clean_sfk == "__feedback__":
+            emac = compute_content_hmac(key_bytes, s)
+            if emac:
+                con.execute(
+                    """
+                    INSERT OR IGNORE INTO erased_phrase_tombstones (space, session_fk, token_count, phrase_hmac, forgotten_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (space, clean_sfk, 1, f"exact:{emac}", now),
+                )
+                inserted += 1
+        if is_trivial_scalar_value(s):
             continue
         toks = phrase_tokens(s)
         if not toks:
