@@ -1135,7 +1135,60 @@ def init_instance(
                 """,
                 (pid, eff_space, pid, title, desc),
             )
-        get_or_create_vault_hmac_key(con)
+        if read_vault_hmac_key(con) is None:
+            # Check sibling sessions.sqlite3 before generating a fresh key: adopt its saved vault_hmac_key if present,
+            # and never invent a conflicting random key if an older archive already holds keyed HMAC tombstones without a saved key!
+            sess_key_hex: str | None = None
+            sess_has_keyed_tombs = False
+            sess_path = root / SESSIONS_FILENAME
+            if sess_path.is_file() and not sess_path.is_symlink():
+                scon_k: sqlite3.Connection | None = None
+                try:
+                    scon_k = sqlite3.connect(f"{sess_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+                    scon_k.execute("PRAGMA query_only = ON")
+                    try:
+                        krow = scon_k.execute(
+                            "SELECT value FROM maintenance_state WHERE key = 'vault_hmac_key'"
+                        ).fetchone()
+                        if krow and krow[0]:
+                            bytes.fromhex(str(krow[0]))
+                            sess_key_hex = str(krow[0])
+                    except (sqlite3.OperationalError, ValueError):
+                        pass
+                    if sess_key_hex is None:
+                        try:
+                            if scon_k.execute(
+                                "SELECT 1 FROM forgotten_messages WHERE substr(content_sha256, 1, 5) = 'hmac:' LIMIT 1"
+                            ).fetchone() is not None:
+                                sess_has_keyed_tombs = True
+                        except sqlite3.OperationalError:
+                            pass
+                        if not sess_has_keyed_tombs:
+                            try:
+                                rcols = {str(r[1]) for r in scon_k.execute("PRAGMA table_info(reconciled_tombstones)").fetchall()}
+                                if "hashes_json" in rcols and scon_k.execute(
+                                    "SELECT 1 FROM reconciled_tombstones WHERE instr(hashes_json, 'hmac:') > 0 LIMIT 1"
+                                ).fetchone() is not None:
+                                    sess_has_keyed_tombs = True
+                                elif "title_hashes_json" in rcols and scon_k.execute(
+                                    "SELECT 1 FROM reconciled_tombstones WHERE title_hashes_json != '[]' AND title_hashes_json != '' LIMIT 1"
+                                ).fetchone() is not None:
+                                    sess_has_keyed_tombs = True
+                            except sqlite3.OperationalError:
+                                pass
+                except sqlite3.Error:
+                    pass
+                finally:
+                    if scon_k is not None:
+                        scon_k.close()
+            if sess_key_hex is not None:
+                ensure_maintenance_table(con)
+                con.execute(
+                    "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('vault_hmac_key', ?, ?)",
+                    (sess_key_hex, now),
+                )
+            elif not sess_has_keyed_tombs:
+                get_or_create_vault_hmac_key(con)
         con.commit()
     finally:
         con.close()
