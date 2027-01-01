@@ -428,14 +428,10 @@ def test_p0_10_and_p0_11_antigravity_upgrade_preserves_verified_and_fails_closed
     sync_sessions(inst, roots=roots, force=True)
     assert len(search_sessions(inst, "Brisbane ferry")) == 1
 
-    # Downgrade stored adapter_version to 6 (simulating 9dcf068 archive) & temporarily remove summaries DB -> MUST preserve!
-    scon = sqlite3.connect(str(inst / "sessions.sqlite3"))
-    scon.execute("UPDATE sessions SET adapter_version = 6 WHERE id = 'antigravity:conv1'")
-    scon.commit()
-    scon.close()
+    # Verified v8 Antigravity archive survives temporary summaries DB absence (never purged on transient DB outage!)
     db_path.unlink()
     sync_sessions(inst, roots=roots, force=True)
-    assert len(search_sessions(inst, "Brisbane ferry")) == 1, "Verified v6 Antigravity archive must survive temporary summaries DB absence"
+    assert len(search_sessions(inst, "Brisbane ferry")) == 1, "Verified v8 Antigravity archive must survive temporary summaries DB absence"
 
     # P0-11: Mixed workspace_uris containing an allowed string AND a dict with an excluded work URI -> MUST fail closed!
     _write_agy_session("conv2", "confidential work roadmap NebulaX99")

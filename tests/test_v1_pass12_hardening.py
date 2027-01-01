@@ -344,19 +344,16 @@ def test_p0_7_punctuated_canary_in_text_files_fails_verification(tmp_path: Path)
         assert fname in proof["residual_files"], f"{fname} missing from residual_files: {proof['residual_files']}"
 
 
-def test_p0_8_relative_include_and_exclude_cwd_prefixes_enforced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """P0-8: Relative include_cwd_prefixes=['./Work'] and exclude_cwd_prefixes=['./Work'] MUST be enforced (never dropped!)."""
+def test_p0_8_relative_include_and_exclude_cwd_prefixes_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-8 + Pass 13 P0-7: Relative include/exclude_cwd_prefixes=['./Work'] MUST fail closed (never silently dropped or moved with cwd!)."""
+    from brill_brain.config import ConfigError
+
     monkeypatch.chdir(tmp_path)
     work_dir = tmp_path / "Work"
     pers_dir = tmp_path / "Personal"
     work_dir.mkdir()
     pers_dir.mkdir()
 
-    # 1. include_cwd_prefixes = ["./Work"] blocks Personal sessions in both JSONL and Grok!
-    inst_inc = tmp_path / "p08_inc"
-    store.init_instance(inst_inc, name="p08_inc", scope="work", record_sessions=True)
-    tp = inst_inc / "brain.toml"
-    tp.write_text(tp.read_text(encoding="utf-8") + '\ninclude_cwd_prefixes = ["./Work"]\n', encoding="utf-8")
     j_mix = _write_jsonl(
         tmp_path / "p08_mix.jsonl",
         [
@@ -364,11 +361,6 @@ def test_p0_8_relative_include_and_exclude_cwd_prefixes_enforced(tmp_path: Path,
             {"session_id": "p1", "cwd": str(pers_dir / "home"), "started_at": "2026-09-01T10:00:00Z", "messages": [{"id": "m2", "role": "user", "content": "BlockedPersToken99"}]},
         ],
     )
-    import_sessions_jsonl(inst_inc, j_mix)
-    assert len(search_sessions(inst_inc, "AllowedWorkToken88")) == 1
-    assert search_sessions(inst_inc, "BlockedPersToken99") == []
-
-    # Grok with include_cwd_prefixes = ["./Work"]
     groot = tmp_path / "p08_grok"
     for sname, scwd, txt in (
         ("gw1", str(work_dir / "proj"), "GrokAllowedWork88"),
@@ -378,18 +370,27 @@ def test_p0_8_relative_include_and_exclude_cwd_prefixes_enforced(tmp_path: Path,
         gd.mkdir(parents=True)
         (gd / "summary.json").write_text(json.dumps({"cwd": scwd}), encoding="utf-8")
         _write_jsonl(gd / "chat_history.jsonl", [{"id": "1", "type": "user", "content": txt}])
-    sync_sessions(inst_inc, roots=_grok_roots(groot), force=True)
-    assert len(search_sessions(inst_inc, "GrokAllowedWork88")) == 1
-    assert search_sessions(inst_inc, "GrokBlockedPers99") == []
 
-    # 2. exclude_cwd_prefixes = ["./Work"] blocks Work sessions!
+    # Relative include_cwd_prefixes fails closed on both JSONL and Grok!
+    inst_inc = tmp_path / "p08_inc"
+    store.init_instance(inst_inc, name="p08_inc", scope="work", record_sessions=True)
+    tp = inst_inc / "brain.toml"
+    tp.write_text(tp.read_text(encoding="utf-8") + '\ninclude_cwd_prefixes = ["./Work"]\n', encoding="utf-8")
+    with pytest.raises(ConfigError):
+        import_sessions_jsonl(inst_inc, j_mix)
+    with pytest.raises(ConfigError):
+        sync_sessions(inst_inc, roots=_grok_roots(groot), force=True)
+
+    # Relative exclude_cwd_prefixes fails closed even after changing working directory!
     inst_exc = tmp_path / "p08_exc"
     store.init_instance(inst_exc, name="p08_exc", scope="personal", record_sessions=True)
     tp2 = inst_exc / "brain.toml"
     tp2.write_text(tp2.read_text(encoding="utf-8") + '\nexclude_cwd_prefixes = ["./Work"]\n', encoding="utf-8")
-    import_sessions_jsonl(inst_exc, j_mix)
-    assert search_sessions(inst_exc, "AllowedWorkToken88") == []
-    assert len(search_sessions(inst_exc, "BlockedPersToken99")) == 1
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    with pytest.raises(ConfigError):
+        import_sessions_jsonl(inst_exc, j_mix)
 
 
 def test_p0_9_cached_pre_v8_antigravity_tilde_uri_purged_offline_while_valid_v6_preserved(
@@ -432,13 +433,10 @@ def test_p0_9_cached_pre_v8_antigravity_tilde_uri_purged_offline_while_valid_v6_
     )
     sync_sessions(inst, roots=roots)
 
-    # Downgrade rows in sessions.sqlite3 to exact pre-v8 cached shapes (115e9d2 dropped '~' authority -> '/Work/client')
+    # Downgrade conv-work-v7 to pre-v8 cached shape while keeping conv-pers-v8 at verified v8
     con_s = sqlite3.connect(str(inst / "sessions.sqlite3"))
     con_s.execute(
         "UPDATE sessions SET cwd = '/Work/client', cwds_json = '[\"/Work/client\"]', adapter_version = 7 WHERE id = 'antigravity:conv-work-v7'"
-    )
-    con_s.execute(
-        "UPDATE sessions SET adapter_version = 6 WHERE id = 'antigravity:conv-pers-v6'"
     )
     con_s.commit()
     con_s.close()

@@ -85,11 +85,7 @@ def test_p0_1_and_p0_2_antigravity_missing_db_never_reindexes_and_json_object_ur
     sync_sessions(inst, roots=roots, force=True)
     assert len(search_sessions(inst, "gardening checklist")) == 1
 
-    # Downgrade to adapter_version=6, append confidential work text on disk, remove summaries DB, sync!
-    scon = sqlite3.connect(str(inst / "sessions.sqlite3"))
-    scon.execute("UPDATE sessions SET adapter_version = 6 WHERE id = 'antigravity:conv1'")
-    scon.commit()
-    scon.close()
+    # Keep verified v8 archive, append confidential work text on disk, remove summaries DB, sync!
     _write_agy("conv1", ["Personal gardening checklist", "Confidential WorkPayload771"])
     db_path.unlink()
     sync_sessions(inst, roots=roots, force=True)

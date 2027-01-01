@@ -20,6 +20,7 @@ from brill_brain.truth import _SECRET_RES as SECRET_PATTERNS, contains_secret as
 
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
 ADAPTER_VERSION = 8  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
+VERIFIED_ANTIGRAVITY_ADAPTER_VERSION = 8  # Earliest version with strict fail-closed Antigravity workspace URI validation.
 UNSAFE_CWD_SENTINEL = "<redacted-cwd>"
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
@@ -43,11 +44,17 @@ def _extract_explicit_msg_id(mapping: Mapping[str, object], *fields: str) -> str
 
 
 def _record_cwd(raw_val, observed: list[str], seen: set[str]) -> None:
-    """Record a cleaned cwd, substituting UNSAFE_CWD_SENTINEL if secret-shaped so boundaries fail closed."""
-    rc = str(raw_val or "").strip().rstrip("/")
-    if not rc:
+    """Record a cleaned cwd (preserving root '/'), substituting UNSAFE_CWD_SENTINEL on non-string or secret-shaped values."""
+    if raw_val is None:
         return
-    val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
+    if not isinstance(raw_val, str):
+        val = UNSAFE_CWD_SENTINEL
+    else:
+        raw_s = raw_val.strip()
+        if not raw_s:
+            return
+        rc = "/" if raw_s.rstrip("/") == "" else raw_s.rstrip("/")
+        val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
     if val not in seen:
         seen.add(val)
         observed.append(val)
@@ -424,10 +431,7 @@ def discover_claude(root: Path, known: Known = None) -> list[SessionDescriptor]:
         msg = found.get("message")
         if found.get("type") == "user" and isinstance(msg, dict) and isinstance(msg.get("content"), str):
             title = safe_title_line(clean_message_content("user", msg["content"]))
-        raw_cwd = str(found.get("cwd") or "").strip().rstrip("/")
-        primary_cwd = "" if contains_secret(raw_cwd) else raw_cwd
-        if not primary_cwd:
-            primary_cwd = _primary_cwd(observed_cwds)
+        primary_cwd = _primary_cwd(observed_cwds)
         descriptors.append(
             SessionDescriptor(
                 harness="claude",
@@ -486,10 +490,7 @@ def discover_codex(root: Path, known: Known = None) -> list[SessionDescriptor]:
                 _record_cwd(payload.get("cwd"), observed_cwds, seen_cwds)
         if not meta:
             continue
-        raw_cwd = str(meta.get("cwd") or "").strip().rstrip("/")
-        primary_cwd = "" if contains_secret(raw_cwd) else raw_cwd
-        if not primary_cwd:
-            primary_cwd = _primary_cwd(observed_cwds)
+        primary_cwd = _primary_cwd(observed_cwds)
         descriptors.append(
             SessionDescriptor(
                 harness="codex",
@@ -723,9 +724,8 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
         session_id = folder.name
         if summaries is None:
             prev = known.get(str(path)) if known else None
-            # Workspace URI extraction became canonical in ADAPTER_VERSION 6; preserve previously verified
-            # Antigravity sessions WITHOUT re-reading unverified disk edits while conversation_summaries.db is absent.
-            if prev is not None and prev.adapter_version >= 6:
+            # Only preserve cached Antigravity sessions offline when indexed with strict fail-closed URI parsing (v8+).
+            if prev is not None and prev.adapter_version >= VERIFIED_ANTIGRAVITY_ADAPTER_VERSION:
                 descriptors.append(
                     SessionDescriptor(
                         harness=prev.harness,

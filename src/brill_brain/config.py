@@ -334,6 +334,17 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
             raise ConfigError(f"{path}: [sessions].{key} must be a list of non-empty path strings")
         return tuple(item.strip() for item in raw_val)
 
+    def _cwd_prefix_list_opt(mapping: dict, key: str) -> tuple[str, ...]:
+        from brill_brain.sessions.adapters import _is_valid_workspace_uri_or_path
+
+        items = _str_list_opt(mapping, key)
+        for item in items:
+            if not _is_valid_workspace_uri_or_path(item):
+                raise ConfigError(
+                    f"{path}: [sessions].{key} requires explicit absolute, ~/..., or local file:// paths; got {item!r}"
+                )
+        return items
+
     sessions = SessionConfig(
         record=_require_bool(sess, "record", False, path),
         claude_root=str(sess.get("claude_root") or ""),
@@ -342,8 +353,8 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
         hermes_db=str(sess.get("hermes_db") or ""),
         antigravity_root=str(sess.get("antigravity_root") or ""),
         antigravity_profiles=profiles,
-        exclude_cwd_prefixes=_str_list_opt(sess, "exclude_cwd_prefixes"),
-        include_cwd_prefixes=_str_list_opt(sess, "include_cwd_prefixes"),
+        exclude_cwd_prefixes=_cwd_prefix_list_opt(sess, "exclude_cwd_prefixes"),
+        include_cwd_prefixes=_cwd_prefix_list_opt(sess, "include_cwd_prefixes"),
     )
 
     ret_raw = raw.get("retrieval")

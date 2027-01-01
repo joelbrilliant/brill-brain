@@ -505,19 +505,75 @@ def _scan_decoded_dbs_for_canaries(
     except sqlite3.Error:
         pass
 
+    def _extract_text_file_scan_values(fname: str, raw_txt: str) -> list[str]:
+        vals: list[str] = [raw_txt]
+        if fname == "brain.toml":
+            try:
+                import tomllib
+
+                parsed_toml = tomllib.loads(raw_txt)
+                stack_t: list[object] = [parsed_toml]
+                while stack_t:
+                    cur = stack_t.pop()
+                    if isinstance(cur, str):
+                        if cur:
+                            vals.append(cur)
+                    elif isinstance(cur, list):
+                        stack_t.extend(cur)
+                    elif isinstance(cur, dict):
+                        stack_t.extend(cur.keys())
+                        stack_t.extend(cur.values())
+            except Exception:
+                pass
+        elif fname.endswith(".jsonl"):
+            for ln in raw_txt.splitlines():
+                ls = ln.strip()
+                if not ls:
+                    continue
+                try:
+                    parsed_j = json.loads(ls)
+                    stack_j: list[object] = [parsed_j]
+                    while stack_j:
+                        cur = stack_j.pop()
+                        if isinstance(cur, str):
+                            if cur:
+                                vals.append(cur)
+                        elif isinstance(cur, list):
+                            stack_j.extend(cur)
+                        elif isinstance(cur, dict):
+                            stack_j.extend(cur.keys())
+                            stack_j.extend(cur.values())
+                except Exception:
+                    pass
+        if "\\u" in raw_txt or "\\U" in raw_txt:
+            def _unesc_u4(m: re.Match[str]) -> str:
+                cp = int(m.group(1), 16)
+                return m.group(0) if 0xD800 <= cp <= 0xDFFF else chr(cp)
+
+            def _unesc_u8(m: re.Match[str]) -> str:
+                cp = int(m.group(1), 16)
+                return m.group(0) if (cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF) else chr(cp)
+
+            unesc = re.sub(r"\\U([0-9a-fA-F]{8})", _unesc_u8, re.sub(r"\\u([0-9a-fA-F]{4})", _unesc_u4, raw_txt))
+            if unesc != raw_txt:
+                vals.append(unesc)
+        return vals
+
     root_p = Path(instance_dir).expanduser().resolve()
     for text_fname in ("OVERVIEW.md", "ROUTER.md", "brain.toml", ".deadletter.jsonl"):
         tf_path = root_p / text_fname
         if tf_path.is_file() and not tf_path.is_symlink():
             try:
                 tf_txt = tf_path.read_text(encoding="utf-8", errors="ignore")
-                if (
-                    (matchers and any(rx.search(tf_txt) for rx in matchers))
-                    or (canary_tok_seqs and _text_matches_canary_tokens(tf_txt, canary_tok_seqs))
-                    or (has_hmacs and _text_hits_erased_phrase(tf_txt, hmac_key, canary_hmacs or {}))
-                ):
-                    total_hits += 1
-                    hit_files.append(text_fname)
+                for scan_s in _extract_text_file_scan_values(text_fname, tf_txt):
+                    if (
+                        (matchers and any(rx.search(scan_s) for rx in matchers))
+                        or (canary_tok_seqs and _text_matches_canary_tokens(scan_s, canary_tok_seqs))
+                        or (has_hmacs and _text_hits_erased_phrase(scan_s, hmac_key, canary_hmacs or {}))
+                    ):
+                        total_hits += 1
+                        hit_files.append(text_fname)
+                        break
             except OSError:
                 pass
 
@@ -1136,9 +1192,9 @@ def _finalize_forget_everywhere(
             if scon_bf is not None:
                 try:
                     recon_map_bf = _load_sess_recon_map(scon_bf)
-                    for (r_sid, r_tk), (r_al, r_sb) in recon_map_bf.items():
-                        if r_al or r_sb:
-                            recon_mirror_updates.append((r_sid, r_tk, [], sorted(r_al), sorted(r_sb)))
+                    for (r_sid, r_tk), (r_al, r_sb, r_hs) in recon_map_bf.items():
+                        if r_al or r_sb or r_hs:
+                            recon_mirror_updates.append((r_sid, r_tk, sorted(r_hs), sorted(r_al), sorted(r_sb)))
 
                     lcon_bf = connect_ro(root)
                     try:
