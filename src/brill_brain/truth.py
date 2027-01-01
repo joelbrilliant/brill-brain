@@ -86,7 +86,7 @@ STORABLE_RECORD_KINDS = frozenset({
     "hypothesis",
     "episode",
 })
-# Orthogonal epistemic barrier (C05): raw chatter is always dropped; settled episodes are persisted for explicit_recall.
+# Orthogonal epistemic barrier: raw chatter is always dropped; settled episodes are persisted for explicit_recall.
 EPHEMERAL_KINDS = frozenset({"chatter"})
 POLICY_KINDS = frozenset({"constraint", "preference", "decision"})
 VALID_EPISTEMIC = frozenset({"settled", "tentative", "raw"})
@@ -115,7 +115,7 @@ MAX_STANDING_TOKENS = 100
 MAX_SUPPORT_DEPTH = 8
 MAX_RECORD_ID_BYTES = 128
 
-# Single-valued attribute slot requires at least one dot separating <entity>.<attribute> (fixes F02).
+# Single-valued attribute slot requires at least one dot separating <entity>.<attribute>.
 SLOT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)+$")
 SAFE_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 REASON_CODE_RE = re.compile(r"^[a-z0-9_]{1,40}$")
@@ -126,13 +126,36 @@ _PEM_RE = re.compile("-----" + "BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY" + "-----")
 _SECRET_RES = (
     _PEM_RE,
     re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?i)\baws_secret_access_key\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{32,}"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._-]{24,}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?)://[^/\s:@]+:[^/\s@]+@"),
 )
+
+_TRIVIAL_SCALAR_VALUES = frozenset({
+    "true", "false", "yes", "no", "y", "n", "on", "off",
+    "enabled", "disabled", "active", "inactive", "open", "closed",
+    "none", "null", "nil", "n/a", "na", "default", "ok", "auto",
+    "required", "optional", "allowed", "denied", "pass", "fail",
+    "low", "medium", "high", "prod", "production", "staging", "dev", "local",
+})
+_PURE_SCALAR_NUM_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?%?$")
+
+
+def is_trivial_scalar_value(text: str | None) -> bool:
+    """True for common boolean/status/numeric scalars whose value hash must not poison unrelated keys."""
+    norm = " ".join(str(text or "").strip().lower().split())
+    if not norm:
+        return True
+    return len(norm) <= 3 or norm in _TRIVIAL_SCALAR_VALUES or bool(_PURE_SCALAR_NUM_RE.match(norm))
 
 _SHORT_DEICTIC_RES = (
     re.compile(r"\b(?:today|tonight|right now|at the moment|for today|this morning|this afternoon)\b", re.I),

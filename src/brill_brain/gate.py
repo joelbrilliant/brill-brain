@@ -983,7 +983,7 @@ def _build_vault_stats(
                     if ref not in exact_refs_map[ltok]:
                         exact_refs_map[ltok].append(ref)
         else:
-            # Undotted subject/key contributes all its tokens to slot_attribute / leaf_props (fixes C10).
+            # Undotted subject/key contributes all its tokens to slot_attribute / leaf_props.
             for ltok in (slug, *_split_ident(slug)):
                 key_leaf_props.add(ltok)
                 structural_tokens.add(ltok)
@@ -1804,7 +1804,7 @@ def build_candidate_surfaces(
             if leaf_phrase and " " in leaf_phrase:
                 exact_phrases.add(leaf_phrase)
         else:
-            # Undotted subject/key belongs entirely to slot_attribute + predicate_tokens (fixes C10).
+            # Undotted subject/key belongs entirely to slot_attribute + predicate_tokens.
             undotted_toks = _split_ident(slug)
             slot_attribute.add(slug)
             slot_attribute.update(undotted_toks)
@@ -3310,7 +3310,7 @@ def _evaluate_candidate(
     matched_pred_indices = tuple(sorted(matched_pred_set))
     all_matched_indices = tuple(sorted(set(anchor_group_indices) | matched_pred_set))
 
-    # 6. Universal grammatical wh-focus weighting & contradiction checks (fixes C02: R10, F04, A16, A18).
+    # 6. Universal grammatical wh-focus weighting & contradiction checks.
     wh = q_analysis.wh_focus
     focus_matched = False
     contradicts_focus = False
@@ -3626,7 +3626,7 @@ def _evaluate_candidate(
             if has_unmatched_qual and not has_non_pref_hit:
                 return None, "below_gate"
 
-        # A2: Record-centric preference / constraint applicability (fixes C11 without full-prompt dilution!)
+        # A2: Record-centric preference / constraint applicability (prevents full-prompt dilution).
         if cand.kind in ("preference", "constraint"):
             if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1 and (exact_slot_leaf_hit or raw_matched_pred_idf >= 1.2):
                 reason = f"{cand.kind} for {anchor_label or cand.project_id}"
@@ -3841,7 +3841,7 @@ def _evaluate_candidate(
                     reason = f"matched attribute {attr_label or anchor_label}"
                 return _admit("E2_anchored", "anchored_attribute", reason, anchored_flag=True)
 
-    # E4: Single-attribute personal / scope question (fixes C09 without 2-word unanchored floor!)
+    # E4: Single-attribute personal / scope question (avoids requiring 2-word unanchored floor).
     if len(matched_pred_indices) >= 1 and generic_ratio <= 0.50 and not query_has_other_vault_anchor and not unmatched_named_entities:
         focused_small = 1 <= len(asked_pred_groups) <= 2
         if focused_small:

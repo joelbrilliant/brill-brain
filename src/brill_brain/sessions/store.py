@@ -8,6 +8,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from brill_brain import wording
 from brill_brain.config import load_config
@@ -204,6 +205,47 @@ def _safe_title(desc: SessionDescriptor, kept_messages: list) -> str:
     return f"{desc.harness} session"
 
 
+def _normalize_cwd_path(raw: str | None) -> Path | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.lower().startswith("file://"):
+        parsed = urlparse(s)
+        s = unquote(parsed.path or "")
+        if not s:
+            return None
+    try:
+        return Path(s).expanduser().resolve()
+    except OSError:
+        return None
+
+
+def _path_under_prefix(candidate: Path, prefix: Path) -> bool:
+    if candidate == prefix or prefix in candidate.parents:
+        return True
+    c_low = str(candidate).lower().rstrip("/")
+    p_low = str(prefix).lower().rstrip("/")
+    return c_low == p_low or c_low.startswith(p_low + "/")
+
+
+def _cwd_allowed(
+    cwd: str | None,
+    *,
+    include_prefixes: tuple[Path, ...],
+    exclude_prefixes: tuple[Path, ...],
+) -> bool:
+    if not include_prefixes and not exclude_prefixes:
+        return True
+    cand = _normalize_cwd_path(cwd)
+    if cand is None:
+        return not include_prefixes
+    if exclude_prefixes and any(_path_under_prefix(cand, pref) for pref in exclude_prefixes):
+        return False
+    if include_prefixes and not any(_path_under_prefix(cand, pref) for pref in include_prefixes):
+        return False
+    return True
+
+
 def sync_sessions(
     instance_dir: str | Path,
     *,
@@ -248,6 +290,33 @@ def sync_sessions(
             if not physical_scrub_ok:
                 physical_scrub_warning = detail
 
+        # Enforce configured workspace CWD boundaries: retroactively purge any pre-existing excluded sessions!
+        include_prefixes = tuple(
+            p for p in (_normalize_cwd_path(x) for x in cfg.sessions.include_cwd_prefixes) if p is not None
+        )
+        exclude_prefixes = tuple(
+            p for p in (_normalize_cwd_path(x) for x in cfg.sessions.exclude_cwd_prefixes) if p is not None
+        )
+        purged_excluded = 0
+        if include_prefixes or exclude_prefixes:
+            violating = [
+                str(r["id"])
+                for r in con.execute("SELECT id, cwd FROM sessions").fetchall()
+                if not _cwd_allowed(r["cwd"], include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes)
+            ]
+            if violating:
+                con.execute("BEGIN IMMEDIATE")
+                for sid in violating:
+                    con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
+                    con.execute("DELETE FROM messages WHERE session_fk = ?", (sid,))
+                    con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+                purged_excluded = len(violating)
+                mark_pending_physical_scrub_in_tx(con, f"purged {purged_excluded} excluded session(s)")
+                con.commit()
+                physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
+                if not physical_scrub_ok:
+                    physical_scrub_warning = detail
+
         # Key cache by full_id (per-session!) AND by source_path for single-session transcript files.
         known_by_id: dict[str, SessionDescriptor] = {}
         known_by_path: dict[str, SessionDescriptor] = {}
@@ -273,8 +342,12 @@ def sync_sessions(
         indexed_sessions = 0
         indexed_messages = 0
         skipped_secrets = 0
+        skipped_excluded = 0
 
         for desc in descriptors:
+            if not _cwd_allowed(desc.cwd, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
+                skipped_excluded += 1
+                continue
             full_id = f"{desc.harness}:{desc.session_id}"
             prev = known_by_id.get(full_id)
             if (
@@ -344,6 +417,8 @@ def sync_sessions(
         "sessions_indexed": indexed_sessions,
         "messages_indexed": indexed_messages,
         "skipped_secrets": skipped_secrets,
+        "skipped_excluded": skipped_excluded,
+        "purged_excluded": purged_excluded,
         "physical_scrub_complete": physical_scrub_ok,
         **({"physical_scrub_warning": physical_scrub_warning} if physical_scrub_warning else {}),
         "totals": totals,

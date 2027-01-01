@@ -14,26 +14,17 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
+from brill_brain.truth import _SECRET_RES as SECRET_PATTERNS, contains_secret as _truth_contains_secret
+
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
-ADAPTER_VERSION = 3  # Bump whenever extraction/title cleaning/scrubbing changes to refresh cached sessions.
+ADAPTER_VERSION = 4  # Bump whenever extraction/title cleaning/scrubbing changes to refresh cached sessions.
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
 TITLE_CHARS = 120
 
-SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
-    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{24,}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"),
-)
-
 
 def contains_secret(text: str) -> bool:
-    return any(pat.search(text) for pat in SECRET_PATTERNS)
+    return _truth_contains_secret(text)
 
 
 def safe_title_line(text: str, fallback: str = "", max_chars: int = TITLE_CHARS) -> str:

@@ -22,7 +22,7 @@ graph LR
 Copy this prompt into Claude Code, Codex, Antigravity, Cursor, Hermes, Grok CLI, or Gemini CLI:
 
 ```text
-Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.3.5/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
+Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.3.6/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
 ```
 
 Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, previews planned changes, asks once for your consent, creates a local `personal` SQLite vault, connects detected harnesses via read-only MCP, prints a short `AGENTS.md`/`CLAUDE.md` snippet, and runs `brill-brain doctor --smoke`.
@@ -30,25 +30,25 @@ Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, p
 ### Option B: Direct Shell Install (macOS & Linux, Python 3.11+)
 
 ```sh
-mkdir -p ~/Downloads/brill-brain-v0.3.5 && cd ~/Downloads/brill-brain-v0.3.5
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.5/install-brill-brain-0.3.5.sh
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.5/SHA256SUMS
+mkdir -p ~/Downloads/brill-brain-v0.3.6 && cd ~/Downloads/brill-brain-v0.3.6
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.6/install-brill-brain-0.3.6.sh
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.6/SHA256SUMS
 shasum -a 256 -c SHA256SUMS    # Linux: sha256sum -c SHA256SUMS
-sh install-brill-brain-0.3.5.sh --yes --principal "Alex Rivera"
+sh install-brill-brain-0.3.6.sh --yes --principal "Alex Rivera"
 ```
 
 Or install from GitHub with `pip` / `uv`:
 
 ```sh
-python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v0.3.5"
+python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v0.3.6"
 ```
 
 ## Why Silence-First SQLite
 
 - **Silence beats noise.** Two-stage retrieval separates broad SQLite FTS5 + synonym discovery from precision admission (`auto_turn` vs `explicit_recall`). Mechanical coding prompts, unrelated decoys, expired overrides, tentative guesses, and unresolved disputes inject `0` tokens. When an agent needs deeper context, MCP instructions guide a clean pull ladder (`recall` -> `search` / `records_query` / `fact_get` -> ask on `[DISPUTED]`).
-- **Zero background ML bloat.** Roughly `245 KiB` offline installer, Python stdlib + SQLite only. Runs in a few milliseconds on CPU with zero third-party runtime dependencies.
-- **Physical personal-vs-work isolation.** `brill-brain setup` creates a bound `personal` vault by default (`~/Brains/<name>-ledger`) so agents recall without scope-flag friction. Need strict separation for employer work? Spin up a second physically isolated SQLite vault with `brill-brain setup --name work-ledger --scope work --yes --principal "Alex Rivera"` (or pass `--scope shared` if you prefer one 3-space ledger).
-- **Temporal truth and real erasure.** Non-destructive temporary overrides restore their base on expiry, conflicting claims ingested via `note` (reconciled slots) surface as `[DISPUTED]` pairs, `remember` blocks unconfirmed overwrites of confirmed facts, standing safety constraints require explicit `--triggers` (up to 5 per vault, `<= 100` tokens), and `forget` physically scrubs SQLite + FTS5 (`VACUUM`) and blocks replay.
+- **Zero background ML bloat.** Roughly `250 KiB` offline installer, Python stdlib + SQLite only. Warm MCP recall runs in a few milliseconds on CPU (cold CLI startup adds Python boot time, roughly `150 ms`) with zero third-party runtime dependencies.
+- **Physical personal-vs-work isolation.** `brill-brain setup` creates a bound `personal` vault by default (`~/Brains/<name>-ledger`) so agents recall without scope-flag friction. Need strict separation for employer work? Spin up a second physically isolated SQLite vault with `brill-brain setup --name work-ledger --scope work --yes --principal "Alex Rivera"`, and set `exclude_cwd_prefixes = ["~/Work"]` under `[sessions]` in your personal `brain.toml` so work chats never enter your personal session archive.
+- **Temporal truth and real erasure.** Non-destructive temporary overrides restore their base on expiry, conflicting claims ingested via `note` (reconciled slots) surface as `[DISPUTED]` pairs, `remember` blocks unconfirmed overwrites of confirmed facts, standing safety constraints require explicit `--triggers` (up to 5 per vault, `<= 100` tokens), and `forget` scrubs SQLite + FTS5 (`VACUUM`) and blocks replay of forgotten claims.
 - **10-second human trust loop.** Every write refreshes a read-only `OVERVIEW.md`. Edit safely with `export-md` and `edit-apply` (per-item version + SHA-256 checks and unified diff preview), and inspect exact injection decisions with write-free `preview`.
 - **Safe v1-to-v2 upgrade and consent-first session archive.** `brill-brain migrate` backs up v1 ledgers (`brain.sqlite3.v1.bak`) before upgrading to schema v2. Optional 5-harness past session indexing stays off until you pass `--import-sessions`.
 
@@ -89,12 +89,18 @@ brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 - **Native Hermes Agent memory plugin:** [hermes-agent-si](https://github.com/joelbrilliant/hermes-agent-si) (`hermes plugins install joelbrilliant/hermes-agent-si`) vendors `brill-brain` with automatic per-turn `prefetch`, quote gating, `brain_remember`, `brain_preview`, and `brain_forget`.
 - **Local session archive adapters:** Claude Code, Codex, Antigravity (default + custom profile roots such as T3 Code), Hermes, Grok.
 
+## What This Doesn't Protect
+
+- **Not a secret vault.** Secret scanners reject common API keys, private keys, JWTs, and database URLs with credentials, and tombstones store key names plus unsalted SHA-256 hashes of non-trivial forgotten text to block replay. Do not store passwords, PINs, or low-entropy secrets in memory.
+- **Past sessions are separate from ledger facts.** Forgetting a fact or record scrubs `brain.sqlite3` but does not retroactively scrub previously indexed chat transcripts in `sessions.sqlite3`; forget matching sessions separately with `brill-brain sessions forget <harness:id>` (and use `exclude_cwd_prefixes` in `[sessions]` to keep work directories out of personal session archives).
+- **Prompt context leaves the machine when your agent calls a cloud model.** Your database stays local on disk, and only the verified snippets recalled by your agent enter its model prompt.
+
 ## Optional Local Semantic Add-On (Off by Default)
 
 Core `brill-brain` uses zero ML models and zero runtime dependencies. If you have a large vault (500+ memories) and want paraphrase recall when your question shares no words with the saved note, install the optional extra and enable `[semantic]` in your vault's `brain.toml`:
 
 ```sh
-python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v0.3.5"
+python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v0.3.6"
 # Or from a local checkout:
 python3 -m pip install ".[semantic]"
 ```

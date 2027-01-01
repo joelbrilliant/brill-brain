@@ -2,11 +2,11 @@
 
 Pure functions over MemoryEvent + TruthRecord. Zero SQLite I/O.
 
-C05: drop chatter / raw; persist settled episodes.
-C06: Layer-3 overlap ignores value literals and transition verbs; supersede the
-     entire qualifying contradictory cluster.
-C07: Layer 2 fires only on dotted single-valued slots; undotted topic tags stay
-     multi-fact and never silently overwrite siblings.
+- Drop chatter and raw events; persist settled episodes for explicit recall.
+- Layer-3 overlap ignores value literals and transition verbs and supersedes
+  qualifying contradictory clusters.
+- Layer 2 fires only on dotted single-valued slots; undotted topic tags stay
+  multi-fact and never silently overwrite siblings.
 """
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ _STOPWORDS: frozenset[str] = frozenset({
     "yes", "yet", "you", "your", "yours", "yourself",
 })
 
-# Transition verbs / cues stripped from the Layer-3 overlap denominator (C06).
+# Transition verbs / cues stripped from the Layer-3 overlap denominator.
 _TRANSITION_TOKENS: frozenset[str] = frozenset({
     "move", "moved", "moves", "moving",
     "switch", "switched", "switches", "switching",
@@ -222,7 +222,7 @@ def _project_omitted(event: MemoryEvent) -> bool:
 def _classify_slot_subject_tags(
     event: MemoryEvent,
 ) -> tuple[str | None, str | None, list[str]]:
-    """C07: dotted slot vs undotted topic tag. Undotted subjects never become slots."""
+    """Dotted slot vs undotted topic tag. Undotted subjects never become slots."""
     tags: list[str] = []
     seen: set[str] = set()
     for raw in event.tags:
@@ -1234,7 +1234,7 @@ def reconcile_event(
         )
         return _accept(new_rec, updated=updated, superseded_ids=superseded_ids, warnings=warnings)
 
-    # --- Layer 2: canonical single-valued dotted slot only (C07) ---
+    # --- Layer 2: canonical single-valued dotted slot only ---
     layer2_matched = False
     if new_rec.slot is not None:
         matches = _slot_matches(new_rec, existing_records, clock)
@@ -1328,7 +1328,7 @@ def reconcile_event(
                 warnings=warnings,
             )
 
-    # --- Layer 3: slotless / drifted-slot implicit contradiction (C06) ---
+    # --- Layer 3: slotless / drifted-slot implicit contradiction ---
     if not layer2_matched:
         scored: list[tuple[float, int, float, str, TruthRecord, bool, bool, bool]] = []
         for old in existing_records:
