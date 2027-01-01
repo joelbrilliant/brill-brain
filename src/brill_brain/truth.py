@@ -132,12 +132,12 @@ _SECRET_RES = (
     re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"(?i)\baws_secret_access_key\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{32,}"),
+    re.compile(r"(?i)[\"']?aws_secret_access_key[\"']?\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{20,}['\"]?"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._-]{24,}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?)://[^/\s:@]+:[^/\s@]+@"),
+    re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb|redis|rediss|amqps?)(?:\+[a-z0-9._-]+)?://[^/\s:@]*:[^/\s@]+@"),
 )
 
 _TRIVIAL_SCALAR_VALUES = frozenset({
@@ -146,16 +146,16 @@ _TRIVIAL_SCALAR_VALUES = frozenset({
     "none", "null", "nil", "n/a", "na", "default", "ok", "auto",
     "required", "optional", "allowed", "denied", "pass", "fail",
     "low", "medium", "high", "prod", "production", "staging", "dev", "local",
+    "0", "1",
 })
-_PURE_SCALAR_NUM_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?%?$")
 
 
 def is_trivial_scalar_value(text: str | None) -> bool:
-    """True for common boolean/status/numeric scalars whose value hash must not poison unrelated keys."""
+    """True ONLY for explicit generic boolean/flag/status scalars whose value hash must not poison unrelated keys."""
     norm = " ".join(str(text or "").strip().lower().split())
     if not norm:
         return True
-    return len(norm) <= 3 or norm in _TRIVIAL_SCALAR_VALUES or bool(_PURE_SCALAR_NUM_RE.match(norm))
+    return norm in _TRIVIAL_SCALAR_VALUES
 
 _SHORT_DEICTIC_RES = (
     re.compile(r"\b(?:today|tonight|right now|at the moment|for today|this morning|this afternoon)\b", re.I),
@@ -235,6 +235,11 @@ def is_single_valued_slot(subject: str | None) -> bool:
 def normalize_content_hash(text: str) -> str:
     norm = " ".join(str(text or "").strip().lower().split())
     return hashlib.sha256(norm.encode("utf-8")).hexdigest() if norm else ""
+
+
+TRIVIAL_SCALAR_HASHES: frozenset[str] = frozenset(
+    normalize_content_hash(v) for v in _TRIVIAL_SCALAR_VALUES
+)
 
 
 def contains_secret(text: str | None) -> bool:
@@ -533,7 +538,7 @@ def load_truth_snapshot(con: sqlite3.Connection, *, space: Space | None = None) 
         for r in t_rows:
             if r["target_id"]:
                 tomb_ids.add(str(r["target_id"]))
-            if r["content_sha256"]:
+            if r["content_sha256"] and str(r["content_sha256"]) not in TRIVIAL_SCALAR_HASHES:
                 tomb_hashes.add(str(r["content_sha256"]))
     except sqlite3.OperationalError:
         pass

@@ -17,7 +17,7 @@ from pathlib import Path
 from brill_brain.truth import _SECRET_RES as SECRET_PATTERNS, contains_secret as _truth_contains_secret
 
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
-ADAPTER_VERSION = 4  # Bump whenever extraction/title cleaning/scrubbing changes to refresh cached sessions.
+ADAPTER_VERSION = 5  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
 TITLE_CHARS = 120
@@ -136,6 +136,7 @@ class SessionDescriptor:
     updated_at: float
     native_session_id: str = ""
     adapter_version: int = ADAPTER_VERSION
+    cwds: tuple[str, ...] = ()
 
 
 # Map from (source_path, native_or_full_session_id) OR source_path (for single-session files) -> descriptor.
@@ -285,6 +286,7 @@ def discover_hermes(path: Path, known: Known = None) -> list[SessionDescriptor]:
             started_at=float(started_at or 0),
             updated_at=float(updated_at or 0),
             adapter_version=ADAPTER_VERSION,
+            cwds=((cwd,) if (cwd and not contains_secret(cwd)) else ()),
         )
         for session_id, source, title, cwd, started_at, updated_at, max_message_id, message_count in rows
     ]
@@ -329,17 +331,25 @@ def discover_claude(root: Path, known: Known = None) -> list[SessionDescriptor]:
             descriptors.append(same)
             continue
         found = None
+        observed_cwds: list[str] = []
+        seen_cwds: set[str] = set()
         for _, row in read_json_lines(path):
-            if _claude_dialogue(row):
+            rc = str(row.get("cwd") or "").strip()
+            if rc and not contains_secret(rc) and rc not in seen_cwds:
+                seen_cwds.add(rc)
+                observed_cwds.append(rc)
+            if found is None and _claude_dialogue(row):
                 found = row
-                break
         if found is None:
             continue
         title = ""
         msg = found.get("message")
         if found.get("type") == "user" and isinstance(msg, dict) and isinstance(msg.get("content"), str):
             title = safe_title_line(clean_message_content("user", msg["content"]))
-        raw_cwd = str(found.get("cwd") or "")
+        raw_cwd = str(found.get("cwd") or "").strip()
+        primary_cwd = "" if contains_secret(raw_cwd) else raw_cwd
+        if not primary_cwd and observed_cwds:
+            primary_cwd = observed_cwds[0]
         descriptors.append(
             SessionDescriptor(
                 harness="claude",
@@ -347,10 +357,11 @@ def discover_claude(root: Path, known: Known = None) -> list[SessionDescriptor]:
                 source_path=str(path),
                 fingerprint=fp,
                 title=title or path.stem,
-                cwd="" if contains_secret(raw_cwd) else raw_cwd,
+                cwd=primary_cwd,
                 started_at=parse_timestamp(found.get("timestamp")),
                 updated_at=path.stat().st_mtime,
                 adapter_version=ADAPTER_VERSION,
+                cwds=tuple(observed_cwds),
             )
         )
     return descriptors
@@ -386,13 +397,26 @@ def discover_codex(root: Path, known: Known = None) -> list[SessionDescriptor]:
             descriptors.append(same)
             continue
         meta = None
+        observed_cwds: list[str] = []
+        seen_cwds: set[str] = set()
         for _, row in read_json_lines(path):
-            if row.get("type") == "session_meta" and isinstance(row.get("payload"), dict):
-                meta = row["payload"]
-                break
+            payload = row.get("payload")
+            if meta is None and row.get("type") == "session_meta" and isinstance(payload, dict):
+                meta = payload
+            for cand_cwd in (
+                row.get("cwd"),
+                payload.get("cwd") if isinstance(payload, dict) else None,
+            ):
+                rc = str(cand_cwd or "").strip()
+                if rc and not contains_secret(rc) and rc not in seen_cwds:
+                    seen_cwds.add(rc)
+                    observed_cwds.append(rc)
         if not meta:
             continue
-        raw_cwd = str(meta.get("cwd") or "")
+        raw_cwd = str(meta.get("cwd") or "").strip()
+        primary_cwd = "" if contains_secret(raw_cwd) else raw_cwd
+        if not primary_cwd and observed_cwds:
+            primary_cwd = observed_cwds[0]
         descriptors.append(
             SessionDescriptor(
                 harness="codex",
@@ -400,10 +424,11 @@ def discover_codex(root: Path, known: Known = None) -> list[SessionDescriptor]:
                 source_path=str(path),
                 fingerprint=fp,
                 title=safe_title_line(path.stem, fallback="codex session"),
-                cwd="" if contains_secret(raw_cwd) else raw_cwd,
+                cwd=primary_cwd,
                 started_at=parse_timestamp(meta.get("timestamp")),
                 updated_at=path.stat().st_mtime,
                 adapter_version=ADAPTER_VERSION,
+                cwds=tuple(observed_cwds),
             )
         )
     return descriptors
@@ -450,7 +475,19 @@ def discover_grok(root: Path, known: Known = None) -> list[SessionDescriptor]:
             pass
         session_id = path.parent.name
         updated = parse_timestamp(summary.get("last_active_at")) or parse_timestamp(summary.get("updated_at"))
-        raw_cwd = str(summary.get("git_root_dir") or "").rstrip("/")
+        observed_cwds: list[str] = []
+        seen_cwds: set[str] = set()
+        for raw_c in (summary.get("git_root_dir"), summary.get("cwd")):
+            rc = str(raw_c or "").strip().rstrip("/")
+            if rc and not contains_secret(rc) and rc not in seen_cwds:
+                seen_cwds.add(rc)
+                observed_cwds.append(rc)
+        for _, row in read_json_lines(path, needs=(b'"cwd"',)):
+            rc = str(row.get("cwd") or "").strip().rstrip("/")
+            if rc and not contains_secret(rc) and rc not in seen_cwds:
+                seen_cwds.add(rc)
+                observed_cwds.append(rc)
+        primary_cwd = observed_cwds[0] if observed_cwds else ""
         descriptors.append(
             SessionDescriptor(
                 harness="grok",
@@ -458,10 +495,11 @@ def discover_grok(root: Path, known: Known = None) -> list[SessionDescriptor]:
                 source_path=str(path),
                 fingerprint=fp,
                 title=safe_title_line(str(summary.get("generated_title") or ""), fallback=session_id),
-                cwd="" if contains_secret(raw_cwd) else raw_cwd,
+                cwd=primary_cwd,
                 started_at=parse_timestamp(summary.get("created_at")),
                 updated_at=updated or path.stat().st_mtime,
                 adapter_version=ADAPTER_VERSION,
+                cwds=tuple(observed_cwds),
             )
         )
     return descriptors

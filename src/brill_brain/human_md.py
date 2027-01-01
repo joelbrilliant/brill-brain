@@ -50,6 +50,7 @@ from brill_brain.truth import (
     LIVE_RECORD_STATUSES,
     MAX_STANDING_PER_VAULT,
     STORABLE_RECORD_KINDS,
+    TRIVIAL_SCALAR_HASHES,
     VALID_SPACES,
     FactView,
     TruthRecord,
@@ -60,6 +61,7 @@ from brill_brain.truth import (
     evaluate_fact_truth,
     format_iso_utc,
     is_single_valued_slot,
+    is_trivial_scalar_value,
     load_truth_snapshot,
     normalize_content_hash,
     normalize_iso_utc,
@@ -612,7 +614,7 @@ def _load_bounded_record_snapshot(
             ).fetchall():
                 if tr["target_id"]:
                     tomb_ids.add(str(tr["target_id"]))
-                if tr["content_sha256"]:
+                if tr["content_sha256"] and str(tr["content_sha256"]) not in TRIVIAL_SCALAR_HASHES:
                     tomb_hashes.add(str(tr["content_sha256"]))
         except sqlite3.OperationalError:
             pass
@@ -702,7 +704,7 @@ def render_overview_md(instance_dir: str | Path, *, now_ts: float | None = None)
                     thash = str(trow["content_sha256"] or "")
                     if ttype == "fact" and tid:
                         fact_tomb_keys.add((tspace, tid.lower()))
-                    if thash:
+                    if thash and thash not in TRIVIAL_SCALAR_HASHES:
                         tomb_space_hashes.add((tspace, thash))
                         tomb_hashes_by_space.setdefault(tspace, set()).add(thash)
         except sqlite3.OperationalError:
@@ -1384,7 +1386,7 @@ def export_markdown(
                     fact_tomb_keys.add((tspace, tid.lower()))
                 elif ttype == "record" and tid:
                     rec_tomb_space_ids.add((tspace, tid.lower()))
-                if thash:
+                if thash and thash not in TRIVIAL_SCALAR_HASHES:
                     tomb_space_hashes.add((tspace, thash))
         except sqlite3.OperationalError:
             pass
@@ -1709,7 +1711,7 @@ def _load_tombstone_sets(
             tspace = str(row["space"])
             tid = str(row["target_id"] or "")
             chash = str(row["content_sha256"] or "")
-            if chash:
+            if chash and chash not in TRIVIAL_SCALAR_HASHES:
                 content_hash_tombs.add((tspace, chash))
             if row["target_type"] == "fact" and tid:
                 fact_tombs.add((tspace, tid.lower()))
@@ -3009,7 +3011,10 @@ def commit_edit_apply(
                 live = locked_fact_rows[key_tuple]
                 sp, fkey = key_tuple
                 new_ver = int(live["version"]) + 1
-                chash = str(live["content_sha256"] or "") or normalize_content_hash(str(live["value"]))
+                live_val = str(live["value"] or "")
+                chash = "" if is_trivial_scalar_value(live_val) else (
+                    str(live["content_sha256"] or "") or normalize_content_hash(live_val)
+                )
                 hist_rows_f = con.execute(
                     "SELECT old_value, new_value, source_id FROM fact_history WHERE space = ? AND fact_key = ?",
                     (sp, fkey),
@@ -3021,13 +3026,13 @@ def commit_edit_apply(
                 extra_f_hashes: set[str] = set()
                 for hr in hist_rows_f:
                     for vs in (str(hr["old_value"] or ""), str(hr["new_value"] or "")):
-                        if vs and vs != REDACTED_MARKER:
+                        if vs and vs != REDACTED_MARKER and not is_trivial_scalar_value(vs):
                             h = normalize_content_hash(vs)
                             if h and h != chash:
                                 extra_f_hashes.add(h)
                 for ovr in ov_rows_f:
                     vs = str(ovr["value"] or "")
-                    if vs and vs != REDACTED_MARKER:
+                    if vs and vs != REDACTED_MARKER and not is_trivial_scalar_value(vs):
                         h = normalize_content_hash(vs)
                         if h and h != chash:
                             extra_f_hashes.add(h)

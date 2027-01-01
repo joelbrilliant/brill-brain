@@ -747,8 +747,9 @@ def remember(
 
         clean_rid = _validate_record_id(record_id) if record_id else None
 
-        # Enforce same-space content tombstones across entities/kinds (preserving explicit same-kind recreation).
-        if chash and not (allow_tombstoned_recreate and confirmed):
+        # Enforce same-space content tombstones across entities/kinds (preserving explicit same-kind recreation
+        # and ignoring legacy trivial-scalar tombstones).
+        if chash and not is_trivial_scalar_value(body) and not (allow_tombstoned_recreate and confirmed):
             trows = con.execute(
                 "SELECT target_type, target_id FROM content_tombstones WHERE space = ? AND content_sha256 = ?",
                 (eff_space, chash),
@@ -1227,7 +1228,7 @@ def correct(
                 raise LedgerError(f"version conflict on record {target!r}: expected {expected_version}, got {rec['version']}")
             rspace = str(rec["space"])
             new_chash = normalize_content_hash(new_val)
-            if new_chash:
+            if new_chash and not is_trivial_scalar_value(new_val):
                 trow = con.execute(
                     "SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
                     (rspace, new_chash),
@@ -1402,7 +1403,7 @@ def _load_reconcile_candidates(
     ).fetchone()
     if tid_row and tid_row["target_id"]:
         tomb_ids.add(str(tid_row["target_id"]))
-    if content_hash:
+    if content_hash and not is_trivial_scalar_value(norm_event.content):
         th_row = con.execute(
             "SELECT content_sha256 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
             (eff_space, content_hash),
@@ -1650,16 +1651,8 @@ def note(instance_dir: str | Path, event: MemoryEvent, *, enforce_content_tombst
                 "warnings": ["ERR_SECRET_REJECTED: secret material is not permitted in memory"],
                 "idempotent_replay": False,
             }
-            # Never cache rejected validation/policy outcomes in idempotency_keys so a caller can
-            # fix invalid parameters (e.g. add missing standing triggers) and retry cleanly.
-            if event.idempotency_key and decision.action in ("dedup", "skip_ephemeral"):
-                con.execute(
-                    "INSERT OR REPLACE INTO idempotency_keys (actor, req_id, created_at, result_json) VALUES (?, ?, ?, ?)",
-                    (scoped_actor, event.idempotency_key, now, json.dumps(result, sort_keys=True)),
-                )
-                con.commit()
-            else:
-                con.rollback()
+            # Never cache rejected validation/policy outcomes in idempotency_keys.
+            con.rollback()
             return result
 
         pid = _ensure_project(con, event.project or "general", space=eff_space, now=now)
@@ -1725,16 +1718,8 @@ def note(instance_dir: str | Path, event: MemoryEvent, *, enforce_content_tombst
                 "warnings": list(decision.warnings),
                 "idempotent_replay": False,
             }
-            # Never cache rejected validation/policy outcomes in idempotency_keys so a caller can
-            # fix invalid parameters (e.g. add missing standing triggers) and retry cleanly.
-            if event.idempotency_key and decision.action in ("dedup", "skip_ephemeral"):
-                con.execute(
-                    "INSERT OR REPLACE INTO idempotency_keys (actor, req_id, created_at, result_json) VALUES (?, ?, ?, ?)",
-                    (scoped_actor, event.idempotency_key, now, json.dumps(result, sort_keys=True)),
-                )
-                con.commit()
-            else:
-                con.rollback()
+            # Never cache rejected validation/policy outcomes in idempotency_keys.
+            con.rollback()
             return result
 
         new_rec = decision.new_record
@@ -1877,7 +1862,7 @@ def override_fact(
             raise LedgerError(f"no live settled base fact found for key {fkey!r}")
         fspace = str(fact["space"])
         ov_chash = normalize_content_hash(fval)
-        if ov_chash:
+        if ov_chash and not is_trivial_scalar_value(fval):
             trow = con.execute(
                 "SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
                 (fspace, ov_chash),
@@ -2925,8 +2910,8 @@ def forget_scoped(
             selected_fact_keys = fact_cand_keys
             selected_ov_ids = ov_cand_ids
 
-        # Same-space content-hash fan-out for duplicate records/overrides ONLY (never cross-key fact deletion
-        # and never fanning out trivial scalars like 'true'/'false'/'1' across unrelated items).
+        # Same-space content-hash fan-out for duplicate records ONLY (never cross-key fact or override
+        # collateral deletion, and never fanning out trivial scalars like 'true'/'false'/'1').
         victim_hashes: set[str] = set()
         for rid in selected_rec_ids:
             rbody = str(rec_by_id[rid]["body"] or "")
@@ -2954,12 +2939,6 @@ def forget_scoped(
                     h = str(rrow["content_sha256"] or "") or normalize_content_hash(rbody)
                     if h and h in victim_hashes:
                         selected_rec_ids.add(rid)
-            for oid, orow in ov_by_id.items():
-                oval_s = str(orow["value"] or "")
-                if not is_trivial_scalar_value(oval_s):
-                    h = normalize_content_hash(oval_s)
-                    if h and h in victim_hashes:
-                        selected_ov_ids.add(oid)
 
         removed_ids: list[str] = []
         for fk in sorted(selected_fact_keys):

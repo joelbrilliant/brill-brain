@@ -159,3 +159,189 @@ def test_v036_unified_secret_scanner_non_cached_rejected_note_and_correct_action
     fetched = search.get_item(inst, "record", act["id"])["item"]
     assert fetched["owner"] == "Sam"
     assert fetched["due_date"] == "2027-01-10"
+
+    # Opus 5.6 + Chad Pass 1: secondary-field secret in note() with idempotency_key must cleanly reject (no UnboundLocalError)
+    sec_tok = "redis://:" + "SuperSecretRedis99@cache.internal:6379/0"
+    assert truth_contains_secret(sec_tok) and sess_contains_secret(sec_tok)
+    assert truth_contains_secret("postgresql+psycopg2://svc:MyDbPass99@pg.internal/prod")
+    assert truth_contains_secret('{"aws_secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}')
+    ev_sec = MemoryEvent(
+        event_id="sec-secondary-1",
+        timestamp="2027-01-01T00:02:00Z",
+        space="personal",
+        kind="note",
+        content="Clean content body.",
+        source_text=f"From config {sec_tok}",
+        idempotency_key="ik-sec-secondary",
+    )
+    r_sec = ledger.note(inst, ev_sec)
+    assert r_sec["stored"] is False and r_sec["action"] == "rejected"
+    # Retry with same idempotency_key after cleaning source_text succeeds
+    ev_sec_ok = MemoryEvent(
+        event_id="sec-secondary-1",
+        timestamp="2027-01-01T00:03:00Z",
+        space="personal",
+        kind="note",
+        content="Clean content body.",
+        source_text="Clean source text.",
+        idempotency_key="ik-sec-secondary",
+    )
+    r_sec_ok = ledger.note(inst, ev_sec_ok)
+    assert r_sec_ok["stored"] is True
+
+
+def test_v036_pass1_tombstone_hardening_upgraded_vault_edit_apply_and_overrides(tmp_path: Path):
+    """Opus 5.6 + Chad Pass 1: edit-apply forget, upgraded legacy 'true' tombstones, 3-char/numeric blocking, override isolation."""
+    from brill_brain import human_md, truth
+
+    inst = tmp_path / "vault"
+    store.init_instance(inst, name="vault", scope="personal", principal="Alex")
+
+    # 1. Upgraded v0.3.5 vault simulation: pre-existing 'true' hash in content_tombstones must NOT poison recall/OVERVIEW/override!
+    ledger.remember(inst, key="mfa.required", value="true", confirmed=True)
+    ledger.remember(inst, key="flag.toggle", value="false", confirmed=True)
+    con = store.connect_rw(inst)
+    try:
+        con.execute(
+            "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, reason_code, actor, forgotten_at) "
+            "VALUES ('personal', 'fact', 'legacy.deleted', ?, 'user_forget', 'alex', '2026-12-31T00:00:00Z')",
+            (truth.normalize_content_hash("true"),),
+        )
+        con.commit()
+    finally:
+        con.close()
+    assert "mfa.required" in human_md.render_overview_md(inst)
+    r_mfa = search.recall(inst, "Is MFA required?", mode="explicit_recall")
+    assert r_mfa["abstained"] is False and "mfa.required" in r_mfa["injected_text"]
+    ov = ledger.override_fact(inst, "flag.toggle", "true", expires_at="2028-01-01T00:00:00Z", space="personal")
+    assert ov["status"] == "applied"
+
+    # 2. edit-apply forget of `flag.alpha=true` must NOT tombstone 'true' or hide `mfa.required`!
+    ledger.remember(inst, key="flag.alpha", value="true", confirmed=True)
+    md_path = tmp_path / "edits.md"
+    human_md.export_markdown(inst, md_path)
+    raw_md = md_path.read_text(encoding="utf-8")
+    # Locate the flag.alpha block and flip its `action = "keep"` to `action = "forget"`
+    marker = 'key = "flag.alpha"'
+    idx = raw_md.index(marker)
+    next_keep = raw_md.index('action = "keep"', idx)
+    edited_md = raw_md[:next_keep] + 'action = "forget"' + raw_md[next_keep + len('action = "keep"'):]
+    assert edited_md != raw_md
+    md_path.write_text(edited_md, encoding="utf-8")
+    plan = human_md.plan_edit_apply(inst, md_path)
+    assert len(plan.forgets) == 1
+    human_md.commit_edit_apply(inst, md_path, actor="alex")
+    assert "mfa.required" in human_md.render_overview_md(inst)
+    assert search.recall(inst, "Is MFA required?", mode="explicit_recall")["abstained"] is False
+
+    # 3. 3-character names and numeric IDs MUST NOT be treated as trivial scalars!
+    for key, val in (("contact.lead", "Amy"), ("security.pin", "4829"), ("account.number", "4918273645")):
+        ledger.remember(inst, key=key, value=val, confirmed=True)
+        ledger.forget(inst, key, space="personal")
+        with pytest.raises(ledger.LedgerError, match="ERR_TOMBSTONED_REPLAY"):
+            ledger.remember(inst, key=f"other.{key}", value=val, confirmed=True)
+        with pytest.raises(ledger.LedgerError, match="ERR_TOMBSTONED_REPLAY"):
+            ledger.override_fact(inst, "flag.toggle", val, expires_at="2028-01-01T00:00:00Z", space="personal")
+
+    # 4. Forgetting billing.region=Brisbane MUST NOT delete unrelated weather.region override='Brisbane'!
+    ledger.remember(inst, key="billing.region", value="Brisbane", confirmed=True)
+    ledger.remember(inst, key="weather.region", value="Sydney", confirmed=True)
+    ledger.override_fact(inst, "weather.region", "Brisbane", expires_at="2028-01-01T00:00:00Z", space="personal")
+    f_res = ledger.forget_scoped(inst, topic="billing", space="personal")
+    assert f_res["removed_ids"] == ["billing.region"]
+    con_ro = store.connect_ro(inst)
+    try:
+        ov_row = con_ro.execute(
+            "SELECT status, value FROM fact_overrides WHERE space = 'personal' AND fact_key = 'weather.region'"
+        ).fetchone()
+        assert ov_row is not None and ov_row["status"] == "active" and ov_row["value"] == "Brisbane"
+    finally:
+        con_ro.close()
+
+
+def test_v036_pass1_session_isolation_multicwd_changed_cwd_antigravity_and_crash_scrub(tmp_path: Path):
+    """Chad P0 #1/#2/#3 + Opus 5.6 P1 #4: multi-cwd Claude, changed-cwd purge, Antigravity fail-closed, crash FTS recovery."""
+    inst = tmp_path / "personal"
+    store.init_instance(inst, name="personal", scope="personal", principal="Alex", record_sessions=True)
+
+    claude_root = tmp_path / "claude"
+    ag_root = tmp_path / "ag_brain"
+    work_dir = tmp_path / "Work" / "CorpSecret"
+    pers_dir = tmp_path / "Projects" / "hobby"
+    work_dir.mkdir(parents=True)
+    pers_dir.mkdir(parents=True)
+    (claude_root / "p1").mkdir(parents=True)
+    (ag_root / "conv-1" / ".system_generated" / "logs").mkdir(parents=True)
+
+    # Multi-cwd Claude session: turn 1 personal, turn 2 excluded work!
+    multi_file = claude_root / "p1" / "multi.jsonl"
+    multi_file.write_text(
+        json.dumps({"type": "user", "cwd": str(pers_dir), "message": {"role": "user", "content": "Start personal task"}}) + "\n"
+        + json.dumps({"type": "user", "cwd": str(work_dir), "message": {"role": "user", "content": "SecretWorkTokenMulti99 in work dir"}}) + "\n",
+        encoding="utf-8",
+    )
+    # Session that starts personal (allowed), gets cached, then later moves to excluded work!
+    drift_file = claude_root / "p1" / "drift.jsonl"
+    drift_file.write_text(
+        json.dumps({"type": "user", "cwd": str(pers_dir), "message": {"role": "user", "content": "InitialDraftToken88"}}) + "\n",
+        encoding="utf-8",
+    )
+    # Antigravity session (empty cwd) — MUST fail closed when exclude_cwd_prefixes is configured!
+    (ag_root / "conv-1" / ".system_generated" / "logs" / "transcript_full.jsonl").write_text(
+        json.dumps({"type": "USER_INPUT", "created_at": "2027-01-01T00:00:00Z", "content": "AntigravitySecretWork77"}) + "\n",
+        encoding="utf-8",
+    )
+
+    toml_path = inst / "brain.toml"
+    toml_path.write_text(
+        toml_path.read_text(encoding="utf-8") + f'exclude_cwd_prefixes = ["{work_dir}"]\n',
+        encoding="utf-8",
+    )
+    roots = SessionRoots(
+        claude_root=claude_root,
+        codex_root=tmp_path / "none1",
+        grok_root=tmp_path / "none2",
+        hermes_db=tmp_path / "none3.db",
+        antigravity_root=ag_root,
+    )
+
+    s1 = sync_sessions(inst, roots=roots)
+    assert search_sessions(inst, "SecretWorkTokenMulti99") == []
+    assert search_sessions(inst, "AntigravitySecretWork77") == []
+    assert len(search_sessions(inst, "InitialDraftToken88")) == 1
+
+    # Now drift_file adds a turn inside work_dir -> next sync MUST purge cached drift_file + scrub bytes!
+    import os, time
+    drift_file.write_text(
+        drift_file.read_text(encoding="utf-8")
+        + json.dumps({"type": "user", "cwd": str(work_dir), "message": {"role": "user", "content": "DriftedWorkSecret66"}}) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(drift_file, (time.time() + 5, time.time() + 5))
+    s2 = sync_sessions(inst, roots=roots)
+    assert s2["purged_excluded"] == 1
+    assert search_sessions(inst, "InitialDraftToken88") == []
+    assert search_sessions(inst, "DriftedWorkSecret66") == []
+    assert b"InitialDraftToken88" not in (inst / "sessions.sqlite3").read_bytes()
+
+    # Interrupted purge crash simulation (Chad P0 #3): commit DELETE from messages_fts + pending_physical_scrub
+    # WITHOUT running FTS5 rebuild/VACUUM, verify stale token remains in raw SQLite bytes, then confirm next sync scrubs it!
+    con = sqlite3.connect(str(inst / "sessions.sqlite3"))
+    try:
+        con.execute("INSERT INTO messages_fts (session_fk, seq, role, content) VALUES ('claude:ghost', 1, 'user', 'OrphanedCrashToken55')")
+        con.commit()
+        con.execute("DELETE FROM messages_fts WHERE session_fk = 'claude:ghost'")
+        con.execute("INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('pending_physical_scrub', 'simulated crash', '2027-01-01T00:00:00Z')")
+        con.commit()
+    finally:
+        con.close()
+    # Flush WAL to confirm stale FTS5 segment token is present on disk before recovery
+    con_chk = sqlite3.connect(str(inst / "sessions.sqlite3"))
+    try:
+        con_chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        con_chk.close()
+    assert b"OrphanedCrashToken55" in (inst / "sessions.sqlite3").read_bytes()
+    s3 = sync_sessions(inst, roots=roots)
+    assert s3["physical_scrub_complete"] is True
+    assert b"OrphanedCrashToken55" not in (inst / "sessions.sqlite3").read_bytes()

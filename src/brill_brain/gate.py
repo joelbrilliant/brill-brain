@@ -1035,7 +1035,7 @@ def _build_vault_stats(
                     tsp = str(tr[0])
                     if tr[1]:
                         tomb_space_ids.add((tsp, str(tr[1]).lower()))
-                    if tr[2]:
+                    if tr[2] and str(tr[2]) not in truth.TRIVIAL_SCALAR_HASHES:
                         tomb_space_hashes.add((tsp, str(tr[2])))
             except sqlite3.Error:
                 pass
@@ -2243,28 +2243,29 @@ def _hydrate_and_evaluate_refs(
                     tspace = str(tr[0])
                     if tr[1]:
                         tomb_space_ids.add((tspace, str(tr[1]).lower()))
-                    if tr[2]:
+                    if tr[2] and str(tr[2]) not in truth.TRIVIAL_SCALAR_HASHES:
                         tomb_space_hashes.add((tspace, str(tr[2])))
 
             if all_hashes:
-                hlist = sorted(all_hashes)
-                hmarks = ",".join("?" for _ in hlist)
-                if v2_space:
-                    hrows = con.execute(
-                        f"SELECT space, target_id, content_sha256 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({hmarks})",
-                        (v2_space, *hlist),
-                    ).fetchall()
-                else:
-                    hrows = con.execute(
-                        f"SELECT space, target_id, content_sha256 FROM content_tombstones WHERE content_sha256 IN ({hmarks})",
-                        hlist,
-                    ).fetchall()
-                for tr in hrows:
-                    tspace = str(tr[0])
-                    if tr[1]:
-                        tomb_space_ids.add((tspace, str(tr[1]).lower()))
-                    if tr[2]:
-                        tomb_space_hashes.add((tspace, str(tr[2])))
+                hlist = sorted(h for h in all_hashes if h not in truth.TRIVIAL_SCALAR_HASHES)
+                if hlist:
+                    hmarks = ",".join("?" for _ in hlist)
+                    if v2_space:
+                        hrows = con.execute(
+                            f"SELECT space, target_id, content_sha256 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({hmarks})",
+                            (v2_space, *hlist),
+                        ).fetchall()
+                    else:
+                        hrows = con.execute(
+                            f"SELECT space, target_id, content_sha256 FROM content_tombstones WHERE content_sha256 IN ({hmarks})",
+                            hlist,
+                        ).fetchall()
+                    for tr in hrows:
+                        tspace = str(tr[0])
+                        if tr[1]:
+                            tomb_space_ids.add((tspace, str(tr[1]).lower()))
+                        if tr[2] and str(tr[2]) not in truth.TRIVIAL_SCALAR_HASHES:
+                            tomb_space_hashes.add((tspace, str(tr[2])))
 
         if rec_rows_by_id and stats.has_superseded_tombstones:
             rids = sorted(rec_rows_by_id.keys())
