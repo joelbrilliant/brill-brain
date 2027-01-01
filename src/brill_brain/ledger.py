@@ -815,6 +815,15 @@ def remember(
         else:
             eff_standing = bool(standing)
             trig_list = validated_triggers if eff_standing else list(dict.fromkeys(t.strip().lower() for t in raw_triggers if t.strip()))
+        if eff_standing:
+            if kind != "constraint":
+                raise LedgerError("ERR_STANDING_INVALID: standing=True is permitted only on kind='constraint'")
+            if not (confirmed and eff_source_type == "user_direct") or is_tentative:
+                raise LedgerError("ERR_STANDING_PROVENANCE: standing constraints require confirmed user_direct provenance")
+            try:
+                trig_list = validate_standing_triggers(trig_list)
+            except TruthValidationError as exc:
+                raise LedgerError(str(exc)) from exc
         trig_json = json.dumps(trig_list)
 
         if not clean_rid:

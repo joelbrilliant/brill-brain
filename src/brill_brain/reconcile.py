@@ -564,7 +564,7 @@ def _build_record(
         keys=keys,
         tags=list(tags),
         standing=standing,
-        triggers=list(event.triggers),
+        triggers=list(dict.fromkeys(str(t).strip().lower() for t in (event.triggers or ()) if str(t).strip())),
         deictic_anchor=deictic_anchor,
         content_sha256=normalize_content_hash(event.content),
         next_step=event.next_step,
@@ -1097,7 +1097,7 @@ def reconcile_event(
             and _record_hash(rec) == content_hash
             and rec_exp == effective_expires
             and bool(rec.standing) == bool(event.standing)
-            and list(rec.triggers) == validated_trigs
+            and list(dict.fromkeys(str(t).strip().lower() for t in (rec.triggers or ()) if str(t).strip())) == validated_trigs
         ):
             return ReconcileDecision(action="dedup", existing_id=rec.id, warnings=warnings)
 

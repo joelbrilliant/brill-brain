@@ -3610,6 +3610,22 @@ def _evaluate_candidate(
         if contradicts_focus:
             return None, "focus_mismatch"
 
+        # Prevent bare literal 'preferences' in auto_turn from admitting an unrelated qualified preference
+        # (e.g. 'What are my Acme travel preferences?' against an Acme communication preference).
+        if any(g.term in _PREF_QUERY_TERMS for g in pred_groups):
+            has_non_pref_hit = any(
+                g.index in matched_pred_set and g.term not in _PREF_QUERY_TERMS
+                for g in pred_groups
+            )
+            has_unmatched_qual = any(
+                g.index not in matched_pred_set
+                and g.term not in _PREF_QUERY_TERMS
+                and g.term not in _PREF_SCOPE_FILLER
+                for g in pred_groups
+            )
+            if has_unmatched_qual and not has_non_pref_hit:
+                return None, "below_gate"
+
         # A2: Record-centric preference / constraint applicability (fixes C11 without full-prompt dilution!)
         if cand.kind in ("preference", "constraint"):
             if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1 and (exact_slot_leaf_hit or raw_matched_pred_idf >= 1.2):

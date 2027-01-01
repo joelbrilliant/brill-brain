@@ -289,8 +289,10 @@ def test_v035_pass2_review_regressions(tmp_path: Path):
     r_work_pref = search.recall(inst, "What are my work preferences?", mode="explicit_recall")
     assert r_work_pref["abstained"] is True and r_work_pref["tokens_injected"] == 0
 
-    # Chad #3: Auto-turn MUST NOT hijack on "What are my Acme travel preferences?"
+    # Chad #3 + Pass 2 #1: Auto-turn MUST NOT hijack on "What are my Acme travel preferences?"
+    # (even when the saved Acme preference literally contains the word "preferences"!)
     ledger.remember(inst, "Prefer concise replies with runnable commands.", kind="preference", project="acme", confirmed=True)
+    ledger.remember(inst, "My communication preferences are short emails.", kind="preference", project="acme", confirmed=True)
     r_auto_hijack = search.recall(inst, "What are my Acme travel preferences?", mode="auto_turn")
     assert r_auto_hijack["abstained"] is True and r_auto_hijack["tokens_injected"] == 0
 
@@ -319,7 +321,32 @@ def test_v035_pass2_review_regressions(tmp_path: Path):
         record_id="rec-friday-rule",
     )
     assert replay["action"] == "unchanged"
+    # Chad Pass 2 #2: Omitting kind (defaults to 'note') or omitting confirmed MUST fail closed & keep rule firing!
+    with pytest.raises(ledger.LedgerError, match="ERR_STANDING_INVALID"):
+        ledger.remember(inst, "Never deploy on Fridays.", confirmed=True, record_id="rec-friday-rule")
+    with pytest.raises(ledger.LedgerError, match="ERR_STANDING_PROVENANCE"):
+        ledger.remember(inst, "Never deploy on Fridays.", kind="constraint", confirmed=False, record_id="rec-friday-rule")
     assert search.recall(inst, "Can we deploy tonight?", mode="auto_turn")["abstained"] is False
+
+    # Chad Pass 2 #3: Repeating identical mixed-case standing triggers on note() MUST deduplicate, never hit cap!
+    for i in range(6):
+        rn_mix = ledger.note(
+            inst,
+            MemoryEvent(
+                event_id=f"ev-weekly-{i}",
+                timestamp=f"2027-01-01T00:0{i}:00Z",
+                space="personal",
+                kind="constraint",
+                content="Never send the Weekly Report before finance sign-off.",
+                standing=True,
+                triggers=("Weekly Report",),
+            ),
+        )
+        if i == 0:
+            assert rn_mix["stored"] is True
+        else:
+            assert rn_mix["action"] == "dedup"
+    assert search.recall(inst, "Send the weekly report now", mode="auto_turn")["abstained"] is False
 
     # Chad #6a: note() upgrading identical text to standing=True + triggers MUST NOT silently dedup!
     n1 = ledger.note(
