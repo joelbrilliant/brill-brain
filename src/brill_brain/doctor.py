@@ -141,13 +141,15 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
         fkey = f"doctor.{token.replace('-', '_')}"
         val_init = f"initial-alpha-{token}"
         val_upd = f"updated-beta-{token}"
-        pref_text = f"Prefer concise communication replies with runnable commands ({token})."
+        pref_tag = f"smoke{token.split('-')[-1]}"
+        pref_text = f"Prefer concise replies with runnable commands for {pref_tag}."
         smoke_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
         smoke_project = smoke_space if smoke_space in ("personal", "work", "general") else "general"
+        smoke_pref_query = f"What are my {pref_tag} communication preferences?"
         mcp_recall_args: dict = {
-            "query": "What are my communication preferences?",
+            "query": smoke_pref_query,
             "mode": "explicit_recall",
-            "max_items": 20,
+            "max_items": 5,
         }
         mcp_silence_args: dict = {
             "query": "Please alphabetise the words orchid, marble, and lantern.",
@@ -194,7 +196,7 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                     and bool(fg_data.get("facts"))
                     and fg_data["facts"][0]["value"] == val_upd
                     and (not rec_data.get("abstained"))
-                    and (token in str(rec_data.get("injected_text", "")))
+                    and (pref_tag in str(rec_data.get("injected_text", "")))
                     and bool(sil_data.get("abstained"))
                     and int(sil_data.get("tokens_injected", -1)) == 0
                 )
@@ -203,10 +205,10 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                 fg_data = search.fact_get(inst, fkey, space=smoke_space, detail=True)
                 rec_data = search.recall(
                     inst,
-                    "What are my communication preferences?",
+                    smoke_pref_query,
                     mode="explicit_recall",
                     scope=mcp_recall_args.get("scope"),
-                    max_items=20,
+                    max_items=5,
                 )
                 sil_data = search.recall(
                     inst,
@@ -218,7 +220,7 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                     any(h["id"] == fkey for h in s_data["hits"])
                     and fg_data["facts"][0]["value"] == val_upd
                     and (not rec_data.get("abstained"))
-                    and (token in str(rec_data.get("injected_text", "")))
+                    and (pref_tag in str(rec_data.get("injected_text", "")))
                     and bool(sil_data.get("abstained"))
                     and int(sil_data.get("tokens_injected", -1)) == 0
                 )
@@ -235,7 +237,7 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                         ("search", {"query": val_upd, "entities": ["fact", "source"], "space": smoke_space}),
                         ("fact_get", {"key": fkey, "space": smoke_space}),
                         ("get", {"entity": "source", "id": orig_src_id, "space": smoke_space}),
-                        ("search", {"query": token, "entities": ["record", "source"], "space": smoke_space}),
+                        ("search", {"query": pref_tag, "entities": ["record", "source"], "space": smoke_space}),
                     ],
                 )
                 s_after = json.loads(mcp_after["results"][0]["text"]) if mcp_after["ok"] else {"hits": ["err"]}
@@ -254,7 +256,7 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                     not any(h["id"] == fkey for h in search.search(inst, val_upd, entities=["fact", "source"], space=smoke_space)["hits"])
                     and len(search.fact_get(inst, fkey, space=smoke_space)["facts"]) == 0
                     and search.get_item(inst, "source", orig_src_id, space=smoke_space)["found"] is False
-                    and len(search.search(inst, token, entities=["record", "source"], space=smoke_space)["hits"]) == 0
+                    and len(search.search(inst, pref_tag, entities=["record", "source"], space=smoke_space)["hits"]) == 0
                 )
 
             ok_smoke = (

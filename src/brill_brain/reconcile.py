@@ -954,14 +954,17 @@ def reconcile_event(
             action="reject_standing_cap",
             warnings=["standing_requires_human_constraint"],
         )
+    validated_trigs: list[str] = []
     if event.standing:
         try:
-            validate_standing_triggers(event.triggers)
+            validated_trigs = validate_standing_triggers(event.triggers)
         except TruthValidationError as exc:
             return ReconcileDecision(
                 action="reject_standing_triggers",
                 warnings=[str(exc)],
             )
+    else:
+        validated_trigs = list(dict.fromkeys(str(t).strip().lower() for t in (event.triggers or ()) if str(t).strip()))
 
     content_hash = normalize_content_hash(event.content)
     tomb_ids_lower = {tid.lower() for tid in tombstoned_ids}
@@ -1093,6 +1096,8 @@ def reconcile_event(
             and rec.subject == subject
             and _record_hash(rec) == content_hash
             and rec_exp == effective_expires
+            and bool(rec.standing) == bool(event.standing)
+            and list(rec.triggers) == validated_trigs
         ):
             return ReconcileDecision(action="dedup", existing_id=rec.id, warnings=warnings)
 

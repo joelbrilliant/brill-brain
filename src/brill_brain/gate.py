@@ -2620,8 +2620,11 @@ def _discover_semantic_fallback_candidates(
     return truth_verified[:top_k], by_ref
 
 
-_PREF_QUERY_TERMS = frozenset({"preference", "preferences"})
-_PREF_SCOPE_FILLER = frozenset({"personal", "work", "general", "user", "default", "own", "current"})
+_PREF_QUERY_TERMS = frozenset({"preference", "preferences", "pref", "prefs"})
+_PREF_SCOPE_FILLER = frozenset({
+    "personal", "general", "user", "default", "own", "current",
+    "list", "show", "get", "check", "print", "view", "display", "saved", "stored",
+})
 _SELF_REF_RE = re.compile(r"\b(?:i|me|my|mine|we|our|ours)\b", re.I)
 _PREF_SUBJECT_ALIASES: dict[str, frozenset[str]] = {
     "communication": frozenset({
@@ -2646,15 +2649,31 @@ _PREF_SUBJECT_ALIASES: dict[str, frozenset[str]] = {
         "code", "coding", "typescript", "javascript", "python", "pnpm", "npm",
         "bun", "vitest", "jest", "lint", "test", "tests", "commit", "commits",
         "pr", "prs", "git", "editor", "ide", "shell", "terminal", "strict",
-        "framework", "stack",
+        "framework", "stack", "tabs", "spaces", "indentation",
     }),
     "code": frozenset({
         "code", "coding", "typescript", "javascript", "python", "pnpm", "npm",
-        "bun", "vitest", "jest", "commit", "commits", "pr", "prs", "strict", "style",
+        "bun", "vitest", "jest", "commit", "commits", "pr", "prs", "strict",
+        "style", "tabs", "spaces", "indentation",
     }),
     "workflow": frozenset({
         "commit", "commits", "pr", "prs", "git", "command", "commands",
         "runnable", "terminal", "test", "tests", "workflow", "deploy",
+    }),
+    "diet": frozenset({
+        "diet", "dietary", "vegetarian", "vegan", "pescatarian", "allergy",
+        "allergies", "allergic", "peanut", "peanuts", "nut", "nuts", "gluten",
+        "dairy", "halal", "kosher", "food", "meal", "meals", "eat",
+    }),
+    "dietary": frozenset({
+        "diet", "dietary", "vegetarian", "vegan", "pescatarian", "allergy",
+        "allergies", "allergic", "peanut", "peanuts", "nut", "nuts", "gluten",
+        "dairy", "halal", "kosher", "food", "meal", "meals", "eat",
+    }),
+    "food": frozenset({
+        "diet", "dietary", "vegetarian", "vegan", "pescatarian", "allergy",
+        "allergies", "allergic", "peanut", "peanuts", "nut", "nuts", "gluten",
+        "dairy", "halal", "kosher", "food", "meal", "meals", "eat",
     }),
 }
 
@@ -2671,8 +2690,7 @@ def _is_preference_inventory_query(q_analysis: QueryAnalysis) -> bool:
         return False
     return bool(
         _SELF_REF_RE.search(q_analysis.raw)
-        or q_analysis.has_memory_cue
-        or q_analysis.wh.focus_type in ("what", "which", "how")
+        or q_analysis.wh_focus.focus_type in ("what", "which", "how")
     )
 
 
@@ -3682,7 +3700,7 @@ def _evaluate_candidate(
     # Runs BEFORE generic E2/E4 so a bare 'preferences'->'prefer' hit cannot hijack a qualified
     # preference question like 'What are my travel preferences?' or 'What are my coding preferences?'.
     if _is_preference_inventory_query(q_analysis):
-        has_self_ref = bool(_SELF_REF_RE.search(q_analysis.raw) or q_analysis.has_memory_cue)
+        has_self_ref = bool(_SELF_REF_RE.search(q_analysis.raw))
         anchor_hit_set = set(anchor_matched_terms)
         qualifiers = [
             g
@@ -3725,6 +3743,8 @@ def _evaluate_candidate(
                     f"preference for {qualifiers[0].term}",
                     anchored_flag=True,
                 )
+            return None, "below_gate"
+        if not qualifiers and not has_self_ref:
             return None, "below_gate"
         if qualifiers and not any(_qual_matches(qg) for qg in qualifiers):
             return None, "below_gate"
@@ -4933,7 +4953,7 @@ def evaluate_vault_recall(
             latency_ms=_elapsed_ms(),
         )
 
-    is_pref_list = bool(admitted) and all(
+    is_pref_list = bool(admitted) and any(
         a.path in ("E2_preference_inventory", "E2_preference_subject") for a in admitted
     )
     eff_plural_list = bool(q_analysis.is_plural_list or is_pref_list)

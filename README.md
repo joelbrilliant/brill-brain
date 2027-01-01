@@ -48,7 +48,7 @@ python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v0.
 - **Silence beats noise.** Two-stage retrieval separates broad SQLite FTS5 + synonym discovery from precision admission (`auto_turn` vs `explicit_recall`). Mechanical coding prompts, unrelated decoys, expired overrides, tentative guesses, and unresolved disputes inject `0` tokens. When an agent needs deeper context, MCP instructions guide a clean pull ladder (`recall` -> `search` / `records_query` / `fact_get` -> ask on `[DISPUTED]`).
 - **Zero background ML bloat.** Roughly `245 KiB` offline installer, Python stdlib + SQLite only. Runs in a few milliseconds on CPU with zero third-party runtime dependencies.
 - **Physical personal-vs-work isolation.** `brill-brain setup` creates a bound `personal` vault by default (`~/Brains/<name>-ledger`) so agents recall without scope-flag friction. Need strict separation for employer work? Spin up a second physically isolated SQLite vault with `brill-brain setup --name work-ledger --scope work --yes --principal "Alex Rivera"` (or pass `--scope shared` if you prefer one 3-space ledger).
-- **Temporal truth and real erasure.** Non-destructive temporary overrides restore their base on expiry, conflicting claims surface as `[DISPUTED]` pairs, standing safety constraints require explicit `--triggers` (up to 5 per vault, `<= 100` tokens), and `forget` physically scrubs SQLite + FTS5 (`VACUUM`) and blocks replay.
+- **Temporal truth and real erasure.** Non-destructive temporary overrides restore their base on expiry, conflicting claims ingested via `note` (reconciled slots) surface as `[DISPUTED]` pairs, `remember` blocks unconfirmed overwrites of confirmed facts, standing safety constraints require explicit `--triggers` (up to 5 per vault, `<= 100` tokens), and `forget` physically scrubs SQLite + FTS5 (`VACUUM`) and blocks replay.
 - **10-second human trust loop.** Every write refreshes a read-only `OVERVIEW.md`. Edit safely with `export-md` and `edit-apply` (per-item version + SHA-256 checks and unified diff preview), and inspect exact injection decisions with write-free `preview`.
 - **Safe v1-to-v2 upgrade and consent-first session archive.** `brill-brain migrate` backs up v1 ledgers (`brain.sqlite3.v1.bak`) before upgrading to schema v2. Optional 5-harness past session indexing stays off until you pass `--import-sessions`.
 
@@ -71,9 +71,10 @@ brill-brain overview --instance ~/Brains/alex-ledger
 # Print a copy-pasteable AGENTS.md / CLAUDE.md snippet for your harnesses
 brill-brain snippet --instance ~/Brains/alex-ledger
 
-# Version-checked Markdown editing, supersession, and real physical erasure
+# Version-checked Markdown editing (preview diff first, then commit with --yes), supersession, and real physical erasure
 brill-brain export-md --instance ~/Brains/alex-ledger --out edits.md
 brill-brain edit-apply edits.md --instance ~/Brains/alex-ledger
+brill-brain edit-apply edits.md --yes --instance ~/Brains/alex-ledger
 brill-brain correct "deploy.staging_url" "https://preview.example.com" --reason "Moved staging domain" --confirmed --instance ~/Brains/alex-ledger
 brill-brain forget "deploy.staging_url" --reason user_forget --instance ~/Brains/alex-ledger
 
@@ -93,7 +94,7 @@ brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 Core `brill-brain` uses zero ML models and zero runtime dependencies. If you have a large vault (500+ memories) and want paraphrase recall when your question shares no words with the saved note, install the optional extra and enable `[semantic]` in your vault's `brain.toml`:
 
 ```sh
-python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v0.3.5#egg=brill-brain[semantic]"
+python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v0.3.5"
 # Or from a local checkout:
 python3 -m pip install ".[semantic]"
 ```

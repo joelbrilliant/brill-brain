@@ -52,7 +52,7 @@ decide decided decides deciding decision decisions | deploy deployed deploys dep
 renew renewed renews renewing renewal renewals | migrate migrated migrates migrating migration migrations
 install installed installs installing installation | pay paid pays paying payment payments | buy bought buys buying
 ship shipped ships shipping shipment shipments | deliver delivered delivers delivering delivery deliveries
-choose chose chosen choosing choice choices | prefer prefers preferred preferring preference preferences | send sent sends sending | write wrote written writing writes | meet met meeting meetings meets
+choose chose chosen choosing choice choices | send sent sends sending | write wrote written writing writes | meet met meeting meetings meets
 begin began begun beginning begins | spend spent spending spends | sell sold selling sells sale sales | hold held holding holds | lose lost losing loss losses
 break broke broken breaking breakage breaks | build built building builds | keep kept keeping keeps | leave left leaving | take took taken taking
 hire hired hiring hires | cancel cancelled canceled cancelling canceling cancellation cancels | configure configured configuration configurations

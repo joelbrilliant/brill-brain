@@ -424,8 +424,8 @@ def remember(
     observed_at: str | None = None,
     valid_from: str | None = None,
     expires_at: str | None = None,
-    standing: bool = False,
-    triggers: tuple[str, ...] = (),
+    standing: bool | None = None,
+    triggers: tuple[str, ...] | None = None,
     keys: tuple[str, ...] = (),
     tags: tuple[str, ...] = (),
     justified_by: tuple[str, ...] = (),
@@ -470,19 +470,20 @@ def remember(
         raise LedgerError(f"invalid source_kind: {src_kind!r}")
 
     # Shared commit-barrier checks across remember(): secrets on ALL fields (including unit), untrusted taint, and standing provenance/kind.
-    for candidate_text in (text, value, unit, title, source_text, next_step, owner, due_date, *tags, *keys, *triggers):
+    raw_triggers = tuple(triggers or ())
+    for candidate_text in (text, value, unit, title, source_text, next_step, owner, due_date, *tags, *keys, *raw_triggers):
         if contains_secret(candidate_text):
             raise LedgerError("ERR_SECRET_REJECTED: secret material is not permitted in memory")
-    if eff_source_type == "untrusted_external" and (kind in POLICY_KINDS or standing):
+    if eff_source_type == "untrusted_external" and (kind in POLICY_KINDS or bool(standing)):
         raise LedgerError("ERR_TAINT_BLOCKED: untrusted_external cannot write policy or standing records")
     validated_triggers: list[str] = []
-    if standing:
+    if standing is True:
         if is_fact or kind != "constraint":
             raise LedgerError("ERR_STANDING_INVALID: standing=True is permitted only on kind='constraint'")
         if not (confirmed and eff_source_type == "user_direct") or is_tentative:
             raise LedgerError("ERR_STANDING_PROVENANCE: standing constraints require confirmed user_direct provenance")
         try:
-            validated_triggers = validate_standing_triggers(triggers)
+            validated_triggers = validate_standing_triggers(raw_triggers)
         except TruthValidationError as exc:
             raise LedgerError(str(exc)) from exc
 
@@ -595,11 +596,14 @@ def remember(
                     is_tentative
                     or (
                         existing["confidence"] == "user_confirmed"
-                        and eff_source_type in ("assistant_inferred", "untrusted_external")
+                        and (not confirmed or eff_source_type in ("assistant_inferred", "untrusted_external"))
                     )
                 )
             ):
-                raise LedgerError("ERR_AUTHORITY_BLOCKED: tentative, inferred, or external writes cannot overwrite a settled fact")
+                raise LedgerError(
+                    "ERR_AUTHORITY_BLOCKED: unconfirmed, tentative, inferred, or external writes cannot overwrite a user_confirmed fact "
+                    "(pass --confirmed or use `brill-brain correct`)"
+                )
 
             src_id = _unique_source_id()
             _insert_source(
@@ -766,8 +770,6 @@ def remember(
         )
         tag_list = list(dict.fromkeys([*(t.strip().lower() for t in tags if t.strip()), *([norm_subj] if norm_subj and eff_slot is None else [])]))
         key_list = list(dict.fromkeys(k.strip() for k in keys if k.strip()))
-        trig_list = validated_triggers if standing else list(dict.fromkeys(t.strip().lower() for t in triggers if t.strip()))
-        trig_json = json.dumps(trig_list)
         just_list = list(dict.fromkeys(j.strip() for j in justified_by if j.strip()))
 
         existing = None
@@ -796,7 +798,26 @@ def remember(
                 )
             ):
                 raise LedgerError("ERR_AUTHORITY_BLOCKED: tentative, inferred, or external writes cannot overwrite a settled record")
+
+        # Preserve existing standing metadata on explicit record_id replays when standing is omitted (standing=None).
+        if standing is None and existing is not None and existing["status"] != "forgotten" and int(existing["standing"] or 0) == 1:
+            eff_standing = True
+            if triggers is not None:
+                try:
+                    trig_list = validate_standing_triggers(raw_triggers)
+                except TruthValidationError as exc:
+                    raise LedgerError(str(exc)) from exc
+            else:
+                try:
+                    trig_list = list(json.loads(existing["triggers_json"] or "[]"))
+                except ValueError:
+                    trig_list = []
         else:
+            eff_standing = bool(standing)
+            trig_list = validated_triggers if eff_standing else list(dict.fromkeys(t.strip().lower() for t in raw_triggers if t.strip()))
+        trig_json = json.dumps(trig_list)
+
+        if not clean_rid:
             existing = con.execute(
                 """
                 SELECT r.*, s.author AS source_author, s.content AS source_content
@@ -812,7 +833,7 @@ def remember(
                 (
                     eff_space, kind, pid, rec_title, body, rec_status, confidence,
                     next_step.strip(), due_date.strip(), owner.strip(),
-                    int(bool(standing)), trig_json,
+                    int(eff_standing), trig_json,
                     (norm_subj or ""), (vf_iso or ""), (ex_iso or ""),
                     src_body, src_author,
                 ),
@@ -831,7 +852,7 @@ def remember(
             and existing["next_step"] == next_step.strip()
             and existing["due_date"] == due_date.strip()
             and existing["owner"] == owner.strip()
-            and int(existing["standing"] or 0) == int(bool(standing))
+            and int(existing["standing"] or 0) == int(eff_standing)
             and str(existing["triggers_json"] or "[]") == trig_json
             and str(existing["subject"] or "") == (norm_subj or "")
             and str(existing["valid_from"] or "") == (vf_iso or "")
@@ -862,7 +883,7 @@ def remember(
                 "idempotent_replay": True,
             }
 
-        if standing:
+        if eff_standing:
             other_standing = int(
                 con.execute(
                     "SELECT count(*) FROM records WHERE space = ? AND standing = 1 AND status IN ('active','open','waiting','disputed') AND id != ?",
@@ -906,7 +927,7 @@ def remember(
                     next_step.strip(), due_date.strip(), owner.strip(), now, now, agent,
                     eff_space, norm_subj, eff_slot, eff_epistemic, eff_source_type, applicability, agent, eff_obs,
                     vf_iso, ex_iso, inbox_ex_iso, json.dumps(just_list), json.dumps(key_list), json.dumps(tag_list),
-                    1 if standing else 0, json.dumps(trig_list), chash,
+                    1 if eff_standing else 0, trig_json, chash,
                 ),
             )
             action_label = "quarantined" if is_tentative else "created"
@@ -935,7 +956,7 @@ def remember(
                     next_step.strip(), due_date.strip(), owner.strip(), version, now, agent,
                     eff_space, norm_subj, eff_slot, eff_epistemic, eff_source_type, applicability, eff_obs,
                     vf_iso, ex_iso, inbox_ex_iso, json.dumps(just_list), json.dumps(key_list), json.dumps(tag_list),
-                    1 if standing else 0, json.dumps(trig_list), chash, rid,
+                    1 if eff_standing else 0, trig_json, chash, rid,
                 ),
             )
             action_label = "quarantined" if is_tentative else "updated"

@@ -250,3 +250,165 @@ def test_v035_note_project_work_routing_general_scope_and_snippet(tmp_path: Path
     sm = next(c for c in doc["checks"] if c["name"] == "round_trip_smoke")
     assert sm["status"] == "pass"
     assert "recall/silence" in sm["detail"]
+
+
+def test_v035_pass2_review_regressions(tmp_path: Path):
+    """Regressions for Chad Pass 1 (#1-#7) and Opus 5.6 Pass 1 (#1-#6 + key P2s)."""
+    from brill_brain import human_md
+    from brill_brain.truth import TruthValidationError
+
+    wrapper = _make_cli_wrapper(tmp_path)
+    inst = tmp_path / "alex-ledger"
+    setup_cmd.run_setup(name="alex-ledger", base_dir=tmp_path, principal="Alex Rivera", connect=False, yes=True, command=str(wrapper))
+
+    # Chad #1: Generic "What are preferences?" MUST stay silent!
+    ledger.remember(inst, "Prefer concise replies with runnable commands.", kind="preference", confirmed=True)
+    ledger.remember(inst, "I prefer tabs over spaces.", kind="preference", confirmed=True)
+    ledger.remember(inst, "I'm vegetarian, no peanuts.", kind="preference", confirmed=True)
+    r_generic = search.recall(inst, "What are preferences?", mode="explicit_recall")
+    assert r_generic["abstained"] is True and r_generic["tokens_injected"] == 0
+
+    # Chad #2: "What is the preferred format?" MUST NOT crash with AttributeError!
+    r_fmt = search.recall(inst, "What is the preferred format?", mode="explicit_recall")
+    assert isinstance(r_fmt["abstained"], bool)
+
+    # Opus #1 & P2s: Adding a plain note containing "prefer" MUST NOT hide saved preferences;
+    # "List my preferences", "What are my prefs?", "What are my diet preferences?" work;
+    # "What are my work preferences?" stays silent on diet!
+    ledger.remember(inst, "Remember I prefer Postgres over MySQL", kind="note", confirmed=True)
+    r_all = search.recall(inst, "What are my preferences?", mode="explicit_recall")
+    assert "concise replies" in r_all["injected_text"]
+    assert "tabs over spaces" in r_all["injected_text"]
+    assert "vegetarian" in r_all["injected_text"]
+    r_list = search.recall(inst, "List my preferences", mode="explicit_recall")
+    assert "concise replies" in r_list["injected_text"] and "tabs over spaces" in r_list["injected_text"]
+    r_prefs = search.recall(inst, "What are my prefs?", mode="explicit_recall")
+    assert "concise replies" in r_prefs["injected_text"]
+    r_diet = search.recall(inst, "What are my diet preferences?", mode="explicit_recall")
+    assert "vegetarian" in r_diet["injected_text"] and "tabs over spaces" not in r_diet["injected_text"]
+    r_work_pref = search.recall(inst, "What are my work preferences?", mode="explicit_recall")
+    assert r_work_pref["abstained"] is True and r_work_pref["tokens_injected"] == 0
+
+    # Chad #3: Auto-turn MUST NOT hijack on "What are my Acme travel preferences?"
+    ledger.remember(inst, "Prefer concise replies with runnable commands.", kind="preference", project="acme", confirmed=True)
+    r_auto_hijack = search.recall(inst, "What are my Acme travel preferences?", mode="auto_turn")
+    assert r_auto_hijack["abstained"] is True and r_auto_hijack["tokens_injected"] == 0
+
+    # Opus #5: Unconfirmed remember --key MUST NOT overwrite a confirmed fact!
+    ledger.remember(inst, key="app.region", value="us-east-1", project="app", confirmed=True)
+    with pytest.raises(ledger.LedgerError, match="ERR_AUTHORITY_BLOCKED"):
+        ledger.remember(inst, key="app.region", value="eu-west-1", project="app", confirmed=False)
+    assert search.fact_get(inst, "app.region")["facts"][0]["value"] == "us-east-1"
+
+    # Chad #6b: Replaying confirmed remember --id WITHOUT standing flags MUST preserve existing standing rule!
+    st_res = ledger.remember(
+        inst,
+        "Never deploy on Fridays.",
+        kind="constraint",
+        standing=True,
+        triggers=["deploy"],
+        confirmed=True,
+        record_id="rec-friday-rule",
+    )
+    assert st_res["action"] == "created"
+    replay = ledger.remember(
+        inst,
+        "Never deploy on Fridays.",
+        kind="constraint",
+        confirmed=True,
+        record_id="rec-friday-rule",
+    )
+    assert replay["action"] == "unchanged"
+    assert search.recall(inst, "Can we deploy tonight?", mode="auto_turn")["abstained"] is False
+
+    # Chad #6a: note() upgrading identical text to standing=True + triggers MUST NOT silently dedup!
+    n1 = ledger.note(
+        inst,
+        MemoryEvent(
+            event_id="ev-upgrade-1",
+            timestamp="2027-01-01T00:00:00Z",
+            space="personal",
+            kind="constraint",
+            content="Never drop staging schemas.",
+            standing=False,
+        ),
+    )
+    assert n1["stored"] is True
+    n2 = ledger.note(
+        inst,
+        MemoryEvent(
+            event_id="ev-upgrade-2",
+            timestamp="2027-01-01T00:01:00Z",
+            space="personal",
+            kind="constraint",
+            content="Never drop staging schemas.",
+            standing=True,
+            triggers=("staging schemas",),
+        ),
+    )
+    assert n2["stored"] is True and n2["action"] != "dedup"
+    assert search.recall(inst, "Should I reset staging schemas?", mode="auto_turn")["abstained"] is False
+
+    # Chad #4, Chad #5, Opus #2, Opus #3: Markdown edit-apply checks
+    ed_path = tmp_path / "edits.md"
+    human_md.export_markdown(inst, ed_path)
+    orig_md = ed_path.read_text(encoding="utf-8")
+
+    # Chad #4: Changing project_id = "general" -> "work" in a personal vault MUST be rejected!
+    bad_proj_path = tmp_path / "bad_proj.md"
+    bad_proj_path.write_text(orig_md.replace('project_id = "general"', 'project_id = "work"', 1), encoding="utf-8")
+    with pytest.raises(TruthValidationError, match="ERR_SCOPE_MISMATCH"):
+        human_md.plan_edit_apply(inst, bad_proj_path)
+
+    # Chad #5: Clearing triggers = [] on a standing rule MUST be rejected!
+    bad_trig_path = tmp_path / "bad_trig.md"
+    bad_trig_path.write_text(orig_md.replace('triggers = ["deploy"]', "triggers = []", 1), encoding="utf-8")
+    with pytest.raises(TruthValidationError, match="ERR_STANDING_TRIGGERS_REQUIRED"):
+        human_md.plan_edit_apply(inst, bad_trig_path)
+
+    # Opus #2 & #3: Editing body regenerates auto-title (no stale old claim prefix) & CLI dry-run prints notice!
+    body_edit_path = tmp_path / "body_edit.md"
+    body_edit_path.write_text(
+        orig_md.replace("I prefer tabs over spaces.", "I prefer 2-space indentation.", 1),
+        encoding="utf-8",
+    )
+    # Only replace the body occurrence (keep title as old body to simulate user editing body only!)
+    lines = orig_md.splitlines()
+    for i, ln in enumerate(lines):
+        if ln == "I prefer tabs over spaces.":
+            lines[i] = "I prefer 2-space indentation."
+            break
+    body_edit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    dry_cli = subprocess.run(
+        [str(wrapper), "edit-apply", str(body_edit_path), "--instance", str(inst)],
+        check=True, capture_output=True, text=True,
+    )
+    assert "not applied" in dry_cli.stdout.lower()
+    subprocess.run(
+        [str(wrapper), "edit-apply", str(body_edit_path), "--yes", "--instance", str(inst)],
+        check=True, capture_output=True, text=True,
+    )
+    rec_after = search.recall(inst, "What are my coding preferences?", mode="explicit_recall")
+    assert "2-space indentation" in rec_after["injected_text"]
+    assert "tabs over spaces" not in rec_after["injected_text"]
+
+    # Repeat export-md with --overwrite works cleanly via CLI
+    subprocess.run(
+        [str(wrapper), "export-md", "--instance", str(inst), "--out", str(ed_path), "--overwrite"],
+        check=True, capture_output=True, text=True,
+    )
+
+    # Chad #7: Healthy vault with 25 existing concise communication preferences STILL passes doctor --smoke!
+    for i in range(25):
+        ledger.remember(
+            inst,
+            f"Prefer concise communication replies with example {i}.",
+            kind="preference",
+            subject="communication",
+            confirmed=True,
+        )
+    doc = doctor.run_doctor(inst, smoke=True, command=str(wrapper))
+    assert doc["ok"] is True
+    sm = next(c for c in doc["checks"] if c["name"] == "round_trip_smoke")
+    assert sm["status"] == "pass"
+

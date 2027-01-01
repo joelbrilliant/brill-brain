@@ -83,7 +83,7 @@ BRAIN_DIR="<brain.instance from setup output, e.g. $HOME/Brains/alex-ledger>"
 "$BRILL_BIN" snippet --instance "$BRAIN_DIR"
 ```
 
-`doctor --smoke` checks SQLite integrity, verifies configured harness configs, builds the Table of Contents, drives the MCP stdio server handshake, and runs a live temporary `remember -> correct -> MCP recall/silence/search -> forget -> MCP source-redaction` cycle leaving zero residue.
+`doctor --smoke` checks SQLite integrity, verifies configured harness configs, builds the Table of Contents, drives the MCP stdio server handshake, and runs a live temporary `remember -> correct -> MCP recall/silence/search -> forget -> MCP source-redaction` cycle, removing its temporary test items afterward.
 
 Share the printed `snippet` with the person so they can paste it into their `AGENTS.md`, `CLAUDE.md`, or Cursor rules (connecting MCP exposes the read tools, while the snippet ensures agents reliably check memory and write confirmed updates via CLI).
 

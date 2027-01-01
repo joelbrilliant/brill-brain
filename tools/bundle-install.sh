@@ -176,9 +176,14 @@ main() {
   install_wheel_offline
   VER="$("$INSTALLED_BIN" --version)"
   say "Installed $VER at $INSTALLED_BIN"
+  BIN_PARENT="$(dirname "$INSTALLED_BIN")"
+  case ":${PATH:-}:" in
+    *":$BIN_PARENT:"*) ;;
+    *) say "Note: $BIN_PARENT is not on your PATH. Add: export PATH=\"$BIN_PARENT:\$PATH\" (or run $INSTALLED_BIN directly)." ;;
+  esac
 
   BRILL_BRAIN_BIN="$INSTALLED_BIN"; export BRILL_BRAIN_BIN
-  PATH="$(dirname "$INSTALLED_BIN"):$PATH"; export PATH
+  PATH="$BIN_PARENT:$PATH"; export PATH
 
   set -- setup --agent --json --yes
   [ -z "$HAVE_PRINCIPAL" ] || set -- "$@" --principal "$PRINCIPAL"

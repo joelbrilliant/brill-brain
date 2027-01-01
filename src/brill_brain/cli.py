@@ -217,6 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", help="Destination Markdown file path.")
     sp.add_argument("--space", choices=["personal", "work", "general"])
     sp.add_argument("--include-inbox", action="store_true", dest="include_inbox", default=True)
+    sp.add_argument("--overwrite", action="store_true", help="Overwrite an existing export file at --out.")
     sp.add_argument("--json", action="store_true", dest="as_json")
 
     sp = sub.add_parser("edit-apply", help="Preview unified diff (default) or atomically commit an edited Markdown export (--yes).")
@@ -370,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "remember":
-            trigs = tuple(t.strip() for t in (ns.triggers or "").split(",") if t.strip())
+            trigs = tuple(t.strip() for t in (ns.triggers or "").split(",") if t.strip()) if ns.triggers is not None else None
             res = ledger.remember(
                 inst,
                 ns.text,
@@ -386,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
                 confirmed=ns.confirmed,
                 expires_at=ns.expires_at,
                 valid_from=ns.valid_from,
-                standing=ns.standing,
+                standing=True if ns.standing else None,
                 triggers=trigs,
                 author=ns.author,
                 agent=ns.agent,
@@ -539,7 +540,13 @@ def main(argv: list[str] | None = None) -> int:
         if ns.cmd == "export-md":
             from brill_brain import human_md
 
-            res = human_md.export_markdown(inst, ns.out, space=ns.space, include_inbox=ns.include_inbox)
+            res = human_md.export_markdown(
+                inst,
+                ns.out,
+                space=ns.space,
+                include_inbox=ns.include_inbox,
+                overwrite=ns.overwrite,
+            )
             _out(res, as_json=True)
             return 0
 
@@ -569,7 +576,16 @@ def main(argv: list[str] | None = None) -> int:
                     "unchanged": plan.unchanged_count,
                     "unified_diff": plan.unified_diff,
                 }
-                _out(payload if ns.as_json else (plan.unified_diff or "No changes.\n"), as_json=ns.as_json)
+                if ns.as_json:
+                    _out(payload, as_json=True)
+                elif plan.unified_diff:
+                    _out(
+                        plan.unified_diff
+                        + "\n\nDry-run preview only (not applied). Re-run with `--yes` to commit changes.\n",
+                        as_json=False,
+                    )
+                else:
+                    _out("No changes.\n", as_json=False)
             return 0
 
         if ns.cmd == "toc":

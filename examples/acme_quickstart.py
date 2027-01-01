@@ -82,7 +82,17 @@ def main() -> None:
         print(human_md.render_overview_md(inst))
 
         print("=== 6. Doctor Smoke Check ===")
-        print(json.dumps(doctor.run_doctor(inst, smoke=True), indent=2))
+        # Use a temporary CLI shim pointing strictly at this checkout so older installed binaries on PATH never interfere.
+        shim = Path(td) / "brill-brain"
+        shim.write_text(
+            f"#!/bin/sh\nPYTHONPATH={str(_SRC)!r} exec {sys.executable!r} -m brill_brain.cli \"$@\"\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        doc = doctor.run_doctor(inst, smoke=True, command=str(shim))
+        print(json.dumps(doc, indent=2))
+        if not doc.get("ok"):
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

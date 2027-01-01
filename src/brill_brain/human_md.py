@@ -68,6 +68,7 @@ from brill_brain.truth import (
     row_to_truth_record,
     sanitize_reason_code,
     validate_record_id,
+    validate_standing_triggers,
     validate_strict_enum,
 )
 
@@ -1359,7 +1360,7 @@ def export_markdown(
                 if not resolved_out.is_file():
                     raise StoreError(f"edit export exists and is not a regular file: {resolved_out}")
                 raise StoreError(
-                    f"export file already exists: {resolved_out}; pass overwrite=True or choose a new path"
+                    f"export file already exists: {resolved_out}; pass --overwrite (or overwrite=True) or choose a new path"
                 )
 
     con = connect_ro(root)
@@ -1635,6 +1636,15 @@ def _check_space_allowed(cfg: BrainConfig, space: str) -> str:
     return space
 
 
+def _check_project_allowed(cfg: BrainConfig, project_id: str) -> str:
+    pid = sanitize_name(project_id)
+    if cfg.scope in ("personal", "work") and pid in ("personal", "work") and pid != cfg.scope:
+        raise TruthValidationError(
+            f"ERR_SCOPE_MISMATCH: vault scope is {cfg.scope!r}, cannot use project_id {pid!r} here"
+        )
+    return pid
+
+
 def _default_space(cfg: BrainConfig, project_id: str) -> str:
     if cfg.scope in ("personal", "work"):
         return cfg.scope
@@ -1791,7 +1801,7 @@ def _check_fact_commit_barrier(state: dict[str, Any], cfg: BrainConfig) -> None:
         raise TruthValidationError(
             f"invalid fact key {state['key']!r}: use dotted lowercase segments like 'app.region'"
         )
-    sanitize_name(state["project_id"])
+    _check_project_allowed(cfg, state["project_id"])
     if not state["value"]:
         raise TruthValidationError(f"fact {state['key']!r} value cannot be empty")
     validate_strict_enum(state["status"], _WRITABLE_FACT_STATUSES, "fact status")
@@ -1814,7 +1824,7 @@ def _check_record_commit_barrier(state: dict[str, Any], cfg: BrainConfig, *, is_
         if not state["id"]:
             raise TruthValidationError("record id is required for existing record")
     validate_strict_enum(state["kind"], STORABLE_RECORD_KINDS, "kind")
-    sanitize_name(state["project_id"])
+    _check_project_allowed(cfg, state["project_id"])
     if not state["body"]:
         raise TruthValidationError("record body cannot be empty")
     if not state["title"]:
@@ -1829,6 +1839,7 @@ def _check_record_commit_barrier(state: dict[str, Any], cfg: BrainConfig, *, is_
             raise TruthValidationError("standing = true is only permitted on kind = 'constraint'")
         if state["epistemic"] != "settled" or state["status"] == "inbox":
             raise TruthValidationError("standing constraints must be settled and active (not inbox/tentative)")
+        state["triggers"] = validate_standing_triggers(state["triggers"])
     _validate_time_window(state["valid_from"], state["expires_at"])
     for text_field in ("title", "body", "subject", "next_step", "due_date", "owner"):
         if contains_secret(state[text_field]):
@@ -2249,7 +2260,11 @@ def plan_edit_apply(
 
             applied_state = dict(parsed_state)
             applied_state["confidence"] = "user_confirmed"
-            if not applied_state["title"]:
+            if not applied_state["title"] or (
+                applied_state["body"] != live_state["body"]
+                and applied_state["title"] == live_state["title"]
+                and live_state["title"] == _one_line(live_state["body"])
+            ):
                 applied_state["title"] = _one_line(applied_state["body"])
             norm_subj = normalize_slug(applied_state["subject"]) or ""
             applied_state["subject"] = norm_subj
