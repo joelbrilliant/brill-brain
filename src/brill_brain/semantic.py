@@ -65,16 +65,10 @@ class SemanticHook(Protocol):
         *,
         cache_tag: str | None = None,
     ) -> list[tuple[str, float]]:
-        if self._embedder is None:
-            return []
-        if hasattr(self._embedder, "rank_scored"):
-            return self._embedder.rank_scored(vault_key, write_seq, query, items, top_k, cache_tag=cache_tag)
-        ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
-        return [(cid, 1.0 / (idx + 1)) for idx, cid in enumerate(ranked_ids)]
+        return []
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
-        if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):
-            self._embedder.clear_vault_cache(vault_key)
+        return None
 
     def verify_candidates(
         self,
@@ -117,16 +111,10 @@ class NoOpSemanticHook:
         *,
         cache_tag: str | None = None,
     ) -> list[tuple[str, float]]:
-        if self._embedder is None:
-            return []
-        if hasattr(self._embedder, "rank_scored"):
-            return self._embedder.rank_scored(vault_key, write_seq, query, items, top_k, cache_tag=cache_tag)
-        ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
-        return [(cid, 1.0 / (idx + 1)) for idx, cid in enumerate(ranked_ids)]
+        return []
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
-        if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):
-            self._embedder.clear_vault_cache(vault_key)
+        return None
 
     def verify_candidates(
         self,
@@ -351,10 +339,11 @@ class PotionEmbedder:
         self._dim = int(self._emb.shape[1])
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, int, str], tuple[list[str], Any]] = {}
+        self._cache_epoch = 0
 
     def _encode_one(self, text: str) -> Any:
         np = self._np
-        ids = self._tok.encode(str(text or "")).ids
+        ids = self._tok.encode(str(text or ""), add_special_tokens=False).ids
         if not ids:
             return np.zeros(self._dim, dtype=np.float32)
         vec = self._emb[ids].mean(axis=0)
@@ -364,7 +353,7 @@ class PotionEmbedder:
     def _encode_batch(self, texts: list[str]) -> Any:
         np = self._np
         out = np.zeros((len(texts), self._dim), dtype=np.float32)
-        for idx, enc in enumerate(self._tok.encode_batch([str(t or "") for t in texts])):
+        for idx, enc in enumerate(self._tok.encode_batch([str(t or "") for t in texts], add_special_tokens=False)):
             if enc.ids:
                 vec = self._emb[enc.ids].mean(axis=0)
                 norm = float(np.linalg.norm(vec))
@@ -389,15 +378,17 @@ class PotionEmbedder:
         digest = cache_tag if cache_tag is not None else _items_cache_digest(items)
         ckey = (vault_key, write_seq, digest)
         with self._lock:
+            epoch = self._cache_epoch
             cached = self._cache.get(ckey)
         if cached is not None and cached[0] == ids:
             mat = cached[1]
         else:
             mat = self._encode_batch([it[1] for it in items])
             with self._lock:
-                if len(self._cache) >= 16:
-                    self._cache.clear()
-                self._cache[ckey] = (ids, mat)
+                if self._cache_epoch == epoch:
+                    if len(self._cache) >= 16:
+                        self._cache.clear()
+                    self._cache[ckey] = (ids, mat)
         qv = self._encode_one(query)
         sims = mat @ qv
         order = np.argsort(-sims)[:top_k]
@@ -415,6 +406,7 @@ class PotionEmbedder:
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
         with self._lock:
+            self._cache_epoch += 1
             if vault_key is None:
                 self._cache.clear()
             else:
@@ -441,6 +433,7 @@ class OllamaEmbedder:
         self._timeout_s = float(timeout_s)
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, int, str], tuple[list[str], list[list[float]]]] = {}
+        self._cache_epoch = 0
 
     def _embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -483,6 +476,7 @@ class OllamaEmbedder:
         digest = cache_tag if cache_tag is not None else _items_cache_digest(items)
         ckey = (vault_key, write_seq, digest)
         with self._lock:
+            epoch = self._cache_epoch
             cached = self._cache.get(ckey)
         if cached is not None and cached[0] == ids:
             doc_vecs = cached[1]
@@ -492,9 +486,10 @@ class OllamaEmbedder:
                 chunk = [it[1] for it in items[start : start + 64]]
                 doc_vecs.extend(self._embed_texts(chunk))
             with self._lock:
-                if len(self._cache) >= 8:
-                    self._cache.clear()
-                self._cache[ckey] = (ids, doc_vecs)
+                if self._cache_epoch == epoch:
+                    if len(self._cache) >= 8:
+                        self._cache.clear()
+                    self._cache[ckey] = (ids, doc_vecs)
         q_vec = self._embed_texts([query])[0]
         scored = [
             (sum(a * b for a, b in zip(q_vec, d_vec)), cid)
@@ -515,6 +510,7 @@ class OllamaEmbedder:
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
         with self._lock:
+            self._cache_epoch += 1
             if vault_key is None:
                 self._cache.clear()
             else:
@@ -582,16 +578,10 @@ class ConfiguredSemanticHook:
         *,
         cache_tag: str | None = None,
     ) -> list[tuple[str, float]]:
-        if self._embedder is None:
-            return []
-        if hasattr(self._embedder, "rank_scored"):
-            return self._embedder.rank_scored(vault_key, write_seq, query, items, top_k, cache_tag=cache_tag)
-        ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
-        return [(cid, 1.0 / (idx + 1)) for idx, cid in enumerate(ranked_ids)]
+        return []
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
-        if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):
-            self._embedder.clear_vault_cache(vault_key)
+        return None
 
     def verify_candidates(
         self,

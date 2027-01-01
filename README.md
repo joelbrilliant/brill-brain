@@ -91,8 +91,8 @@ brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 
 ## What This Doesn't Protect
 
-- **Not a secret vault.** Secret scanners reject common API keys, private keys, JWTs, and database URLs with credentials, and tombstones store key names plus unsalted SHA-256 hashes of non-trivial forgotten text to block replay. Do not store passwords, PINs, or low-entropy secrets in memory.
-- **Past sessions are separate from ledger facts.** Forgetting a fact or record scrubs `brain.sqlite3` but does not retroactively scrub previously indexed chat transcripts in `sessions.sqlite3`; forget matching sessions separately with `brill-brain sessions forget <harness:id>` (and use `exclude_cwd_prefixes` in `[sessions]` to keep work directories out of personal session archives).
+- **Not a secret vault.** Secret scanners reject common API keys, private keys, JWTs, and database URLs with credentials. Tombstones keep key names (such as `health.meds`) in `redactions` / `content_tombstones` plus per-vault keyed HMACs and SHA-256 hashes of forgotten text to block replay. Do not store passwords, PINs, or low-entropy secrets in memory.
+- **Session archive scrubbing is vault-local and linked-first.** On dedicated `personal` or `work` vaults, `brill-brain forget` scrubs `brain.sqlite3` AND any promoted session turns linked from `sessions.sqlite3`, lists unlinked chat turns that still contain the erased value in `erasure_proof.unlinked_session_matches`, and scrubs those too when you pass `--purge-sessions matching` (or `--everywhere`). Shared vaults, sibling vaults, external harness transcripts (Claude Code, Codex, Grok, Hermes, Antigravity), prior backups, and OS/SSD remanence are outside single-vault erasure scope; use `exclude_cwd_prefixes` in `[sessions]` to keep work directories out of personal archives.
 - **Prompt context leaves the machine when your agent calls a cloud model.** Your database stays local on disk, and only the verified snippets recalled by your agent enter its model prompt.
 
 ## Optional Local Semantic Add-On (Off by Default)

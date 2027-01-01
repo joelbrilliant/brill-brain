@@ -482,6 +482,18 @@ def migrate_v1_to_v2(con: sqlite3.Connection) -> dict:
             )
             """
         )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS erased_phrase_tombstones (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                space        TEXT NOT NULL DEFAULT 'general' CHECK (space IN ('personal', 'work', 'general')),
+                token_count  INTEGER NOT NULL CHECK (token_count >= 1),
+                phrase_hmac  TEXT NOT NULL,
+                forgotten_at TEXT NOT NULL,
+                UNIQUE (space, token_count, phrase_hmac)
+            )
+            """
+        )
 
         # 5. Recreate v2 indexes
         for ddl in (

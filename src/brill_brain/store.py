@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -49,8 +50,21 @@ def _chmod_private(path: Path) -> None:
         pass
 
 
+def reject_vault_symlinks(instance_dir: str | Path, filename: str) -> Path:
+    """Reject symlinked vault directories, SQLite files, or WAL/SHM sidecars before opening."""
+    raw_dir = Path(instance_dir).expanduser()
+    if raw_dir.is_symlink():
+        raise StoreError(f"refusing symlinked vault directory: {raw_dir}")
+    root = raw_dir.resolve()
+    for suffix in ("", "-wal", "-shm"):
+        cand = root / f"{filename}{suffix}"
+        if cand.is_symlink():
+            raise StoreError(f"refusing symlinked database file: {cand}")
+    return root / filename
+
+
 def connect_rw(instance_dir: str | Path, *, auto_migrate: bool = True) -> sqlite3.Connection:
-    path = db_path(instance_dir)
+    path = reject_vault_symlinks(instance_dir, DB_FILENAME)
     if not path.is_file():
         raise StoreError(f"brain database not found at {path}; run `brill-brain init` first")
     con = sqlite3.connect(str(path), timeout=5.0)
@@ -92,6 +106,223 @@ def ensure_maintenance_table(con: sqlite3.Connection) -> None:
         )
         """
     )
+
+
+def ensure_erased_phrase_tombstones_table(con: sqlite3.Connection) -> None:
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS erased_phrase_tombstones (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            space        TEXT NOT NULL DEFAULT 'general'
+                         CHECK (space IN ('personal', 'work', 'general')),
+            token_count  INTEGER NOT NULL CHECK (token_count >= 1),
+            phrase_hmac  TEXT NOT NULL,
+            forgotten_at TEXT NOT NULL,
+            UNIQUE (space, token_count, phrase_hmac)
+        )
+        """
+    )
+
+
+def get_or_create_vault_hmac_key(con: sqlite3.Connection) -> bytes:
+    """Return the per-vault 256-bit HMAC key from maintenance_state (creating inside active tx if absent)."""
+    ensure_maintenance_table(con)
+    row = con.execute("SELECT value FROM maintenance_state WHERE key = 'vault_hmac_key'").fetchone()
+    if row and row[0]:
+        try:
+            return bytes.fromhex(str(row[0]))
+        except ValueError:
+            pass
+    key_bytes = secrets.token_bytes(32)
+    con.execute(
+        "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('vault_hmac_key', ?, ?)",
+        (key_bytes.hex(), utc_now()),
+    )
+    return key_bytes
+
+
+def read_vault_hmac_key(con: sqlite3.Connection) -> bytes | None:
+    """Read-only lookup of the per-vault HMAC key, or None if not initialized yet."""
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'vault_hmac_key'").fetchone()
+        if row and row[0]:
+            return bytes.fromhex(str(row[0]))
+    except (sqlite3.OperationalError, ValueError):
+        pass
+    return None
+
+
+def compute_phrase_hmac(key_bytes: bytes, tokens: list[str] | tuple[str, ...]) -> str:
+    joined = " ".join(tokens).encode("utf-8")
+    return hmac.new(key_bytes, joined, hashlib.sha256).hexdigest()
+
+
+def compute_content_hmac(key_bytes: bytes, text: str) -> str:
+    """Compute a per-vault keyed HMAC over normalized text (prevents unsalted rainbow-table brute-force)."""
+    norm = " ".join(str(text or "").strip().lower().split())
+    if not norm:
+        return ""
+    return "hmac:" + hmac.new(key_bytes, norm.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def make_tombstone_content_hash_in_tx(con: sqlite3.Connection, text: str) -> str:
+    """Return a per-vault keyed content tombstone digest inside an active write transaction."""
+    from brill_brain.truth import is_trivial_scalar_value
+
+    s = str(text or "").strip()
+    if not s or s == "[redacted]" or is_trivial_scalar_value(s):
+        return ""
+    key_bytes = get_or_create_vault_hmac_key(con)
+    return compute_content_hmac(key_bytes, s)
+
+
+def tombstone_content_hashes_for_lookup(con: sqlite3.Connection, text: str) -> list[str]:
+    """Return candidate content tombstone digests (per-vault keyed HMAC + legacy SHA-256) for lookup."""
+    from brill_brain.truth import is_trivial_scalar_value, normalize_content_hash
+
+    s = str(text or "").strip()
+    if not s or s == "[redacted]" or is_trivial_scalar_value(s):
+        return []
+    out: list[str] = []
+    key_bytes = read_vault_hmac_key(con)
+    if key_bytes is not None:
+        h_mac = compute_content_hmac(key_bytes, s)
+        if h_mac:
+            out.append(h_mac)
+    legacy = normalize_content_hash(s)
+    if legacy:
+        out.append(legacy)
+    return out
+
+
+def record_erased_phrase_tombstones_in_tx(
+    con: sqlite3.Connection,
+    *,
+    space: str,
+    values: list[str] | tuple[str, ...],
+    now: str,
+    include_plain_single_words: bool = False,
+) -> int:
+    """Store keyed HMAC phrase tombstones for erased non-trivial values (blocks brute-force & sync resurrection).
+
+    By default, stores multi-word phrases (>= 2 tokens) and digit-bearing tokens (IDs, codes, phone numbers)
+    so forgetting a common single word like 'Python' or 'Brisbane' never blackholes unrelated chats unless
+    include_plain_single_words=True (explicit matching purge).
+    """
+    from brill_brain.truth import is_trivial_scalar_value, phrase_tokens
+
+    ensure_erased_phrase_tombstones_table(con)
+    key_bytes = get_or_create_vault_hmac_key(con)
+    inserted = 0
+    for raw in values:
+        s = str(raw or "").strip()
+        if not s or s == "[redacted]" or is_trivial_scalar_value(s):
+            continue
+        toks = phrase_tokens(s)
+        if not toks:
+            continue
+        if len(toks) == 1:
+            t0 = toks[0]
+            if len(t0) < 2:
+                continue
+            has_digit = any(ch.isdigit() for ch in t0)
+            if not has_digit and not include_plain_single_words:
+                continue
+        # Cap sliding-window length at 16 tokens (for long paragraphs, anchor first 12 + last 12 tokens too).
+        windows: list[list[str]] = []
+        if len(toks) <= 16:
+            windows.append(toks)
+        else:
+            windows.append(toks[:12])
+            windows.append(toks[-12:])
+        for w in windows:
+            mac = compute_phrase_hmac(key_bytes, w)
+            con.execute(
+                """
+                INSERT OR IGNORE INTO erased_phrase_tombstones (space, token_count, phrase_hmac, forgotten_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (space, len(w), mac, now),
+            )
+            inserted += 1
+    return inserted
+
+
+def list_pending_session_scrubs(con: sqlite3.Connection) -> list[dict]:
+    """Return durable pending session scrub entries stored in brain.sqlite3 maintenance_state."""
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'pending_session_scrub'").fetchone()
+        if not row or not row[0]:
+            return []
+        parsed = json.loads(str(row[0]))
+        if isinstance(parsed, list):
+            return [x for x in parsed if isinstance(x, dict)]
+    except (sqlite3.OperationalError, ValueError):
+        pass
+    return []
+
+
+def add_pending_session_scrub_in_tx(
+    con: sqlite3.Connection,
+    *,
+    linked_refs: list[str],
+    purge_mode: str,
+    needs_substring_scan: bool,
+) -> str:
+    """Record durable content-free pending session scrub intent INSIDE the ledger forget transaction."""
+    ensure_maintenance_table(con)
+    gen = secrets.token_hex(12)
+    items = list_pending_session_scrubs(con)
+    items.append({
+        "gen": gen,
+        "linked_refs": list(dict.fromkeys(linked_refs)),
+        "purge_mode": str(purge_mode),
+        "needs_substring_scan": bool(needs_substring_scan),
+        "substring_scan_lost": False,
+        "created_at": utc_now(),
+    })
+    con.execute(
+        "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('pending_session_scrub', ?, ?)",
+        (json.dumps(items, sort_keys=True), utc_now()),
+    )
+    return gen
+
+
+def update_pending_session_scrub(
+    con: sqlite3.Connection,
+    *,
+    clear_gens: set[str] = frozenset(),
+    mark_lost_gens: set[str] = frozenset(),
+    clear_all_empty: bool = False,
+) -> list[dict]:
+    """Atomically clear completed pending session scrubs or mark failed substring scans lost."""
+    con.execute("BEGIN IMMEDIATE")
+    ensure_maintenance_table(con)
+    items = list_pending_session_scrubs(con)
+    if clear_all_empty:
+        remaining: list[dict] = []
+    else:
+        remaining = []
+        for entry in items:
+            g = str(entry.get("gen") or "")
+            if g in clear_gens:
+                continue
+            if g in mark_lost_gens:
+                entry = {**entry, "substring_scan_lost": True}
+            remaining.append(entry)
+    if remaining:
+        con.execute(
+            "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('pending_session_scrub', ?, ?)",
+            (json.dumps(remaining, sort_keys=True), utc_now()),
+        )
+    else:
+        con.execute("DELETE FROM maintenance_state WHERE key = 'pending_session_scrub'")
+    con.commit()
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass
+    return remaining
 
 
 def has_pending_physical_scrub(con: sqlite3.Connection) -> str | None:
@@ -254,7 +485,7 @@ def run_physical_vacuum_and_checkpoint(con: sqlite3.Connection) -> tuple[bool, s
 
 
 def connect_ro(instance_dir: str | Path, *, allow_v1: bool = False) -> sqlite3.Connection:
-    path = db_path(instance_dir)
+    path = reject_vault_symlinks(instance_dir, DB_FILENAME)
     if not path.is_file():
         raise StoreError(f"brain database not found at {path}; run `brill-brain init` first")
     uri = f"{path.resolve().as_uri()}?mode=ro"

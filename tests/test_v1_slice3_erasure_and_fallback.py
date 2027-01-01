@@ -352,16 +352,49 @@ def test_forget_everywhere_byte_verified_proof_and_cache_invalidation(tmp_path: 
     spy_cfg = object()
     semantic._HOOK_CACHE[spy_cfg] = SpyClearHook()  # type: ignore[index, assignment]
     try:
-        res = ledger.forget(inst, "vault.codename", space="personal", reason="privacy_erasure")
+        # 1. Default purge_sessions="linked" scrubs ONLY linked turn without destroying unlinked chats!
+        res_linked = ledger.forget(inst, "vault.codename", space="personal", reason="privacy_erasure")
     finally:
         semantic._HOOK_CACHE.pop(spy_cfg, None)  # type: ignore[arg-type]
 
+    proof_linked = res_linked["erasure_proof"]
+    assert proof_linked["sessions_scrubbed"] == 1
+    assert proof_linked["turns_scrubbed"] == 1
+    assert "import:chat-promoted#2" in proof_linked["scrubbed_turn_ids"]
+    assert any("import:chat-mixed" in m for m in proof_linked["unlinked_session_matches"])
+    # Honest: unlinked chat-mixed still contains canary, so verified_zero_bytes MUST be False!
+    assert proof_linked["verified_zero_bytes"] is False
+    assert proof_linked["erasure_status"] == "failed"
+    assert proof_linked["residual_hits"] > 0
+    assert search_sessions(inst, linked_secret) == []
+    # Unlinked chat-mixed was NOT silently destroyed under safe default (raw row preserved, hidden from search by HMAC)
+    assert len(search_sessions(inst, "sourdough bread")) == 1
+    assert canary.lower().encode("utf-8") in (inst / "sessions.sqlite3").read_bytes().lower()
+
+    # Both session and ledger vault keys were cleared from semantic cache!
+    resolved_root = str(inst.resolve())
+    assert f"sessions:{resolved_root}" in cleared_keys
+    assert str((inst / "brain.sqlite3").resolve()) in cleared_keys
+
+    # 2. Explicit purge_sessions="matching" (e.g. CLI --everywhere) scrubs matching unlinked turns too and verifies 0 bytes!
+    ledger.remember(
+        inst,
+        key="vault.codename",
+        value=canary,
+        project="personal",
+        space="personal",
+        confirmed=True,
+        allow_tombstoned_recreate=True,
+    )
+    res = ledger.forget(inst, "vault.codename", space="personal", reason="privacy_erasure", purge_sessions="matching")
+
     proof = res["erasure_proof"]
     assert proof["verified_zero_bytes"] is True
+    assert proof["erasure_status"] == "verified"
     assert proof["residual_hits"] == 0
     assert proof["residual_files"] == []
-    assert proof["sessions_scrubbed"] == 2
-    assert proof["turns_scrubbed"] == 2
+    assert proof["sessions_scrubbed"] == 1
+    assert proof["turns_scrubbed"] == 1
     assert proof["caches_invalidated"] is True
     assert proof["ledger_scrub_complete"] is True
     assert proof["sessions_scrub_complete"] is True
@@ -369,12 +402,7 @@ def test_forget_everywhere_byte_verified_proof_and_cache_invalidation(tmp_path: 
     assert "brain.sqlite3" in proof["files_scanned"]
     assert "sessions.sqlite3" in proof["files_scanned"]
     assert "OVERVIEW.md" in proof["files_scanned"]
-    assert len(proof["external_limitations"]) >= 2
-
-    # Both session and ledger vault keys were cleared from semantic cache!
-    resolved_root = str(inst.resolve())
-    assert f"sessions:{resolved_root}" in cleared_keys
-    assert str((inst / "brain.sqlite3").resolve()) in cleared_keys
+    assert len(proof["external_limitations"]) >= 3
 
     # Raw disk byte scan: ZERO residual bytes of canary anywhere in live vault files!
     for fname in ("brain.sqlite3", "brain.sqlite3-wal", "sessions.sqlite3", "sessions.sqlite3-wal", "OVERVIEW.md"):
@@ -677,12 +705,11 @@ def test_explicit_recall_session_fallback_dense_rrf_and_shared_scope_guard(tmp_p
     )
     assert r_noise["abstained"] is True
 
-    # Shared ledger with explicit scope='work' MUST NOT leak unscoped sessions.sqlite3
+    # Shared ledger has an unscoped session archive: explicit_recall fallback MUST fail closed regardless of scope!
     shared = tmp_path / "shared"
     store.init_instance(shared, name="shared", scope="shared", record_sessions=True)
     import_sessions_jsonl(shared, jsonl)
     r_shared_scoped = search.recall(shared, "Where is my molar cleaning?", scope="work", mode="explicit_recall")
     assert r_shared_scoped["abstained"] is True
     r_shared_unscoped = search.recall(shared, "Where is my molar cleaning?", mode="explicit_recall")
-    assert r_shared_unscoped["abstained"] is False
-    assert r_shared_unscoped["source_tier"] == "session_excerpt"
+    assert r_shared_unscoped["abstained"] is True

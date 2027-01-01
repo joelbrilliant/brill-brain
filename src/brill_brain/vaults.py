@@ -514,6 +514,7 @@ class VaultRouter:
         reason: str = "user_forget",
         actor: str = "human",
         timestamp: str | None = None,
+        purge_sessions: str | None = None,
     ) -> dict[str, Any]:
         """Require explicit single scope unless allow_multi_scope=True so forget never crosses boundaries silently."""
         try:
@@ -529,6 +530,7 @@ class VaultRouter:
 
             removed: list[str] = []
             all_scrubbed = True
+            proofs_by_scope: dict[str, dict[str, Any]] = {}
             for sc in scopes:
                 if not self._vault_exists(sc):
                     continue
@@ -541,15 +543,23 @@ class VaultRouter:
                     reason=reason,
                     actor=actor,
                     timestamp=timestamp,
+                    purge_sessions=purge_sessions,
                 )
                 removed.extend(res.get("removed_ids", []))
                 if not res.get("physical_scrub_complete", True):
                     all_scrubbed = False
-            return {
+                if isinstance(res.get("erasure_proof"), dict):
+                    proofs_by_scope[sc] = res["erasure_proof"]
+            out: dict[str, Any] = {
                 "status": "applied" if removed else "no_match",
                 "removed_ids": removed,
                 "physical_scrub_complete": all_scrubbed,
             }
+            if len(scopes) == 1 and scopes[0] in proofs_by_scope:
+                out["erasure_proof"] = proofs_by_scope[scopes[0]]
+            if proofs_by_scope:
+                out["erasure_proofs"] = proofs_by_scope
+            return out
         except Exception as exc:
             self._log_deadletter("forget", str(scope or "none"), type(exc).__name__)
             raise

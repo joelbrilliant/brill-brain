@@ -22,7 +22,7 @@ MAX_LINE_BYTES = 2 * 1024 * 1024
 TOOLS = [
     {
         "name": "recall",
-        "description": "Gated, silence-by-default two-stage memory recall (auto_turn or explicit_recall). Returns empty when nothing relevant clears the precision admission gate. On a shared ledger, pass scope ('personal', 'work', or 'general'); omitting scope on a shared ledger reads 'general' only.",
+        "description": "Gated, silence-by-default two-stage memory recall (auto_turn or explicit_recall). Returns empty when nothing relevant clears the precision admission gate. In explicit_recall on dedicated personal/work vaults, falls back to dated past session excerpts (source_tier='session_excerpt') only when no settled or suppressed ledger truth exists. On a shared ledger, pass scope ('personal', 'work', or 'general'); omitting scope on a shared ledger reads 'general' only.",
         "inputSchema": {
             "type": "object",
             "properties": {

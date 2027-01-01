@@ -12,7 +12,7 @@ import re
 import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -172,15 +172,56 @@ class RawMessage:
     timestamp: float
 
 
+_SLASH_TS_RE = re.compile(
+    r"^(\d{4})/(\d{2})/(\d{2})(?:\s*\([A-Za-z]{2,9}\))?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$"
+)
+_SLASH_DATE_RE = re.compile(r"^(\d{4})/(\d{2})/(\d{2})$")
+_MAX_VALID_TS = 4102444800.0  # 2100-01-01T00:00:00Z
+
+
+def _normalize_epoch_seconds(val: float) -> float:
+    if not (val == val) or val <= 0.0:
+        return 0.0
+    if val > 1e14:
+        val = val / 1e9
+    elif val > 1e11:
+        val = val / 1000.0
+    if val <= 0.0 or val > _MAX_VALID_TS:
+        return 0.0
+    return float(val)
+
+
 def parse_timestamp(value) -> float:
     if isinstance(value, bool):
         return 0.0
     if isinstance(value, (int, float)):
-        return float(value)
-    if not isinstance(value, str) or not value:
+        return _normalize_epoch_seconds(float(value))
+    if not isinstance(value, str) or not value.strip():
         return 0.0
+    s = value.strip()
+    m = _SLASH_TS_RE.match(s)
+    if m:
+        try:
+            dt = datetime(
+                int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                int(m.group(4)), int(m.group(5)), int(m.group(6) or 0),
+                tzinfo=timezone.utc,
+            )
+            return _normalize_epoch_seconds(dt.timestamp())
+        except ValueError:
+            return 0.0
+    md = _SLASH_DATE_RE.match(s)
+    if md:
+        try:
+            dt = datetime(int(md.group(1)), int(md.group(2)), int(md.group(3)), tzinfo=timezone.utc)
+            return _normalize_epoch_seconds(dt.timestamp())
+        except ValueError:
+            return 0.0
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return _normalize_epoch_seconds(dt.timestamp())
     except ValueError:
         return 0.0
 
@@ -535,7 +576,7 @@ def _decode_workspace_uri(raw: str) -> str:
     s = str(raw or "").strip()
     if not s:
         return ""
-    if s.lower().startswith("file://"):
+    if s.lower().startswith("file:"):
         parsed = urlparse(s)
         return unquote(parsed.path or "").strip()
     return s
@@ -567,11 +608,15 @@ def _parse_workspace_uris(raw_val: object) -> tuple[str, ...]:
     return tuple(observed)
 
 
-def _load_antigravity_summaries(brain_root: Path) -> dict[str, tuple[str, tuple[str, ...]]]:
-    """Load conversation_id -> (title, cwds) from sibling conversation_summaries.db in read-only mode."""
+def _load_antigravity_summaries(brain_root: Path) -> dict[str, tuple[str, tuple[str, ...]]] | None:
+    """Load conversation_id -> (title, cwds) from sibling conversation_summaries.db in read-only mode.
+
+    Returns None when conversation_summaries.db is missing or unreadable so callers can preserve
+    already-verified archived sessions instead of purging them on transient DB unavailability.
+    """
     db_path = brain_root.parent / "conversation_summaries.db"
     if not db_path.is_file():
-        return {}
+        return None
     con: sqlite3.Connection | None = None
     try:
         con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
@@ -579,7 +624,7 @@ def _load_antigravity_summaries(brain_root: Path) -> dict[str, tuple[str, tuple[
         con.execute("PRAGMA busy_timeout = 2000")
         rows = con.execute("SELECT conversation_id, title, workspace_uris FROM conversation_summaries").fetchall()
     except (OSError, sqlite3.Error):
-        return {}
+        return None
     finally:
         if con is not None:
             try:
@@ -609,7 +654,14 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
         if not path.is_file():
             continue
         session_id = folder.name
-        summary_title, observed_cwds = summaries.get(session_id, ("", ()))
+        if summaries is None:
+            prev = known.get(str(path)) if known else None
+            if prev is not None and prev.adapter_version >= ADAPTER_VERSION:
+                descriptors.append(prev)
+                continue
+            summary_title, observed_cwds = "", ()
+        else:
+            summary_title, observed_cwds = summaries.get(session_id, ("", ()))
         ws_tag = hashlib.sha256(json.dumps(list(observed_cwds)).encode("utf-8")).hexdigest()[:12]
         fp = f"{file_fingerprint(path)}:{ws_tag}"
         same = _unchanged(known, str(path), path, fp)

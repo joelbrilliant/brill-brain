@@ -7,9 +7,11 @@ reconcile.py, ledger.py, gate.py, search.py, human_md.py, and vaults.py.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
@@ -125,18 +127,18 @@ CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _PEM_RE = re.compile("-----" + "BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY" + "-----")
 _SECRET_RES = (
     _PEM_RE,
-    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
     re.compile(r"(?i)[\"']?aws_secret_access_key[\"']?\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{20,}['\"]?"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9])"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._-]{24,}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{16,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9])"),
     re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb|redis|rediss|amqps?)(?:\+[a-z0-9._-]+)?://[^/\s:@]*:[^/\s@]+@"),
 )
 
@@ -244,6 +246,24 @@ def slot_tombstone_hash(project_id: str | None, slot: str | None) -> str | None:
         return None
     pid = normalize_slug(project_id) or "general"
     return normalize_content_hash(f"{pid}:{clean_slot}")
+
+
+def fact_slot_tombstone_hash(fact_key: str | None) -> str | None:
+    """Return the content-free tombstone hash for a space-scoped fact key (independent of project)."""
+    clean_key = normalize_slug(fact_key)
+    if not clean_key or not is_single_valued_slot(clean_key):
+        return None
+    return normalize_content_hash(f"fact:{clean_key}")
+
+
+_PHRASE_TOK_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+
+
+def phrase_tokens(text: str | None) -> list[str]:
+    """Normalize text to lowercase alphanumeric tokens for keyed HMAC sliding-window tombstones."""
+    if not text:
+        return []
+    return _PHRASE_TOK_RE.findall(str(text).lower())
 
 
 TRIVIAL_SCALAR_HASHES: frozenset[str] = frozenset(
@@ -451,12 +471,45 @@ class FactView:
     base_value: str | None = None
 
 
+def compute_content_hmac(key_bytes: bytes, text: str) -> str:
+    """Compute a per-vault keyed HMAC over normalized text matching store.compute_content_hmac."""
+    norm = " ".join(str(text or "").strip().lower().split())
+    if not norm:
+        return ""
+    return "hmac:" + hmac.new(key_bytes, norm.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def content_matches_tombstones(
+    text: str,
+    stored_sha256: str,
+    tomb_hashes: Collection[str],
+    hmac_key: bytes | None = None,
+) -> bool:
+    """True if text or stored_sha256 matches either a keyed HMAC or legacy SHA-256 content tombstone."""
+    if not tomb_hashes:
+        return False
+    if stored_sha256 and stored_sha256 in tomb_hashes:
+        return True
+    raw = str(text or "").strip()
+    if not raw or is_trivial_scalar_value(raw):
+        return False
+    lh = normalize_content_hash(raw)
+    if lh and lh in tomb_hashes:
+        return True
+    if hmac_key is not None:
+        hm = compute_content_hmac(hmac_key, raw)
+        if hm and hm in tomb_hashes:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class TruthSnapshot:
     records: list[TruthRecord]
     tombstoned_ids: frozenset[str]
     tombstoned_hashes: frozenset[str]
     permanently_superseded_ids: frozenset[str]
+    hmac_key: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -577,11 +630,20 @@ def load_truth_snapshot(con: sqlite3.Connection, *, space: Space | None = None) 
         ):
             sup_ids.add(rec.supersedes)
 
+    hmac_key: bytes | None = None
+    try:
+        krow = con.execute("SELECT value FROM maintenance_state WHERE key = 'vault_hmac_key'").fetchone()
+        if krow and krow[0]:
+            hmac_key = bytes.fromhex(str(krow[0]))
+    except (sqlite3.OperationalError, ValueError):
+        hmac_key = None
+
     return TruthSnapshot(
         records=records,
         tombstoned_ids=frozenset(tomb_ids),
         tombstoned_hashes=frozenset(tomb_hashes),
         permanently_superseded_ids=frozenset(sup_ids),
+        hmac_key=hmac_key,
     )
 
 
@@ -603,7 +665,9 @@ def evaluate_effective_truth(
     sup_ids_lower = {sid.lower() for sid in snapshot.permanently_superseded_ids}
 
     def _is_basic_valid(rec: TruthRecord, *, record_counts: bool) -> bool:
-        if rec.id.lower() in tomb_ids_lower or (rec.content_sha256 and rec.content_sha256 in snapshot.tombstoned_hashes):
+        if rec.id.lower() in tomb_ids_lower or content_matches_tombstones(
+            rec.body, rec.content_sha256, snapshot.tombstoned_hashes, snapshot.hmac_key
+        ):
             if record_counts:
                 _bump("forgotten")
             return False

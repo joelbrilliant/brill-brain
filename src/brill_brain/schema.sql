@@ -264,6 +264,17 @@ CREATE TABLE IF NOT EXISTS maintenance_state (
     updated_at TEXT NOT NULL
 );
 
+-- Per-vault HMAC-keyed phrase tombstones (blocks sync/import/recall resurrection of erased values without storing plaintext or crackable unsalted hashes).
+CREATE TABLE IF NOT EXISTS erased_phrase_tombstones (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    space        TEXT NOT NULL DEFAULT 'general'
+                 CHECK (space IN ('personal', 'work', 'general')),
+    token_count  INTEGER NOT NULL CHECK (token_count >= 1),
+    phrase_hmac  TEXT NOT NULL,
+    forgotten_at TEXT NOT NULL,
+    UNIQUE (space, token_count, phrase_hmac)
+);
+
 CREATE INDEX IF NOT EXISTS idx_facts_space_project ON facts(space, project_id, status);
 CREATE INDEX IF NOT EXISTS idx_facts_status ON facts(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_fact_history_space_key ON fact_history(space, fact_key, version DESC);

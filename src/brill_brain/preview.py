@@ -148,7 +148,7 @@ def preview_instance(
             "mode": mode,
             "scope": scope,
             "project": project,
-            "as_of": as_of_iso,
+            "as_of": as_of,
             "max_tokens": max_tokens,
             "max_items": max_items,
             "include_tentative": include_tentative,

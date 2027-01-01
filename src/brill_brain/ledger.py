@@ -17,11 +17,18 @@ from pathlib import Path
 
 from brill_brain.config import FACT_KEY_RE, BrainConfig, load_config, sanitize_name
 from brill_brain.store import (
+    add_pending_session_scrub_in_tx,
     complete_pending_physical_scrub,
+    connect_ro,
     connect_rw,
     db_path,
     has_pending_physical_scrub,
+    list_pending_session_scrubs,
+    make_tombstone_content_hash_in_tx,
     mark_pending_physical_scrub_in_tx,
+    record_erased_phrase_tombstones_in_tx,
+    tombstone_content_hashes_for_lookup,
+    update_pending_session_scrub,
     utc_now,
 )
 from brill_brain.truth import (
@@ -39,6 +46,7 @@ from brill_brain.truth import (
     TruthRecord,
     TruthValidationError,
     contains_secret,
+    fact_slot_tombstone_hash,
     is_single_valued_slot,
     is_trivial_scalar_value,
     normalize_content_hash,
@@ -126,7 +134,9 @@ def _refresh_overview_checked(instance_dir: str | Path) -> bool:
 
 _EXTERNAL_ERASURE_LIMITATIONS: tuple[str, ...] = (
     "External agent harness transcripts (Claude Code, Codex, Grok, Hermes, Antigravity) outside brill-brain are not modified.",
+    "Sibling vaults (such as the other personal/work vault in a multi-vault workspace) and shared-vault unscoped session archives are outside single-vault erasure scope.",
     "Prior manual backups, snapshots, exported Markdown files, and OS/SSD-level storage remanence are outside live vault scope.",
+    "Tombstones retain key names and target IDs (plus per-vault keyed HMACs) to block replay; do not store secrets or sensitive labels inside key names.",
     "Unlinked paraphrases in chat history with no matching source link or erased text cannot be proven erased by text matching.",
 )
 _LIVE_VAULT_SCAN_FILES: tuple[str, ...] = (
@@ -141,7 +151,7 @@ _LIVE_VAULT_SCAN_FILES: tuple[str, ...] = (
     "brain.toml",
     ".deadletter.jsonl",
 )
-_PROMOTED_SESSION_LINK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:[^#\s]+(?:#\d+)?$")
+_PROMOTED_SESSION_LINK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:[^#\r\n]+(?:#(?:key:.+|\d+))?$")
 
 
 def _load_slot_tombstone_cutoff(
@@ -149,13 +159,29 @@ def _load_slot_tombstone_cutoff(
     space: str,
     project_id: str,
     slot: str | None,
+    *,
+    is_fact: bool = False,
 ) -> tuple[str | None, str | None]:
-    shash = slot_tombstone_hash(project_id, slot)
-    if not shash:
+    clean_slot = normalize_slug(slot)
+    if not clean_slot:
         return None, None
+    shash = slot_tombstone_hash(project_id, clean_slot)
+    fhash = fact_slot_tombstone_hash(clean_slot)
+    legacy_hash = normalize_content_hash(clean_slot)
+    cand_hashes = [h for h in (shash, fhash, legacy_hash) if h]
+    if not cand_hashes:
+        return None, None
+    ph = ",".join("?" for _ in cand_hashes)
     rows = con.execute(
-        "SELECT forgotten_at FROM content_tombstones WHERE space = ? AND subject_hash = ?",
-        (space, shash),
+        f"""
+        SELECT forgotten_at FROM content_tombstones
+        WHERE space = ?
+          AND (
+            subject_hash IN ({ph})
+            OR (target_type = 'fact' AND (lower(target_id) = lower(?) OR lower(target_id) = lower(?)))
+          )
+        """,
+        (space, *cand_hashes, clean_slot, f"__retired__:{clean_slot}"),
     ).fetchall()
     latest_iso: str | None = None
     latest_ts: float = float("-inf")
@@ -172,7 +198,7 @@ def _load_slot_tombstone_cutoff(
             latest_iso = raw
         elif latest_iso is None:
             latest_iso = raw
-    return shash, latest_iso
+    return (fhash if is_fact else shash), latest_iso
 
 
 def _enforce_remember_slot_cutoff(
@@ -182,14 +208,16 @@ def _enforce_remember_slot_cutoff(
     project_id: str,
     slot: str | None,
     observed_at_iso: str | None,
+    valid_from_iso: str | None = None,
     eff_source_type: str,
     confirmed: bool,
     is_tentative: bool,
     allow_tombstoned_recreate: bool,
+    is_fact: bool = False,
 ) -> None:
     if allow_tombstoned_recreate and confirmed:
         return
-    _shash, cutoff_iso = _load_slot_tombstone_cutoff(con, space, project_id, slot)
+    _shash, cutoff_iso = _load_slot_tombstone_cutoff(con, space, project_id, slot, is_fact=is_fact)
     if not cutoff_iso:
         return
     cutoff_ts = parse_iso_utc(cutoff_iso)
@@ -197,11 +225,12 @@ def _enforce_remember_slot_cutoff(
         obs_ts = parse_iso_utc(observed_at_iso)
         if obs_ts is not None and cutoff_ts is not None and obs_ts <= cutoff_ts:
             raise LedgerError("ERR_TOMBSTONED_REPLAY: pre-deletion replay to a forgotten slot is blocked")
-        if eff_source_type != "user_direct" or not confirmed or is_tentative:
-            raise LedgerError("ERR_TOMBSTONED_REPLAY: re-populating a forgotten slot requires a fresh user_direct write")
-    else:
-        if eff_source_type != "user_direct" or not confirmed or is_tentative:
-            raise LedgerError("ERR_TOMBSTONED_REPLAY: undated non-user_direct replay to a forgotten slot is blocked")
+    if valid_from_iso is not None:
+        vf_ts = parse_iso_utc(valid_from_iso)
+        if vf_ts is not None and cutoff_ts is not None and vf_ts <= cutoff_ts:
+            raise LedgerError("ERR_TOMBSTONED_REPLAY: pre-deletion valid_from replay to a forgotten slot is blocked")
+    if eff_source_type != "user_direct" or not confirmed or is_tentative:
+        raise LedgerError("ERR_TOMBSTONED_REPLAY: re-populating a forgotten slot requires a confirmed user_direct write")
 
 
 def _invalidate_all_vault_caches(instance_dir: str | Path) -> bool:
@@ -212,11 +241,8 @@ def _invalidate_all_vault_caches(instance_dir: str | Path) -> bool:
         sem_mod.clear_semantic_cache(f"sessions:{root}")
         sem_mod.clear_semantic_cache(db_resolved)
     gate_mod = sys.modules.get("brill_brain.gate")
-    if gate_mod is not None and hasattr(gate_mod, "_VAULT_STATS_CACHE"):
-        cache_obj = getattr(gate_mod, "_VAULT_STATS_CACHE", None)
-        if isinstance(cache_obj, dict):
-            for k in [key for key in list(cache_obj.keys()) if key and str(key[0]) == db_resolved]:
-                cache_obj.pop(k, None)
+    if gate_mod is not None and hasattr(gate_mod, "clear_idf_cache"):
+        gate_mod.clear_idf_cache()
     return True
 
 
@@ -228,9 +254,7 @@ def _filter_erasure_canaries(raw_values: list[str] | tuple[str, ...]) -> list[st
         if not s or s == REDACTED_MARKER or is_trivial_scalar_value(s):
             continue
         collapsed = " ".join(s.split())
-        if len(collapsed) < 4:
-            continue
-        if len(collapsed) < 5 and collapsed.isalpha() and collapsed.islower():
+        if len(collapsed) < 2:
             continue
         low = collapsed.lower()
         if low in seen:
@@ -264,42 +288,168 @@ def _collect_source_links_and_canaries(
     return links, canaries
 
 
-def _scan_live_vault_files(instance_dir: str | Path, canaries: list[str]) -> dict:
+def _compile_bytes_canary_patterns(canaries: list[str]) -> list[re.Pattern[bytes]]:
+    patterns: list[re.Pattern[bytes]] = []
+    seen: set[str] = set()
+
+    def _add_piece(piece: str) -> None:
+        parts = piece.split()
+        if not parts:
+            return
+        collapsed = " ".join(parts)
+        if len(collapsed) < 2:
+            return
+        k = collapsed.lower()
+        if k in seen:
+            return
+        seen.add(k)
+        body = rb"\s+".join(re.escape(p.encode("utf-8")) for p in parts)
+        use_bounds = len(parts) == 1 and len(collapsed) < 12
+        pb = rb"(?<![A-Za-z0-9_])" if (use_bounds and collapsed[0].isascii() and collapsed[0].isalnum()) else b""
+        sb = rb"(?![A-Za-z0-9_])" if (use_bounds and collapsed[-1].isascii() and collapsed[-1].isalnum()) else b""
+        patterns.append(re.compile(rb"(?i)" + pb + body + sb))
+
+    for c in canaries:
+        if not c:
+            continue
+        _add_piece(c)
+        collapsed = " ".join(c.split())
+        if len(collapsed) > 256:
+            _add_piece(collapsed[:120].strip())
+            _add_piece(collapsed[-120:].strip())
+    return patterns
+
+
+def _sqlite_ddl_bytes(fpath: Path) -> bytes:
+    if fpath.name not in ("brain.sqlite3", "sessions.sqlite3") or not fpath.is_file() or fpath.is_symlink():
+        return b""
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"{fpath.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        con.execute("PRAGMA query_only = ON")
+        rows = con.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
+        return "\n".join(str(r[0]) for r in rows).encode("utf-8")
+    except sqlite3.Error:
+        return b""
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def _scan_decoded_dbs_for_canaries(instance_dir: str | Path, canaries: list[str]) -> tuple[int, list[str]]:
+    """Scan decoded SQLite rows across brain.sqlite3 and sessions.sqlite3 (catches >4KB overflow pages)."""
+    from brill_brain.sessions.store import _compile_canary_matchers, scan_sessions_decoded_for_canaries
+
+    matchers = _compile_canary_matchers(canaries)
+    if not matchers:
+        return 0, []
+    total_hits = 0
+    hit_files: list[str] = []
+
+    lcon = connect_ro(instance_dir)
+    try:
+        ledger_hits = 0
+        for sql in (
+            "SELECT value, quote FROM facts WHERE status != 'forgotten'",
+            "SELECT old_value, new_value, reason FROM fact_history",
+            "SELECT value, quote FROM fact_overrides WHERE status != 'forgotten'",
+            "SELECT title, body, next_step, owner FROM records WHERE status != 'forgotten'",
+            "SELECT old_title, old_body, reason FROM record_history",
+            "SELECT author, title, content FROM sources WHERE redacted_at IS NULL",
+            "SELECT intent, receipt_json FROM write_log",
+            "SELECT result_json FROM idempotency_keys",
+            "SELECT title, body FROM search_fts",
+        ):
+            try:
+                rows = lcon.execute(sql).fetchall()
+            except sqlite3.Error:
+                continue
+            for r in rows:
+                for val in r:
+                    s = str(val or "")
+                    if not s or s == REDACTED_MARKER:
+                        continue
+                    if any(rx.search(s) for rx in matchers):
+                        ledger_hits += 1
+        if ledger_hits > 0:
+            total_hits += ledger_hits
+            hit_files.append("brain.sqlite3")
+    finally:
+        lcon.close()
+
+    try:
+        sess_hits, _sess_ids = scan_sessions_decoded_for_canaries(instance_dir, canaries)
+        if sess_hits > 0:
+            total_hits += sess_hits
+            hit_files.append("sessions.sqlite3")
+    except sqlite3.Error:
+        pass
+
+    return total_hits, hit_files
+
+
+def _scan_live_vault_files(
+    instance_dir: str | Path,
+    canaries: list[str],
+    *,
+    decoded_hit_files: set[str] | None = None,
+) -> dict:
     root = Path(instance_dir).expanduser().resolve()
     files_scanned: list[str] = []
     residual_files: list[str] = []
+    unreadable_files: list[str] = []
     bytes_scanned = 0
     residual_hits = 0
 
-    needles = [(c.encode("utf-8"), c.lower().encode("utf-8")) for c in canaries if c]
+    decoded_hits = 0
+    decoded_files_list: list[str] = []
+    if canaries:
+        decoded_hits, decoded_files_list = _scan_decoded_dbs_for_canaries(root, canaries)
+    eff_decoded_set = (decoded_hit_files if decoded_hit_files is not None else set()) | set(decoded_files_list)
+
+    patterns = _compile_bytes_canary_patterns(canaries)
     for fname in _LIVE_VAULT_SCAN_FILES:
         fpath = root / fname
-        if fpath.is_symlink() or not fpath.is_file():
+        if fpath.is_symlink():
+            unreadable_files.append(fname)
+            continue
+        if not fpath.is_file():
             continue
         try:
             data = fpath.read_bytes()
         except OSError:
+            unreadable_files.append(fname)
             continue
         files_scanned.append(fname)
         bytes_scanned += len(data)
-        if not needles:
+        if not patterns:
             continue
-        data_lower = data.lower()
+        ddl_bytes = _sqlite_ddl_bytes(fpath) if fname not in eff_decoded_set else b""
         file_hits = 0
-        for raw_b, low_b in needles:
-            c_raw = data.count(raw_b) if raw_b else 0
-            c_low = data_lower.count(low_b) if low_b else 0
-            file_hits += max(c_raw, c_low)
+        for rx in patterns:
+            raw_count = len(rx.findall(data))
+            if raw_count <= 0:
+                continue
+            if ddl_bytes:
+                ddl_count = len(rx.findall(ddl_bytes))
+                raw_count = max(0, raw_count - ddl_count)
+            file_hits += raw_count
         if file_hits > 0:
             residual_hits += file_hits
             residual_files.append(fname)
 
+    all_residual_files = list(dict.fromkeys([*residual_files, *decoded_files_list]))
     return {
         "files_scanned": files_scanned,
         "bytes_scanned": bytes_scanned,
-        "canaries_checked": len(needles),
-        "residual_hits": residual_hits,
-        "residual_files": residual_files,
+        "canaries_checked": len(canaries),
+        "residual_hits": residual_hits + decoded_hits,
+        "decoded_residual_hits": decoded_hits,
+        "residual_files": all_residual_files,
+        "unreadable_files": unreadable_files,
     }
 
 
@@ -313,41 +463,91 @@ def _finalize_forget_everywhere(
     actor: str,
     now: str,
     space: str,
+    purge_sessions: str = "linked",
     session_scrub_override: dict | None = None,
+    current_pending_gen: str | None = None,
+    has_unverifiable_trivial: bool = False,
 ) -> dict:
-    """Scrub linked/matching sessions, invalidate caches, refresh OVERVIEW.md, and byte-scan live vault files."""
+    """Scrub linked/matching sessions, invalidate caches, refresh OVERVIEW.md, and verify zero residual data."""
+    root = Path(instance_dir).expanduser().resolve()
+    cfg = load_config(root)
+    mode = str(purge_sessions or "linked").strip().lower()
+    if mode not in ("linked", "matching", "all"):
+        raise LedgerError(f"invalid purge_sessions {purge_sessions!r}; choose from linked, matching, all")
+
     canaries = _filter_erasure_canaries(list(raw_canaries))
     sessions_scrubbed = 0
     turns_scrubbed = 0
     sessions_scrub_ok = True
-    purged_sids: list[str] = []
+    scrubbed_session_ids: list[str] = []
+    scrubbed_turn_ids: list[str] = []
+    unlinked_session_matches: list[str] = []
+    remaining_messages = 0
+    sessions_scrub_skipped_reason: str | None = None
+    pending_entries_after: list[dict] = []
 
     if session_scrub_override is not None:
         sessions_scrubbed = int(session_scrub_override.get("sessions_scrubbed", 0))
         turns_scrubbed = int(session_scrub_override.get("turns_scrubbed", 0))
         sessions_scrub_ok = bool(session_scrub_override.get("physical_scrub_complete", False))
+        scrubbed_session_ids = list(session_scrub_override.get("scrubbed_session_ids") or [])
+        scrubbed_turn_ids = list(session_scrub_override.get("scrubbed_turn_ids") or [])
+    elif cfg.scope == "shared":
+        # Shared vaults have an unscoped session archive: never cross-mutate personal/work chats silently!
+        if (root / "sessions.sqlite3").is_file():
+            sessions_scrub_skipped_reason = "shared_vault_unscoped_archive"
     else:
         from brill_brain.sessions.store import scrub_sessions_for_forget
 
+        # Load any pending durable session scrubs so lock retries finish scrubbing cleanly.
+        pending_before: list[dict] = []
+        lcon_ro = connect_ro(root)
+        try:
+            pending_before = list_pending_session_scrubs(lcon_ro)
+        finally:
+            lcon_ro.close()
+
+        merged_links = list(linked_refs)
+        eff_mode = mode
+        rank = {"linked": 0, "matching": 1, "all": 2}
+        for pe in pending_before:
+            for ref in pe.get("linked_refs") or ():
+                if ref:
+                    merged_links.append(str(ref))
+            pm = str(pe.get("purge_mode") or "linked")
+            if rank.get(pm, 0) > rank.get(eff_mode, 0):
+                eff_mode = pm
+
+        purged_sids: list[str] = []
+        forgotten_turns: list[tuple[str, str, str]] = []
+        extra_scrubbed: list[str] = []
         try:
             sres = scrub_sessions_for_forget(
-                instance_dir,
-                linked_refs=list(linked_refs),
+                root,
+                linked_refs=merged_links,
                 canary_values=canaries,
+                purge_mode=eff_mode,
             )
             sessions_scrubbed = int(sres.get("sessions_scrubbed", 0))
             turns_scrubbed = int(sres.get("turns_scrubbed", 0))
             sessions_scrub_ok = bool(sres.get("physical_scrub_complete", True))
+            scrubbed_session_ids = list(sres.get("scrubbed_session_ids") or [])
+            scrubbed_turn_ids = list(sres.get("scrubbed_turn_ids") or [])
             purged_sids = list(sres.get("purged_session_ids") or [])
+            forgotten_turns = list(sres.get("forgotten_turn_records") or [])
+            unlinked_session_matches = list(sres.get("unlinked_session_matches") or [])
             extra_scrubbed = list(sres.get("scrubbed_texts") or [])
+            remaining_messages = int(sres.get("remaining_messages", 0))
             if extra_scrubbed:
                 canaries = _filter_erasure_canaries([*canaries, *extra_scrubbed])
         except sqlite3.OperationalError:
             sessions_scrub_ok = False
 
-        if purged_sids:
-            rcon = connect_rw(instance_dir)
-            try:
+        # Mirror purged sessions & partial-turn tombstones to brain.sqlite3 (survives backup restore!)
+        # and update pending_session_scrub state durably.
+        rcon = connect_rw(root)
+        try:
+            if purged_sids or forgotten_turns or extra_scrubbed:
                 rcon.execute("BEGIN IMMEDIATE")
                 for psid in purged_sids:
                     rcon.execute(
@@ -360,39 +560,123 @@ def _finalize_forget_everywhere(
                         """,
                         (psid, reason_code, actor, now, space, psid),
                     )
+                for tsid, tmkey, tchash in forgotten_turns:
+                    tid_full = f"{tsid}#key:{tmkey}" if tmkey else tsid
+                    rcon.execute(
+                        """
+                        INSERT INTO content_tombstones (
+                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
+                        )
+                        SELECT ?, 'session', ?, ?, NULL, ?, ?, ?
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM content_tombstones
+                            WHERE space = ? AND target_type = 'session' AND target_id = ?
+                        )
+                        """,
+                        (space, tid_full, tchash, reason_code, actor, now, space, tid_full),
+                    )
+                if extra_scrubbed:
+                    record_erased_phrase_tombstones_in_tx(
+                        rcon,
+                        space=space,
+                        values=extra_scrubbed,
+                        now=now,
+                        include_plain_single_words=(eff_mode == "matching"),
+                    )
+                if eff_mode == "matching" and canaries:
+                    record_erased_phrase_tombstones_in_tx(
+                        rcon,
+                        space=space,
+                        values=canaries,
+                        now=now,
+                        include_plain_single_words=True,
+                    )
                 rcon.commit()
                 try:
                     rcon.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.OperationalError:
                     pass
-            finally:
-                rcon.close()
 
-    caches_invalidated = _invalidate_all_vault_caches(instance_dir)
-    overview_ok = _refresh_overview_checked(instance_dir)
-    scan = _scan_live_vault_files(instance_dir, canaries)
-    verified_zero = bool(
-        ledger_scrub_ok
-        and sessions_scrub_ok
-        and overview_ok
-        and scan["residual_hits"] == 0
+            if sessions_scrub_ok:
+                clear_gens = {
+                    str(pe.get("gen") or "")
+                    for pe in pending_before
+                    if pe.get("gen") and not pe.get("substring_scan_lost")
+                }
+                if current_pending_gen:
+                    clear_gens.add(current_pending_gen)
+                if clear_gens:
+                    pending_entries_after = update_pending_session_scrub(rcon, clear_gens=clear_gens)
+                else:
+                    pending_entries_after = list_pending_session_scrubs(rcon)
+            else:
+                lost_gens = set()
+                if current_pending_gen and eff_mode == "matching" and bool(canaries):
+                    lost_gens.add(current_pending_gen)
+                if lost_gens:
+                    pending_entries_after = update_pending_session_scrub(rcon, mark_lost_gens=lost_gens)
+                else:
+                    pending_entries_after = list_pending_session_scrubs(rcon)
+        finally:
+            rcon.close()
+
+    caches_invalidated = _invalidate_all_vault_caches(root)
+    overview_ok = _refresh_overview_checked(root)
+    scan = _scan_live_vault_files(root, canaries)
+
+    all_residual_files = list(scan["residual_files"])
+    total_residual_hits = int(scan["residual_hits"])
+    decoded_hits = int(scan.get("decoded_residual_hits", 0))
+    any_lost = any(bool(pe.get("substring_scan_lost")) for pe in pending_entries_after)
+
+    unreadable_files = list(scan.get("unreadable_files") or [])
+    has_failure = bool(
+        (not ledger_scrub_ok)
+        or (not sessions_scrub_ok)
+        or (not overview_ok)
+        or total_residual_hits > 0
+        or len(unreadable_files) > 0
+        or len(pending_entries_after) > 0
+        or any_lost
     )
+    if has_failure:
+        erasure_status = "failed"
+    elif has_unverifiable_trivial:
+        erasure_status = "not_checked"
+    elif scan["canaries_checked"] > 0:
+        erasure_status = "verified"
+    elif mode == "all" and remaining_messages == 0 and cfg.scope in ("personal", "work"):
+        erasure_status = "verified"
+    else:
+        erasure_status = "not_checked"
 
-    return {
+    verified_zero = erasure_status == "verified"
+
+    proof: dict = {
+        "erasure_status": erasure_status,
         "verified_zero_bytes": verified_zero,
         "files_scanned": scan["files_scanned"],
         "bytes_scanned": scan["bytes_scanned"],
         "canaries_checked": scan["canaries_checked"],
-        "residual_hits": scan["residual_hits"],
-        "residual_files": scan["residual_files"],
+        "residual_hits": total_residual_hits,
+        "decoded_residual_hits": int(decoded_hits),
+        "residual_files": all_residual_files,
+        "unreadable_files": unreadable_files,
         "sessions_scrubbed": sessions_scrubbed,
         "turns_scrubbed": turns_scrubbed,
+        "scrubbed_session_ids": scrubbed_session_ids,
+        "scrubbed_turn_ids": scrubbed_turn_ids,
+        "unlinked_session_matches": unlinked_session_matches,
+        "pending_session_scrubs": len(pending_entries_after),
         "caches_invalidated": caches_invalidated,
         "ledger_scrub_complete": bool(ledger_scrub_ok),
         "sessions_scrub_complete": bool(sessions_scrub_ok),
         "overview_refreshed": bool(overview_ok),
         "external_limitations": list(_EXTERNAL_ERASURE_LIMITATIONS),
     }
+    if sessions_scrub_skipped_reason is not None:
+        proof["sessions_scrub_skipped_reason"] = sessions_scrub_skipped_reason
+    return proof
 
 
 def resolve_space(
@@ -749,6 +1033,11 @@ def remember(
     src_kind = source_kind or ("user" if confirmed else "agent")
     if src_kind not in ("user", "agent", "session", "file", "web"):
         raise LedgerError(f"invalid source_kind: {src_kind!r}")
+    eff_source_location = source_location
+    if src_kind == "session" and source_location:
+        from brill_brain.sessions.store import resolve_session_turn_ref
+
+        eff_source_location = resolve_session_turn_ref(instance_dir, source_location)
 
     # Shared commit-barrier checks across remember(): secrets on ALL fields (including unit), untrusted taint, and standing provenance/kind.
     raw_triggers = tuple(triggers or ())
@@ -815,10 +1104,12 @@ def remember(
 
             # Enforce same-space content tombstones across entities/keys (preserving explicit same-key recreation
             # and never poisoning common trivial scalars like 'true'/'false'/'1' across unrelated keys).
-            if chash and not is_trivial_scalar_value(fval) and not (allow_tombstoned_recreate and confirmed):
+            f_tomb_cands = tombstone_content_hashes_for_lookup(con, fval)
+            if f_tomb_cands and not (allow_tombstoned_recreate and confirmed):
+                ph_t = ",".join("?" for _ in f_tomb_cands)
                 trows = con.execute(
-                    "SELECT target_type, target_id FROM content_tombstones WHERE space = ? AND content_sha256 = ?",
-                    (eff_space, chash),
+                    f"SELECT target_type, target_id FROM content_tombstones WHERE space = ? AND content_sha256 IN ({ph_t})",
+                    (eff_space, *f_tomb_cands),
                 ).fetchall()
                 if trows:
                     if is_tentative or eff_source_type in ("assistant_inferred", "untrusted_external"):
@@ -834,10 +1125,12 @@ def remember(
                 project_id=pid,
                 slot=fkey,
                 observed_at_iso=obs_iso,
+                valid_from_iso=vf_iso,
                 eff_source_type=eff_source_type,
                 confirmed=confirmed,
                 is_tentative=is_tentative,
                 allow_tombstoned_recreate=allow_tombstoned_recreate,
+                is_fact=True,
             )
 
             existing = con.execute(
@@ -908,7 +1201,7 @@ def remember(
                 author=src_author,
                 title=f"Source for fact {fkey}",
                 content=src_body,
-                location=source_location,
+                location=eff_source_location,
                 project_id=pid,
                 space=eff_space,
                 now=now,
@@ -1042,10 +1335,12 @@ def remember(
 
         # Enforce same-space content tombstones across entities/kinds (preserving explicit same-kind recreation
         # and ignoring legacy trivial-scalar tombstones).
-        if chash and not is_trivial_scalar_value(body) and not (allow_tombstoned_recreate and confirmed):
+        r_tomb_cands = tombstone_content_hashes_for_lookup(con, body)
+        if r_tomb_cands and not (allow_tombstoned_recreate and confirmed):
+            ph_t = ",".join("?" for _ in r_tomb_cands)
             trows = con.execute(
-                "SELECT target_type, target_id FROM content_tombstones WHERE space = ? AND content_sha256 = ?",
-                (eff_space, chash),
+                f"SELECT target_type, target_id FROM content_tombstones WHERE space = ? AND content_sha256 IN ({ph_t})",
+                (eff_space, *r_tomb_cands),
             ).fetchall()
             if trows:
                 if is_tentative or eff_source_type in ("assistant_inferred", "untrusted_external"):
@@ -1071,10 +1366,12 @@ def remember(
                 project_id=pid,
                 slot=eff_slot,
                 observed_at_iso=obs_iso,
+                valid_from_iso=vf_iso,
                 eff_source_type=eff_source_type,
                 confirmed=confirmed,
                 is_tentative=is_tentative,
                 allow_tombstoned_recreate=allow_tombstoned_recreate,
+                is_fact=False,
             )
         tag_list = list(dict.fromkeys([*(t.strip().lower() for t in tags if t.strip()), *([norm_subj] if norm_subj and eff_slot is None else [])]))
         key_list = list(dict.fromkeys(k.strip() for k in keys if k.strip()))
@@ -1219,7 +1516,7 @@ def remember(
             author=src_author,
             title=f"Source for {kind} {rid}",
             content=src_body,
-            location=source_location,
+            location=eff_source_location,
             project_id=pid,
             space=eff_space,
             now=now,
@@ -1424,11 +1721,25 @@ def correct(
             if expected_version is not None and int(fact["version"]) != expected_version:
                 raise LedgerError(f"version conflict on fact {target!r}: expected {expected_version}, got {fact['version']}")
             fspace = str(fact["space"])
-            new_chash = normalize_content_hash(new_val)
-            if new_chash and not is_trivial_scalar_value(new_val):
+            _enforce_remember_slot_cutoff(
+                con,
+                space=fspace,
+                project_id=str(fact["project_id"]),
+                slot=target,
+                observed_at_iso=None,
+                valid_from_iso=None,
+                eff_source_type=eff_source_type,
+                confirmed=confirmed,
+                is_tentative=False,
+                allow_tombstoned_recreate=False,
+                is_fact=True,
+            )
+            c_tomb_cands = tombstone_content_hashes_for_lookup(con, new_val)
+            if c_tomb_cands:
+                ph_t = ",".join("?" for _ in c_tomb_cands)
                 trow = con.execute(
-                    "SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
-                    (fspace, new_chash),
+                    f"SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({ph_t}) LIMIT 1",
+                    (fspace, *c_tomb_cands),
                 ).fetchone()
                 if trow is not None:
                     raise LedgerError("ERR_TOMBSTONED_REPLAY: forgotten content cannot be restored via correct()")
@@ -1532,11 +1843,27 @@ def correct(
             if expected_version is not None and int(rec["version"]) != expected_version:
                 raise LedgerError(f"version conflict on record {target!r}: expected {expected_version}, got {rec['version']}")
             rspace = str(rec["space"])
-            new_chash = normalize_content_hash(new_val)
-            if new_chash and not is_trivial_scalar_value(new_val):
+            rec_slot = rec["slot"] or (rec["subject"] if is_single_valued_slot(rec["subject"]) else None)
+            if rec_slot is not None:
+                _enforce_remember_slot_cutoff(
+                    con,
+                    space=rspace,
+                    project_id=str(rec["project_id"]),
+                    slot=str(rec_slot),
+                    observed_at_iso=None,
+                    valid_from_iso=None,
+                    eff_source_type=eff_source_type,
+                    confirmed=confirmed,
+                    is_tentative=False,
+                    allow_tombstoned_recreate=False,
+                    is_fact=False,
+                )
+            rc_tomb_cands = tombstone_content_hashes_for_lookup(con, new_val)
+            if rc_tomb_cands:
+                ph_t = ",".join("?" for _ in rc_tomb_cands)
                 trow = con.execute(
-                    "SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
-                    (rspace, new_chash),
+                    f"SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({ph_t}) LIMIT 1",
+                    (rspace, *rc_tomb_cands),
                 ).fetchone()
                 if trow is not None:
                     raise LedgerError("ERR_TOMBSTONED_REPLAY: forgotten content cannot be restored via correct()")
@@ -1709,13 +2036,15 @@ def _load_reconcile_candidates(
     ).fetchone()
     if tid_row and tid_row["target_id"]:
         tomb_ids.add(str(tid_row["target_id"]))
-    if content_hash and not is_trivial_scalar_value(norm_event.content):
+    c_lookup = tombstone_content_hashes_for_lookup(con, norm_event.content)
+    if c_lookup:
+        ph_t = ",".join("?" for _ in c_lookup)
         th_row = con.execute(
-            "SELECT content_sha256 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
-            (eff_space, content_hash),
+            f"SELECT content_sha256 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({ph_t}) LIMIT 1",
+            (eff_space, *c_lookup),
         ).fetchone()
-        if th_row and th_row["content_sha256"]:
-            tomb_hashes.add(str(th_row["content_sha256"]))
+        if th_row and th_row["content_sha256"] and content_hash:
+            tomb_hashes.add(content_hash)
 
     slot_preview, _subj_preview, _tags_preview = rec_mod._classify_slot_subject_tags(norm_event)
     if slot_preview is not None:
@@ -1792,6 +2121,14 @@ def _load_reconcile_candidates(
                 cur_ref = target.superseded_by
             else:
                 break
+
+    # Populate slot deletion cut-offs for any hydrated overrides/supersedes targets too!
+    for hydrated in by_id.values():
+        h_slot = hydrated.slot or (hydrated.subject if is_single_valued_slot(hydrated.subject) else None)
+        if h_slot is not None:
+            h_shash, h_cutoff = _load_slot_tombstone_cutoff(con, eff_space, hydrated.project_id, h_slot)
+            if h_shash and h_cutoff:
+                slot_cutoffs[h_shash] = h_cutoff
 
     # 5. Layer 2 dotted slot matches (also supplies assistant_inferred conflict candidates)
     slot, _subject, _tags = rec_mod._classify_slot_subject_tags(norm_event)
@@ -2174,11 +2511,25 @@ def override_fact(
         if fact is None or fact["status"] != "current" or fact["epistemic"] != "settled":
             raise LedgerError(f"no live settled base fact found for key {fkey!r}")
         fspace = str(fact["space"])
-        ov_chash = normalize_content_hash(fval)
-        if ov_chash and not is_trivial_scalar_value(fval):
+        _enforce_remember_slot_cutoff(
+            con,
+            space=fspace,
+            project_id=str(fact["project_id"]),
+            slot=fkey,
+            observed_at_iso=vf_iso,
+            valid_from_iso=vf_iso,
+            eff_source_type=src_type,
+            confirmed=confirmed,
+            is_tentative=False,
+            allow_tombstoned_recreate=False,
+            is_fact=True,
+        )
+        ov_cands = tombstone_content_hashes_for_lookup(con, fval)
+        if ov_cands:
+            ph_t = ",".join("?" for _ in ov_cands)
             trow = con.execute(
-                "SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
-                (fspace, ov_chash),
+                f"SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({ph_t}) LIMIT 1",
+                (fspace, *ov_cands),
             ).fetchone()
             if trow is not None:
                 raise LedgerError("ERR_TOMBSTONED_REPLAY: forgotten content cannot be re-entered via override")
@@ -2308,10 +2659,15 @@ def settle_inbox(
             for r in t_rows
             if r["content_sha256"] and str(r["content_sha256"]) not in TRIVIAL_SCALAR_HASHES
         }
+        rec_c_lookup = tombstone_content_hashes_for_lookup(con, rec.body)
+        if any(h in tomb_hashes for h in rec_c_lookup):
+            raw_rec_ch = normalize_content_hash(rec.body)
+            if raw_rec_ch:
+                tomb_hashes.add(raw_rec_ch)
 
         ev = MemoryEvent(
             event_id=rec.id,
-            timestamp=now,
+            timestamp=rec.observed_at or rec.created_at or now,
             space=rec.space,
             kind=rec.kind,  # type: ignore[arg-type]
             content=rec.body,
@@ -2333,7 +2689,27 @@ def settle_inbox(
             triggers=tuple(rec.triggers),
             justified_by=tuple(rec.justified_by),
         )
-        decision = rec_mod.reconcile_event(ev, others, tomb_ids, tomb_hashes, now_ts=now_ts)
+        settle_slot_cutoffs: dict[str, str] = {}
+        s_slot_preview, _s_subj, _s_tags = rec_mod._classify_slot_subject_tags(ev)
+        if s_slot_preview is not None:
+            s_shash, s_cutoff = _load_slot_tombstone_cutoff(con, rec.space, rec.project_id, s_slot_preview)
+            if s_shash and s_cutoff:
+                settle_slot_cutoffs[s_shash] = s_cutoff
+        for other_r in others:
+            if other_r.id in (rec.overrides_target, rec.supersedes):
+                o_slot = other_r.slot or (other_r.subject if is_single_valued_slot(other_r.subject) else None)
+                if o_slot is not None:
+                    o_shash, o_cutoff = _load_slot_tombstone_cutoff(con, rec.space, other_r.project_id, o_slot)
+                    if o_shash and o_cutoff:
+                        settle_slot_cutoffs[o_shash] = o_cutoff
+        decision = rec_mod.reconcile_event(
+            ev,
+            others,
+            tomb_ids,
+            tomb_hashes,
+            now_ts=now_ts,
+            slot_tombstone_cutoffs=settle_slot_cutoffs,
+        )
         if decision.new_record is None:
             raise LedgerError(f"cannot settle {rid!r}: {decision.action} ({'; '.join(decision.warnings)})")
 
@@ -2619,10 +2995,8 @@ def _redact_fact_in_tx(
     fkey = str(fact_row["key"])
     raw_val = str(fact_row["value"] or "")
     raw_quote = str(fact_row["quote"] or "")
-    primary_chash = "" if is_trivial_scalar_value(raw_val) else (
-        str(fact_row["content_sha256"] or "") or normalize_content_hash(raw_val)
-    )
-    subj_hash = slot_tombstone_hash(str(fact_row["project_id"]), fkey)
+    primary_chash = make_tombstone_content_hash_in_tx(con, raw_val)
+    subj_hash = fact_slot_tombstone_hash(fkey)
 
     # Collect non-trivial erased content hashes (current, historical, and cascaded overrides) BEFORE blanking!
     hist_rows = con.execute(
@@ -2634,6 +3008,7 @@ def _redact_fact_in_tx(
         (fspace, fkey),
     ).fetchall()
     extra_hashes: set[str] = set()
+    phrase_vals: list[str] = [raw_val] if raw_val and raw_val != REDACTED_MARKER else []
     if out_canaries is not None:
         out_canaries.extend([raw_val, raw_quote])
     for hr in hist_rows:
@@ -2641,7 +3016,8 @@ def _redact_fact_in_tx(
             if out_canaries is not None and val_s:
                 out_canaries.append(val_s)
             if val_s and val_s != REDACTED_MARKER and not is_trivial_scalar_value(val_s):
-                h = normalize_content_hash(val_s)
+                phrase_vals.append(val_s)
+                h = make_tombstone_content_hash_in_tx(con, val_s)
                 if h and h != primary_chash:
                     extra_hashes.add(h)
     for ovr in ov_rows:
@@ -2653,7 +3029,8 @@ def _redact_fact_in_tx(
             if q_s:
                 out_canaries.append(q_s)
         if val_s and val_s != REDACTED_MARKER and not is_trivial_scalar_value(val_s):
-            h = normalize_content_hash(val_s)
+            phrase_vals.append(val_s)
+            h = make_tombstone_content_hash_in_tx(con, val_s)
             if h and h != primary_chash:
                 extra_hashes.add(h)
 
@@ -2672,6 +3049,8 @@ def _redact_fact_in_tx(
             """,
             (fspace, f"__hist__:{fkey}", eh, reason_code, actor, now),
         )
+    if phrase_vals:
+        record_erased_phrase_tombstones_in_tx(con, space=fspace, values=phrase_vals, now=now)
 
     # Collect EVERY associated source_id (current, history, overrides, AND prior write_log receipts including displaced inbox sources!)
     wl_sources: set[str] = set()
@@ -2745,7 +3124,7 @@ def _redact_record_in_tx(
     rid = str(rec_row["id"])
     raw_body = str(rec_row["body"] or "")
     raw_title = str(rec_row["title"] or "")
-    chash = str(rec_row["content_sha256"] or "") or normalize_content_hash(raw_body)
+    chash = make_tombstone_content_hash_in_tx(con, raw_body)
     eff_slot = rec_row["slot"] or (
         rec_row["subject"] if is_single_valued_slot(rec_row["subject"]) else None
     )
@@ -2755,6 +3134,7 @@ def _redact_record_in_tx(
         (rid,),
     ).fetchall()
     extra_hashes: set[str] = set()
+    phrase_vals_r: list[str] = [v for v in (raw_body, raw_title) if v and v != REDACTED_MARKER]
     if out_canaries is not None:
         out_canaries.extend([raw_body, raw_title])
     for hr in hist_rows:
@@ -2766,7 +3146,8 @@ def _redact_record_in_tx(
             if ot:
                 out_canaries.append(ot)
         if ob and ob != REDACTED_MARKER:
-            h = normalize_content_hash(ob)
+            phrase_vals_r.append(ob)
+            h = make_tombstone_content_hash_in_tx(con, ob)
             if h and h != chash:
                 extra_hashes.add(h)
 
@@ -2785,6 +3166,8 @@ def _redact_record_in_tx(
             """,
             (rspace, f"__hist__:{rid}", eh, reason_code, actor, now),
         )
+    if phrase_vals_r:
+        record_erased_phrase_tombstones_in_tx(con, space=rspace, values=phrase_vals_r, now=now)
 
     wl_sources: set[str] = set()
     for wrow in con.execute(
@@ -2899,21 +3282,25 @@ def forget(
     reason: str = "",
     agent: str = "assistant",
     timestamp: str | None = None,
+    purge_sessions: str = "linked",
 ) -> dict:
-    """Redact and tombstone a fact, record, or session everywhere across live vault files with byte-verified proof."""
+    """Redact and tombstone a fact, record, or session across live vault files with honest verification."""
     cfg = load_config(instance_dir)
     if not cfg.allow_agent_writes:
         raise LedgerError("writes are disabled in brain.toml (allow_agent_writes = false)")
     target = target.strip()
     if not target:
         raise LedgerError("target id or key is required")
+    purge_mode = str(purge_sessions or "linked").strip().lower()
+    if purge_mode not in ("linked", "matching", "all"):
+        raise LedgerError(f"invalid purge_sessions {purge_sessions!r}; choose from linked, matching, all")
     reason_code = sanitize_reason_code(reason, "user_forget")
     try:
         now = normalize_iso_utc(timestamp) or utc_now()
     except TruthValidationError as exc:
         raise LedgerError(str(exc)) from exc
 
-    # Session forget (exact v1 lock-first semantics preserved + dedicated/shared vault scope guard)
+    # Session forget (exact v1 lock-first semantics preserved + cascade promoted ledger rows + scope guard)
     if ":" in target and not FACT_KEY_RE.match(target):
         from brill_brain.sessions.store import collect_session_canaries, forget_session, session_exists
 
@@ -2936,6 +3323,9 @@ def forget(
         except sqlite3.OperationalError:
             sess_canaries = []
 
+        cascaded_ledger_ids: list[str] = []
+        cascaded_canaries: list[str] = []
+        ledger_scrub_ok = True
         con = connect_rw(instance_dir)
         try:
             con.execute("BEGIN IMMEDIATE")
@@ -2953,9 +3343,58 @@ def forget(
                 "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space) VALUES ('session', ?, ?, ?, ?, ?)",
                 (sid, reason_code, agent, now, sess_space),
             )
-            payload = {"op": "forget_session", "id": sid, "now": now}
+            # Cascade-redact any ledger facts or records whose live source was promoted from this session!
+            sess_src_ids = {
+                str(sr["id"])
+                for sr in con.execute("SELECT id, location FROM sources WHERE redacted_at IS NULL AND location != ''").fetchall()
+                if str(sr["location"]).strip() == sid or str(sr["location"]).strip().startswith(f"{sid}#")
+            }
+            ledger_scrub_gen: str | None = None
+            if sess_src_ids:
+                ph = ",".join("?" for _ in sess_src_ids)
+                src_params = tuple(sorted(sess_src_ids))
+                for frow in con.execute(
+                    f"SELECT * FROM facts WHERE status != 'forgotten' AND source_id IN ({ph})",
+                    src_params,
+                ).fetchall():
+                    _redact_fact_in_tx(
+                        con,
+                        frow,
+                        reason_code=reason_code,
+                        actor=agent,
+                        now=now,
+                        out_canaries=cascaded_canaries,
+                    )
+                    cascaded_ledger_ids.append(str(frow["key"]))
+                for rrow in con.execute(
+                    f"SELECT * FROM records WHERE status != 'forgotten' AND source_id IN ({ph})",
+                    src_params,
+                ).fetchall():
+                    _redact_record_in_tx(
+                        con,
+                        rrow,
+                        reason_code=reason_code,
+                        actor=agent,
+                        now=now,
+                        out_canaries=cascaded_canaries,
+                    )
+                    cascaded_ledger_ids.append(str(rrow["id"]))
+            if sess_canaries:
+                record_erased_phrase_tombstones_in_tx(con, space=sess_space, values=sess_canaries, now=now)
+            if cascaded_ledger_ids:
+                ledger_scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending session-cascade ledger physical scrub")
+                con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
+                con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
+
+            payload = {"op": "forget_session", "id": sid, "now": now, "cascaded_ledger_ids": cascaded_ledger_ids}
             cid = _unique_change_id(agent, "fgt")
-            base_receipt = {"status": "applied", "action": "forgotten", "entity": "session", "id": sid}
+            base_receipt = {
+                "status": "applied",
+                "action": "forgotten",
+                "entity": "session",
+                "id": sid,
+                "cascaded_ledger_ids": cascaded_ledger_ids,
+            }
             out = _log_write(
                 con,
                 change_id=cid,
@@ -2970,6 +3409,9 @@ def forget(
                 space=sess_space,
             )
             con.commit()
+            if ledger_scrub_gen is not None:
+                out = _finish_ledger_forget_scrub(con, change_id=cid, base_receipt=base_receipt, out=out, expected_gen=ledger_scrub_gen)
+                ledger_scrub_ok = bool(out.get("physical_scrub_complete", False))
         except Exception:
             if con.in_transaction:
                 con.rollback()
@@ -2980,6 +3422,8 @@ def forget(
         sess_override: dict = {
             "sessions_scrubbed": 0,
             "turns_scrubbed": 0,
+            "scrubbed_session_ids": [],
+            "scrubbed_turn_ids": [],
             "physical_scrub_complete": False,
         }
         try:
@@ -2988,10 +3432,12 @@ def forget(
             sess_override = {
                 "sessions_scrubbed": int(fres.get("sessions_scrubbed", 1 if phys_ok else 0)),
                 "turns_scrubbed": int(fres.get("turns_scrubbed", 0)),
+                "scrubbed_session_ids": [sid] if phys_ok else [],
+                "scrubbed_turn_ids": [],
                 "physical_scrub_complete": phys_ok,
             }
             out["archive_purged"] = phys_ok
-            out["physical_scrub_complete"] = phys_ok
+            out["physical_scrub_complete"] = bool(phys_ok and ledger_scrub_ok)
             if not phys_ok:
                 warning = (
                     "session logically deleted and hidden from reads, but physical archive compaction "
@@ -3043,12 +3489,13 @@ def forget(
         out["erasure_proof"] = _finalize_forget_everywhere(
             instance_dir,
             linked_refs=(),
-            raw_canaries=sess_canaries,
-            ledger_scrub_ok=True,
+            raw_canaries=[*sess_canaries, *cascaded_canaries],
+            ledger_scrub_ok=ledger_scrub_ok,
             reason_code=reason_code,
             actor=agent,
             now=now,
             space=sess_space,
+            purge_sessions=purge_mode,
             session_scrub_override=sess_override,
         )
         return out
@@ -3056,6 +3503,8 @@ def forget(
     linked_refs: list[str] = []
     raw_canaries: list[str] = []
     out_space: str = "general"
+    pending_sess_gen: str | None = None
+    has_sessions_archive = (Path(instance_dir).expanduser().resolve() / "sessions.sqlite3").is_file()
     con = connect_rw(instance_dir)
     con_closed = False
     try:
@@ -3075,6 +3524,7 @@ def forget(
         if fact is not None:
             fspace = str(fact["space"])
             out_space = fspace
+            fact_val_trivial = is_trivial_scalar_value(str(fact["value"] or ""))
             version = _redact_fact_in_tx(
                 con,
                 fact,
@@ -3084,6 +3534,13 @@ def forget(
                 out_links=linked_refs,
                 out_canaries=raw_canaries,
             )
+            if cfg.scope in ("personal", "work") and has_sessions_archive and (linked_refs or purge_mode != "linked"):
+                pending_sess_gen = add_pending_session_scrub_in_tx(
+                    con,
+                    linked_refs=linked_refs,
+                    purge_mode=purge_mode,
+                    needs_substring_scan=(purge_mode == "matching" and bool(_filter_erasure_canaries(raw_canaries))),
+                )
             scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending fact physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
@@ -3116,6 +3573,9 @@ def forget(
                 actor=agent,
                 now=now,
                 space=out_space,
+                purge_sessions=purge_mode,
+                current_pending_gen=pending_sess_gen,
+                has_unverifiable_trivial=fact_val_trivial,
             )
             out["erasure_proof"] = proof
             return out
@@ -3123,6 +3583,7 @@ def forget(
         if rec is not None:
             rspace = str(rec["space"])
             out_space = rspace
+            rec_val_trivial = is_trivial_scalar_value(str(rec["body"] or ""))
             version = _redact_record_in_tx(
                 con,
                 rec,
@@ -3132,6 +3593,13 @@ def forget(
                 out_links=linked_refs,
                 out_canaries=raw_canaries,
             )
+            if cfg.scope in ("personal", "work") and has_sessions_archive and (linked_refs or purge_mode != "linked"):
+                pending_sess_gen = add_pending_session_scrub_in_tx(
+                    con,
+                    linked_refs=linked_refs,
+                    purge_mode=purge_mode,
+                    needs_substring_scan=(purge_mode == "matching" and bool(_filter_erasure_canaries(raw_canaries))),
+                )
             scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending record physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
@@ -3172,6 +3640,9 @@ def forget(
                 actor=agent,
                 now=now,
                 space=out_space,
+                purge_sessions=purge_mode,
+                current_pending_gen=pending_sess_gen,
+                has_unverifiable_trivial=rec_val_trivial,
             )
             out["erasure_proof"] = proof
             return out
@@ -3196,6 +3667,7 @@ def forget_scoped(
     reason: str = "user_forget",
     actor: str = "human",
     timestamp: str | None = None,
+    purge_sessions: str | None = None,
 ) -> dict:
     """Scoped tombstone-first hard erasure by exact ID/key, bounded-token topic, or explicit full space."""
     from brill_brain import reconcile as rec_mod
@@ -3214,12 +3686,22 @@ def forget_scoped(
 
     clean_tid = str(target_id).strip() if target_id is not None else None
     clean_topic = str(topic).strip() if topic is not None else None
+    is_full_space_wipe = bool(forget_all_in_space and clean_tid is None and clean_topic is None)
+    eff_purge = (
+        str(purge_sessions).strip().lower()
+        if purge_sessions is not None
+        else ("all" if (is_full_space_wipe and cfg.scope in ("personal", "work")) else "linked")
+    )
+    if eff_purge not in ("linked", "matching", "all"):
+        raise LedgerError(f"invalid purge_sessions {purge_sessions!r}; choose from linked, matching, all")
     reason_code = sanitize_reason_code(reason, "user_forget")
     try:
         now = normalize_iso_utc(timestamp) or utc_now()
     except TruthValidationError as exc:
         raise LedgerError(str(exc)) from exc
 
+    has_sessions_archive = (Path(instance_dir).expanduser().resolve() / "sessions.sqlite3").is_file()
+    pending_sess_gen: str | None = None
     con = connect_rw(instance_dir)
     con_closed = False
     try:
@@ -3378,8 +3860,6 @@ def forget_scoped(
         removed_ids: list[str] = []
         scoped_links: list[str] = []
         scoped_canaries: list[str] = []
-        if clean_topic is not None:
-            scoped_canaries.append(clean_topic)
         for fk in sorted(selected_fact_keys):
             _redact_fact_in_tx(
                 con,
@@ -3403,11 +3883,13 @@ def forget_scoped(
             ov_links, ov_cans = _collect_source_links_and_canaries(con, {str(orow["source_id"])})
             scoped_links.extend(ov_links)
             scoped_canaries.extend(ov_cans)
-            chash = "" if is_trivial_scalar_value(oval_s) else normalize_content_hash(oval_s)
+            chash = make_tombstone_content_hash_in_tx(con, oval_s)
             con.execute(
                 "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, reason_code, actor, forgotten_at) VALUES (?, 'fact', ?, ?, ?, ?, ?)",
                 (eff_space, oid, chash, reason_code, actor, now),
             )
+            if oval_s and oval_s != REDACTED_MARKER:
+                record_erased_phrase_tombstones_in_tx(con, space=eff_space, values=[oval_s], now=now)
             con.execute(
                 "UPDATE fact_overrides SET value = ?, unit = '', quote = '', status = 'forgotten', updated_at = ?, updated_by = ? WHERE id = ?",
                 (REDACTED_MARKER, now, actor, oid),
@@ -3499,6 +3981,41 @@ def forget_scoped(
             con.execute("DELETE FROM idempotency_keys WHERE actor LIKE ?", (f"{eff_space}:%",))
 
         if not removed_ids:
+            if eff_purge == "all" and cfg.scope in ("personal", "work") and has_sessions_archive:
+                pending_sess_gen = add_pending_session_scrub_in_tx(
+                    con,
+                    linked_refs=[],
+                    purge_mode="all",
+                    needs_substring_scan=False,
+                )
+                con.commit()
+                _retry_pending_ledger_scrub(con)
+                pending_detail = has_pending_physical_scrub(con)
+                con.close()
+                con_closed = True
+                proof = _finalize_forget_everywhere(
+                    instance_dir,
+                    linked_refs=(),
+                    raw_canaries=(),
+                    ledger_scrub_ok=(pending_detail is None),
+                    reason_code=reason_code,
+                    actor=actor,
+                    now=now,
+                    space=eff_space,
+                    purge_sessions="all",
+                    current_pending_gen=pending_sess_gen,
+                )
+                wiped_sessions = list(proof.get("scrubbed_session_ids") or [])
+                res_wipe: dict = {
+                    "status": "applied" if wiped_sessions else "no_match",
+                    "space": eff_space,
+                    "removed_ids": wiped_sessions,
+                    "physical_scrub_complete": bool(pending_detail is None and proof.get("sessions_scrub_complete", True)),
+                    "erasure_proof": proof,
+                }
+                if pending_detail is not None:
+                    res_wipe["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
+                return res_wipe
             con.rollback()
             _retry_pending_ledger_scrub(con)
             pending_detail = has_pending_physical_scrub(con)
@@ -3512,6 +4029,13 @@ def forget_scoped(
                 res_empty["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
             return res_empty
 
+        if cfg.scope in ("personal", "work") and has_sessions_archive and (scoped_links or eff_purge != "linked"):
+            pending_sess_gen = add_pending_session_scrub_in_tx(
+                con,
+                linked_refs=scoped_links,
+                purge_mode=eff_purge,
+                needs_substring_scan=(eff_purge == "matching" and bool(_filter_erasure_canaries(scoped_canaries))),
+            )
         scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending scoped forget physical scrub")
         con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
         con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
@@ -3550,6 +4074,8 @@ def forget_scoped(
             actor=actor,
             now=now,
             space=eff_space,
+            purge_sessions=eff_purge,
+            current_pending_gen=pending_sess_gen,
         )
         out["erasure_proof"] = proof
         return out

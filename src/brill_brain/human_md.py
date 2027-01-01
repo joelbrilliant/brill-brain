@@ -39,10 +39,15 @@ except ImportError:  # pragma: no cover
 from brill_brain.config import FACT_KEY_RE, BrainConfig, load_config, sanitize_name
 from brill_brain.store import (
     StoreError,
+    add_pending_session_scrub_in_tx,
     complete_pending_physical_scrub,
     connect_ro,
     connect_rw,
+    make_tombstone_content_hash_in_tx,
     mark_pending_physical_scrub_in_tx,
+    read_vault_hmac_key,
+    record_erased_phrase_tombstones_in_tx,
+    tombstone_content_hashes_for_lookup,
     utc_now,
 )
 from brill_brain.truth import (
@@ -56,9 +61,12 @@ from brill_brain.truth import (
     TruthRecord,
     TruthSnapshot,
     TruthValidationError,
+    compute_content_hmac,
     contains_secret,
+    content_matches_tombstones,
     evaluate_effective_truth,
     evaluate_fact_truth,
+    fact_slot_tombstone_hash,
     format_iso_utc,
     is_single_valued_slot,
     is_trivial_scalar_value,
@@ -647,6 +655,7 @@ def _load_bounded_record_snapshot(
         tombstoned_ids=frozenset(tomb_ids),
         tombstoned_hashes=frozenset(tomb_hashes),
         permanently_superseded_ids=frozenset(sup_ids),
+        hmac_key=read_vault_hmac_key(con),
     )
     hidden = {
         "superseded": superseded_cnt,
@@ -867,7 +876,7 @@ def render_overview_md(instance_dir: str | Path, *, now_ts: float | None = None)
                 continue
             if (
                 rec.id.lower() in sp_tomb_rec_ids_lower
-                or (rec.content_sha256 and rec.content_sha256 in sp_snapshot.tombstoned_hashes)
+                or content_matches_tombstones(rec.body, rec.content_sha256, sp_snapshot.tombstoned_hashes, sp_snapshot.hmac_key)
                 or rec.id.lower() in sp_sup_rec_ids_lower
             ):
                 continue
@@ -1366,6 +1375,7 @@ def export_markdown(
     try:
         seq_row = con.execute("SELECT coalesce(max(seq), 0) AS seq FROM write_log").fetchone()
         export_seq = int(seq_row["seq"]) if seq_row else 0
+        export_hmac_key = read_vault_hmac_key(con)
 
         fact_tomb_keys: set[tuple[str, str]] = set()
         rec_tomb_space_ids: set[tuple[str, str]] = set()
@@ -1440,12 +1450,15 @@ def export_markdown(
         rstatus = str(rrow["status"])
         repistemic = str(rrow["epistemic"] if "epistemic" in cols else "settled")
         raw_rhash = str((rrow["content_sha256"] if "content_sha256" in cols else "") or "")
-        body_rhash = normalize_content_hash(str(rrow["body"] or ""))
+        body_text_r = str(rrow["body"] or "")
+        body_rhash = normalize_content_hash(body_text_r)
+        body_rhmac = compute_content_hmac(export_hmac_key, body_text_r) if (export_hmac_key is not None and not is_trivial_scalar_value(body_text_r)) else ""
         if (
             rstatus in _INACTIVE_RECORD_STATUSES
             or (rspace, rid.lower()) in rec_tomb_space_ids
             or (raw_rhash and (rspace, raw_rhash) in tomb_space_hashes)
             or (body_rhash and (rspace, body_rhash) in tomb_space_hashes)
+            or (body_rhmac and (rspace, body_rhmac) in tomb_space_hashes)
             or (rspace, rid.lower()) in sup_rec_space_ids
         ):
             continue
@@ -1932,8 +1945,7 @@ def plan_edit_apply(
                     _check_fact_commit_barrier(state, cfg)
                     if (space, fkey.lower()) in fact_tombs:
                         raise EditConflictError(f"fact {space}:{fkey} is tombstoned and cannot be recreated")
-                    val_hash = normalize_content_hash(state["value"])
-                    if val_hash and (space, val_hash) in content_hash_tombs:
+                    if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, state["value"])):
                         raise EditConflictError(f"fact {space}:{fkey} contains previously forgotten content in space {space!r}")
                     existing = con.execute(
                         "SELECT status FROM facts WHERE space = ? AND key = ?",
@@ -2052,8 +2064,7 @@ def plan_edit_apply(
                 applied_state = dict(parsed_state)
                 applied_state["confidence"] = "user_confirmed"
                 _check_fact_commit_barrier(applied_state, cfg)
-                val_hash = normalize_content_hash(applied_state["value"])
-                if val_hash and (space, val_hash) in content_hash_tombs:
+                if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, applied_state["value"])):
                     raise EditConflictError(f"fact {space}:{fkey} contains previously forgotten content in space {space!r}")
                 updates.append({
                     "entity": "fact",
@@ -2138,8 +2149,7 @@ def plan_edit_apply(
                     owner=str(meta.get("owner") or "").strip(),
                 )
                 _check_record_commit_barrier(state, cfg, is_create=True)
-                body_hash = normalize_content_hash(state["body"])
-                if body_hash and (space, body_hash) in content_hash_tombs:
+                if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, state["body"])):
                     raise EditConflictError(f"record contains previously forgotten content in space {space!r}")
                 creates.append({"entity": "record", "id": rid, "space": space, "after": state})
                 label = rid or f"new-{kind}-{len(creates)}"
@@ -2268,8 +2278,7 @@ def plan_edit_apply(
             if norm_subj and not is_single_valued_slot(norm_subj) and norm_subj not in applied_state["tags"]:
                 applied_state["tags"] = [*applied_state["tags"], norm_subj]
             _check_record_commit_barrier(applied_state, cfg, is_create=False)
-            body_hash = normalize_content_hash(applied_state["body"])
-            if body_hash and (applied_state["space"], body_hash) in content_hash_tombs:
+            if any((applied_state["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, applied_state["body"])):
                 raise EditConflictError(
                     f"record {rid} contains previously forgotten content in space {applied_state['space']!r}"
                 )
@@ -2529,10 +2538,21 @@ def commit_edit_apply(
     actor: str = "human",
     reason: str = "human_edit",
     cleanup_file: bool = False,
+    purge_sessions: str = "linked",
 ) -> dict[str, Any]:
     """Atomically apply an edited Markdown file inside ONE BEGIN IMMEDIATE transaction (TOCTOU-safe)."""
+    from brill_brain.ledger import (
+        _collect_source_links_and_canaries,
+        _filter_erasure_canaries,
+        _finalize_forget_everywhere,
+        _load_slot_tombstone_cutoff,
+    )
+
     root = Path(instance_dir).expanduser().resolve()
     cfg: BrainConfig = load_config(root)
+    purge_mode = str(purge_sessions or "linked").strip().lower()
+    if purge_mode not in ("linked", "matching", "all"):
+        raise TruthValidationError(f"invalid purge_sessions {purge_sessions!r}; choose from linked, matching, all")
     plan = plan_edit_apply(root, edited_path, actor=actor)
 
     if plan_sha256 is not None and plan.plan_sha256 != plan_sha256.strip():
@@ -2572,8 +2592,13 @@ def commit_edit_apply(
     updated_ids: list[str] = []
     retracted_ids: list[str] = []
     forgotten_ids: list[str] = []
+    forget_links: list[str] = []
+    forget_canaries: list[str] = []
+    forget_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
     had_forgets = False
     scrub_gen: str | None = None
+    pending_sess_gen: str | None = None
+    has_sessions_archive = (root / "sessions.sqlite3").is_file()
     phys_ok = True
     phys_warning: str | None = None
 
@@ -2624,20 +2649,34 @@ def commit_edit_apply(
                     locked_rec_rows[rid] = live
 
         for item in plan.creates:
+            st_c = item["after"]
             if item["entity"] == "fact":
                 key_tuple = (item["space"], item["key"])
                 if (item["space"], item["key"].lower()) in fact_tombs:
                     raise EditConflictError(f"fact {item['space']}:{item['key']} was tombstoned before commit")
-                val_hash = normalize_content_hash(item["after"]["value"])
-                if val_hash and (item["space"], val_hash) in content_hash_tombs:
+                if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_c["value"])):
                     raise EditConflictError(f"fact {item['space']}:{item['key']} contains forgotten content in space {item['space']!r}")
+                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_c["project_id"], item["key"], is_fact=True)
+                if cutoff_iso and st_c.get("valid_from"):
+                    vf_ts = parse_iso_utc(st_c["valid_from"])
+                    co_ts = parse_iso_utc(cutoff_iso)
+                    if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
+                        raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates deletion")
                 if con.execute("SELECT 1 FROM facts WHERE space = ? AND key = ?", key_tuple).fetchone() is not None:
                     raise EditConflictError(f"fact {item['space']}:{item['key']} was created concurrently")
             else:
                 rid = item["id"]
-                body_hash = normalize_content_hash(item["after"]["body"])
-                if body_hash and (item["space"], body_hash) in content_hash_tombs:
+                if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_c["body"])):
                     raise EditConflictError(f"record contains forgotten content in space {item['space']!r}")
+                subj_c = st_c.get("subject") or None
+                slot_c = subj_c if (subj_c and is_single_valued_slot(subj_c)) else None
+                if slot_c is not None:
+                    _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_c["project_id"], slot_c, is_fact=False)
+                    if cutoff_iso and st_c.get("valid_from"):
+                        vf_ts = parse_iso_utc(st_c["valid_from"])
+                        co_ts = parse_iso_utc(cutoff_iso)
+                        if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
+                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: record slot {slot_c!r} valid_from predates deletion")
                 if rid:
                     if rid.lower() in rec_tombs_lower:
                         raise EditConflictError(f"record id {rid!r} was tombstoned before commit")
@@ -2645,14 +2684,42 @@ def commit_edit_apply(
                         raise EditConflictError(f"record id {rid!r} was created concurrently")
 
         for item in plan.updates:
+            st_u = item["after"]
             if item["entity"] == "fact":
-                val_hash = normalize_content_hash(item["after"]["value"])
-                if val_hash and (item["space"], val_hash) in content_hash_tombs:
+                if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_u["value"])):
                     raise EditConflictError(f"fact {item['space']}:{item['key']} contains forgotten content in space {item['space']!r}")
+                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
+                if cutoff_iso and st_u.get("valid_from"):
+                    vf_ts = parse_iso_utc(st_u["valid_from"])
+                    co_ts = parse_iso_utc(cutoff_iso)
+                    if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
+                        raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates deletion")
             else:
-                body_hash = normalize_content_hash(item["after"]["body"])
-                if body_hash and (item["space"], body_hash) in content_hash_tombs:
-                    raise EditConflictError(f"record {item['id']} contains forgotten content in space {item['space']!r}")
+                rid = item["id"]
+                live_u = locked_rec_rows[rid]
+                if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_u["body"])):
+                    raise EditConflictError(f"record {rid} contains forgotten content in space {item['space']!r}")
+                new_subj_u = st_u.get("subject") or None
+                new_slot_u = new_subj_u if (new_subj_u and is_single_valued_slot(new_subj_u)) else None
+                old_slot_u = live_u["slot"] or (live_u["subject"] if is_single_valued_slot(live_u["subject"]) else None)
+                if new_slot_u is not None:
+                    _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_u["space"], st_u["project_id"], new_slot_u, is_fact=False)
+                    if cutoff_iso:
+                        moved_into_slot = (
+                            new_slot_u != old_slot_u
+                            or st_u["project_id"] != str(live_u["project_id"])
+                            or st_u["space"] != str(live_u["space"])
+                        )
+                        if moved_into_slot:
+                            raise EditConflictError(
+                                f"ERR_TOMBSTONED_REPLAY: slot {new_slot_u!r} in project {st_u['project_id']!r} was forgotten; "
+                                f"cannot move existing record {rid} into a forgotten slot"
+                            )
+                        if st_u.get("valid_from"):
+                            vf_ts = parse_iso_utc(st_u["valid_from"])
+                            co_ts = parse_iso_utc(cutoff_iso)
+                            if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
+                                raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: record {rid} valid_from predates slot deletion")
 
         _verify_standing_cap(
             con,
@@ -3005,34 +3072,45 @@ def commit_edit_apply(
                 key_tuple = (item["space"], item["key"])
                 live = locked_fact_rows[key_tuple]
                 sp, fkey = key_tuple
+                forget_space = sp
                 new_ver = int(live["version"]) + 1
                 live_val = str(live["value"] or "")
-                chash = "" if is_trivial_scalar_value(live_val) else (
-                    str(live["content_sha256"] or "") or normalize_content_hash(live_val)
-                )
+                live_quote = str(live["quote"] or "")
+                chash = make_tombstone_content_hash_in_tx(con, live_val)
                 hist_rows_f = con.execute(
                     "SELECT old_value, new_value, source_id FROM fact_history WHERE space = ? AND fact_key = ?",
                     (sp, fkey),
                 ).fetchall()
                 ov_rows_f = con.execute(
-                    "SELECT value, source_id FROM fact_overrides WHERE space = ? AND fact_key = ?",
+                    "SELECT value, quote, source_id FROM fact_overrides WHERE space = ? AND fact_key = ?",
                     (sp, fkey),
                 ).fetchall()
                 extra_f_hashes: set[str] = set()
+                phrase_vals_f: list[str] = [live_val] if live_val and live_val != REDACTED_MARKER else []
+                forget_canaries.extend([live_val, live_quote])
                 for hr in hist_rows_f:
                     for vs in (str(hr["old_value"] or ""), str(hr["new_value"] or "")):
+                        if vs:
+                            forget_canaries.append(vs)
                         if vs and vs != REDACTED_MARKER and not is_trivial_scalar_value(vs):
-                            h = normalize_content_hash(vs)
+                            phrase_vals_f.append(vs)
+                            h = make_tombstone_content_hash_in_tx(con, vs)
                             if h and h != chash:
                                 extra_f_hashes.add(h)
                 for ovr in ov_rows_f:
                     vs = str(ovr["value"] or "")
+                    qs = str(ovr["quote"] or "")
+                    if vs:
+                        forget_canaries.append(vs)
+                    if qs:
+                        forget_canaries.append(qs)
                     if vs and vs != REDACTED_MARKER and not is_trivial_scalar_value(vs):
-                        h = normalize_content_hash(vs)
+                        phrase_vals_f.append(vs)
+                        h = make_tombstone_content_hash_in_tx(con, vs)
                         if h and h != chash:
                             extra_f_hashes.add(h)
 
-                fact_subj_hash = slot_tombstone_hash(str(live["project_id"]), fkey)
+                fact_subj_hash = fact_slot_tombstone_hash(fkey)
                 con.execute(
                     """
                     INSERT INTO content_tombstones (
@@ -3050,6 +3128,8 @@ def commit_edit_apply(
                         """,
                         (sp, f"__hist__:{fkey}", eh, forget_reason_code, clean_actor, now),
                     )
+                if phrase_vals_f:
+                    record_erased_phrase_tombstones_in_tx(con, space=sp, values=phrase_vals_f, now=now)
                 con.execute(
                     """
                     INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
@@ -3073,6 +3153,9 @@ def commit_edit_apply(
                 hist_sources = {str(r["source_id"]) for r in hist_rows_f if r["source_id"]}
                 ov_sources = {str(r["source_id"]) for r in ov_rows_f if r["source_id"]}
                 all_sources = {str(live["source_id"]), *hist_sources, *ov_sources, *wl_sources_f}
+                f_links, f_src_canaries = _collect_source_links_and_canaries(con, all_sources)
+                forget_links.extend(f_links)
+                forget_canaries.extend(f_src_canaries)
 
                 con.execute(
                     """
@@ -3131,12 +3214,17 @@ def commit_edit_apply(
                 rid = item["id"]
                 live = locked_rec_rows[rid]
                 sp = str(live["space"])
+                forget_space = sp
                 new_ver = int(live["version"]) + 1
-                chash = str(live["content_sha256"] or "") or normalize_content_hash(str(live["body"]))
+                raw_body_r = str(live["body"] or "")
+                raw_title_r = str(live["title"] or "")
+                chash = make_tombstone_content_hash_in_tx(con, raw_body_r)
                 eff_slot_r = live["slot"] or (
                     live["subject"] if is_single_valued_slot(live["subject"]) else None
                 )
                 subj_hash = slot_tombstone_hash(str(live["project_id"]), eff_slot_r)
+                forget_canaries.extend([raw_body_r, raw_title_r])
+                phrase_vals_r: list[str] = [v for v in (raw_body_r, raw_title_r) if v and v != REDACTED_MARKER]
 
                 con.execute(
                     """
@@ -3155,14 +3243,20 @@ def commit_edit_apply(
                 )
 
                 hist_rows_r = con.execute(
-                    "SELECT old_body, source_id FROM record_history WHERE record_id = ?",
+                    "SELECT old_title, old_body, source_id FROM record_history WHERE record_id = ?",
                     (rid,),
                 ).fetchall()
                 extra_r_hashes: set[str] = set()
                 for hr in hist_rows_r:
                     ob = str(hr["old_body"] or "")
+                    ot = str(hr["old_title"] or "")
+                    if ob:
+                        forget_canaries.append(ob)
+                    if ot:
+                        forget_canaries.append(ot)
                     if ob and ob != REDACTED_MARKER:
-                        h = normalize_content_hash(ob)
+                        phrase_vals_r.append(ob)
+                        h = make_tombstone_content_hash_in_tx(con, ob)
                         if h and h != chash:
                             extra_r_hashes.add(h)
                 for eh in sorted(extra_r_hashes):
@@ -3174,6 +3268,8 @@ def commit_edit_apply(
                         """,
                         (sp, f"__hist__:{rid}", eh, forget_reason_code, clean_actor, now),
                     )
+                if phrase_vals_r:
+                    record_erased_phrase_tombstones_in_tx(con, space=sp, values=phrase_vals_r, now=now)
                 wl_sources_r: set[str] = set()
                 for wrow in con.execute(
                     "SELECT receipt_json FROM write_log WHERE space = ? AND target_type = 'record' AND target_id = ?",
@@ -3188,6 +3284,9 @@ def commit_edit_apply(
                         pass
                 hist_sources = {str(r["source_id"]) for r in hist_rows_r if r["source_id"]}
                 all_sources = {str(live["source_id"]), *hist_sources, *wl_sources_r}
+                r_links, r_src_canaries = _collect_source_links_and_canaries(con, all_sources)
+                forget_links.extend(r_links)
+                forget_canaries.extend(r_src_canaries)
 
                 con.execute(
                     """
@@ -3240,6 +3339,13 @@ def commit_edit_apply(
                 forgotten_ids.append(rid)
 
         if had_forgets:
+            if cfg.scope in ("personal", "work") and has_sessions_archive and (forget_links or purge_mode != "linked"):
+                pending_sess_gen = add_pending_session_scrub_in_tx(
+                    con,
+                    linked_refs=forget_links,
+                    purge_mode=purge_mode,
+                    needs_substring_scan=(purge_mode == "matching" and bool(_filter_erasure_canaries(forget_canaries))),
+                )
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
             scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending edit_apply physical scrub")
@@ -3257,7 +3363,23 @@ def commit_edit_apply(
     finally:
         con.close()
 
-    overview_path = write_overview_md(root)
+    erasure_proof: dict[str, Any] | None = None
+    if had_forgets:
+        erasure_proof = _finalize_forget_everywhere(
+            root,
+            linked_refs=forget_links,
+            raw_canaries=forget_canaries,
+            ledger_scrub_ok=phys_ok,
+            reason_code=forget_reason_code,
+            actor=clean_actor,
+            now=now,
+            space=forget_space,
+            purge_sessions=purge_mode,
+            current_pending_gen=pending_sess_gen,
+        )
+        overview_path = root / "OVERVIEW.md"
+    else:
+        overview_path = write_overview_md(root)
     cleaned = False
     if cleanup_file:
         raw_ed = Path(edited_path).expanduser()
@@ -3279,6 +3401,8 @@ def commit_edit_apply(
         "physical_scrub_complete": phys_ok,
         "cleaned_up": cleaned,
     }
+    if erasure_proof is not None:
+        result["erasure_proof"] = erasure_proof
     if phys_warning is not None:
         result["physical_scrub_warning"] = phys_warning
     return result

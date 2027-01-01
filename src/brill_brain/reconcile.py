@@ -33,6 +33,7 @@ from brill_brain.truth import (
     TruthValidationError,
     contains_secret,
     detect_deictic_phrases,
+    fact_slot_tombstone_hash,
     format_iso_utc,
     is_single_valued_slot,
     normalize_content_hash,
@@ -926,6 +927,49 @@ def _validate_event_barrier(event: MemoryEvent) -> tuple[ReconcileDecision | Non
     return None, obs_iso, vf_iso, exp_iso
 
 
+def _check_slot_tombstone_cutoff(
+    slot_tombstone_cutoffs: dict[str, str] | None,
+    *,
+    project_id: str | None,
+    slot: str | None,
+    obs_iso: str,
+    vf_iso: str | None,
+    event: MemoryEvent,
+) -> ReconcileDecision | None:
+    if not slot or not slot_tombstone_cutoffs:
+        return None
+    cand_hashes = [
+        slot_tombstone_hash(_project_id(project_id), slot),
+        fact_slot_tombstone_hash(slot),
+        normalize_content_hash(slot),
+    ]
+    latest_ts: float | None = None
+    for h in cand_hashes:
+        if not h:
+            continue
+        iso = slot_tombstone_cutoffs.get(h)
+        if not iso:
+            continue
+        ts_val = _ts(iso)
+        if latest_ts is None or ts_val > latest_ts:
+            latest_ts = ts_val
+    if latest_ts is None:
+        return None
+    obs_ts = _ts(obs_iso)
+    vf_ts = _ts(vf_iso) if vf_iso else obs_ts
+    if obs_ts <= latest_ts or vf_ts <= latest_ts:
+        return ReconcileDecision(
+            action="reject_tombstoned",
+            warnings=["ERR_TOMBSTONED_REPLAY: slot_tombstoned_pre_deletion_replay"],
+        )
+    if event.source_type != "user_direct" or event.epistemic != "settled":
+        return ReconcileDecision(
+            action="reject_tombstoned",
+            warnings=["ERR_TOMBSTONED_REPLAY: slot_tombstoned_requires_user_direct"],
+        )
+    return None
+
+
 def reconcile_event(
     event: MemoryEvent,
     existing_records: list[TruthRecord],
@@ -977,22 +1021,16 @@ def reconcile_event(
 
     slot, subject, tags = _classify_slot_subject_tags(event)
 
-    if slot is not None and slot_tombstone_cutoffs:
-        shash = slot_tombstone_hash(_project_id(event.project), slot)
-        cutoff_iso = slot_tombstone_cutoffs.get(shash) if shash else None
-        if cutoff_iso:
-            cutoff_ts = _ts(cutoff_iso)
-            obs_ts = _ts(obs_iso)
-            if obs_ts <= cutoff_ts:
-                return ReconcileDecision(
-                    action="reject_tombstoned",
-                    warnings=["ERR_TOMBSTONED_REPLAY: slot_tombstoned_pre_deletion_replay"],
-                )
-            if event.source_type != "user_direct" or event.epistemic != "settled":
-                return ReconcileDecision(
-                    action="reject_tombstoned",
-                    warnings=["ERR_TOMBSTONED_REPLAY: slot_tombstoned_requires_user_direct"],
-                )
+    cutoff_rej = _check_slot_tombstone_cutoff(
+        slot_tombstone_cutoffs,
+        project_id=event.project,
+        slot=slot,
+        obs_iso=obs_iso,
+        vf_iso=vf_iso,
+        event=event,
+    )
+    if cutoff_rej is not None:
+        return cutoff_rej
 
     by_id, by_lower = _index_records(existing_records)
     existing_same_id = _lookup(by_id, by_lower, event.event_id)
@@ -1176,6 +1214,16 @@ def reconcile_event(
         new_rec.overrides_target = base.id
         new_rec.supersedes = None
         _inherit_address(new_rec, base, event)
+        inh_rej = _check_slot_tombstone_cutoff(
+            slot_tombstone_cutoffs,
+            project_id=new_rec.project_id,
+            slot=new_rec.slot,
+            obs_iso=obs_iso,
+            vf_iso=vf_iso,
+            event=event,
+        )
+        if inh_rej is not None:
+            return inh_rej
         return _accept(new_rec, override_target=base.id, warnings=warnings)
 
     if event.supersedes:
@@ -1216,6 +1264,16 @@ def reconcile_event(
         # Inherit effective kind BEFORE taint / standing checks.
         eff_kind = _inherit_kind(event, target)
         _inherit_address(new_rec, target, event)
+        inh_sup_rej = _check_slot_tombstone_cutoff(
+            slot_tombstone_cutoffs,
+            project_id=new_rec.project_id,
+            slot=new_rec.slot,
+            obs_iso=obs_iso,
+            vf_iso=vf_iso,
+            event=event,
+        )
+        if inh_sup_rej is not None:
+            return inh_sup_rej
 
         # Temporary exception with finite expires_at on a non-expiring settled base -> non-destructive override!
         if (

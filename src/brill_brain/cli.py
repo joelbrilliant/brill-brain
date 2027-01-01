@@ -144,6 +144,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--space", choices=["personal", "work", "general"])
     sp.add_argument("--project")
     sp.add_argument("--all-in-space", action="store_true", dest="all_in_space")
+    sp.add_argument(
+        "--purge-sessions",
+        choices=["linked", "matching", "all"],
+        default="linked",
+        dest="purge_sessions",
+        help="Session archive scrub scope: linked turns only (default), all matching turns, or all sessions in vault.",
+    )
+    sp.add_argument(
+        "--everywhere",
+        action="store_true",
+        dest="everywhere",
+        help="Shorthand for --purge-sessions matching (also scrub unlinked chat turns matching erased values).",
+    )
     sp.add_argument("--reason", default="user_forget")
     sp.add_argument("--agent", default="assistant")
     sp.add_argument("--json", action="store_true", dest="as_json")
@@ -455,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "forget":
+            eff_purge = "matching" if (getattr(ns, "everywhere", False) and ns.purge_sessions == "linked") else ns.purge_sessions
             if ns.topic is not None or ns.all_in_space:
                 res = ledger.forget_scoped(
                     inst,
@@ -464,11 +478,20 @@ def main(argv: list[str] | None = None) -> int:
                     forget_all_in_space=ns.all_in_space,
                     reason=ns.reason,
                     actor=ns.agent,
+                    purge_sessions=("all" if ns.all_in_space and ns.purge_sessions == "linked" and not getattr(ns, "everywhere", False) else eff_purge),
                 )
             else:
                 if not ns.target:
                     raise ledger.LedgerError("provide a target id/key or pass --topic / --all-in-space")
-                res = ledger.forget(inst, ns.target, space=ns.space, project=ns.project, reason=ns.reason, agent=ns.agent)
+                res = ledger.forget(
+                    inst,
+                    ns.target,
+                    space=ns.space,
+                    project=ns.project,
+                    reason=ns.reason,
+                    agent=ns.agent,
+                    purge_sessions=eff_purge,
+                )
             _out(res, as_json=True)
             return 0
 

@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from brill_brain import truth, wording
 from brill_brain.config import ConfigError, load_config
-from brill_brain.store import connect_ro
+from brill_brain.store import connect_ro, read_vault_hmac_key
 
 RecallMode = Literal["auto_turn", "explicit_recall"]
 
@@ -848,6 +848,8 @@ def _get_vault_stats(
         has_redacted_sources=sig[8] > 0,
     )
     with _IDF_CACHE_LOCK:
+        for old_k in [k for k in list(_IDF_CACHE.keys()) if k and k[0] == db_id and k != cache_key]:
+            _IDF_CACHE.pop(old_k, None)
         _IDF_CACHE[cache_key] = stats
         _IDF_CACHE.move_to_end(cache_key)
         while len(_IDF_CACHE) > IDF_CACHE_MAX_ENTRIES:
@@ -1019,6 +1021,7 @@ def _build_vault_stats(
     tomb_space_hashes: set[tuple[str, str]] = set()
     sup_space_rec_ids: set[tuple[str, str]] = set()
     redacted_source_ids: set[str] = set()
+    hmac_key_stats = read_vault_hmac_key(con) if has_v2_tables else None
     if has_v2_tables:
         if has_tombstones:
             try:
@@ -1219,10 +1222,12 @@ def _build_vault_stats(
                 else ""
             ) or truth.normalize_content_hash(body)
             r_body_hash = truth.normalize_content_hash(body)
+            r_body_hmac = truth.compute_content_hmac(hmac_key_stats, body) if hmac_key_stats is not None else ""
             if (
                 (rspace, rid.lower()) in tomb_space_ids
                 or (r_chash and (rspace, r_chash) in tomb_space_hashes)
                 or (r_body_hash and (rspace, r_body_hash) in tomb_space_hashes)
+                or (r_body_hmac and (rspace, r_body_hmac) in tomb_space_hashes)
             ):
                 continue
         if "valid_from" in rec_cols:
@@ -2185,6 +2190,7 @@ def _hydrate_and_evaluate_refs(
     tomb_space_ids: set[tuple[str, str]] = set()
     tomb_space_hashes: set[tuple[str, str]] = set()
     sup_rec_ids_by_space: dict[str, set[str]] = defaultdict(set)
+    hmac_key_eval = read_vault_hmac_key(con) if stats.has_v2_tables else None
     if stats.has_v2_tables and (stats.has_tombstones or stats.has_superseded_tombstones):
         if stats.has_tombstones and (rec_rows_by_id or fact_rows):
             all_ids_lower = sorted({
@@ -2193,29 +2199,32 @@ def _hydrate_and_evaluate_refs(
                 *(str(ov["id"]).lower() for ovs in overrides_by_space_key.values() for ov in ovs),
             })
             all_hashes: set[str] = set()
+
+            def _add_candidate_hashes(text_val: str, stored_hash: str = "") -> None:
+                if stored_hash:
+                    all_hashes.add(stored_hash)
+                if not text_val or truth.is_trivial_scalar_value(text_val):
+                    return
+                lh = truth.normalize_content_hash(text_val)
+                if lh:
+                    all_hashes.add(lh)
+                if hmac_key_eval is not None:
+                    hm = truth.compute_content_hmac(hmac_key_eval, text_val)
+                    if hm:
+                        all_hashes.add(hm)
+
             for r in rec_rows_by_id.values():
                 rkeys = r.keys()
                 rh = str(r["content_sha256"] or "") if "content_sha256" in rkeys else ""
-                if not rh:
-                    rh = truth.normalize_content_hash(str(r["body"] or ""))
-                if rh:
-                    all_hashes.add(rh)
-                rth = truth.normalize_content_hash(str(r["title"] or ""))
-                if rth:
-                    all_hashes.add(rth)
+                _add_candidate_hashes(str(r["body"] or ""), rh)
+                _add_candidate_hashes(str(r["title"] or ""))
             for fr in fact_rows:
                 fkeys_cols = fr.keys()
                 fh = str(fr["content_sha256"] or "") if "content_sha256" in fkeys_cols else ""
-                if fh:
-                    all_hashes.add(fh)
-                fvh = truth.normalize_content_hash(str(fr["value"] or ""))
-                if fvh:
-                    all_hashes.add(fvh)
+                _add_candidate_hashes(str(fr["value"] or ""), fh)
             for ovs in overrides_by_space_key.values():
                 for ov in ovs:
-                    ovh = truth.normalize_content_hash(str(ov["value"] or ""))
-                    if ovh:
-                        all_hashes.add(ovh)
+                    _add_candidate_hashes(str(ov["value"] or ""))
 
             if all_ids_lower:
                 id_marks = ",".join("?" for _ in all_ids_lower)
@@ -2387,6 +2396,7 @@ def _hydrate_and_evaluate_refs(
                 tombstoned_ids=space_tomb_ids,
                 tombstoned_hashes=space_tomb_hashes,
                 permanently_superseded_ids=frozenset(space_sup),
+                hmac_key=hmac_key_eval,
             )
             ev = truth.evaluate_effective_truth(snap, now_ts=now_ts, include_tentative=include_tentative)
             for k, v in ev.not_loaded_counts.items():
@@ -2399,8 +2409,7 @@ def _hydrate_and_evaluate_refs(
                 body_s = rec.body.strip()
                 title_s = rec.title.strip()
                 if title_s:
-                    title_hash = truth.normalize_content_hash(title_s)
-                    if title_hash and title_hash in space_tomb_hashes:
+                    if truth.content_matches_tombstones(title_s, "", space_tomb_hashes, hmac_key_eval):
                         title_s = ""
                         if not body_s:
                             not_loaded["forgotten"] += 1
