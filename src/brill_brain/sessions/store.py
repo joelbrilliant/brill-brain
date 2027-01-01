@@ -271,6 +271,66 @@ def _parse_key_spec_ts_h12(encoded_key_spec: str) -> str:
     return ""
 
 
+def _parse_key_spec_trim_hashes(encoded_key_spec: str) -> frozenset[str]:
+    """Parse optional content-free `|pt:<16hex,...>` trailing-sentence-punctuation-trimmed digests."""
+    out: set[str] = set()
+    for tag in str(encoded_key_spec or "").split("|")[1:]:
+        t = tag.strip()
+        if t.startswith("pt:"):
+            for item in t[3:].split(","):
+                v = item.strip()
+                if len(v) == 16 and all(ch in "0123456789abcdef" for ch in v):
+                    out.add(v)
+    return frozenset(out)
+
+
+def _parse_key_spec_orig_legacy_h8(encoded_key_spec: str) -> str:
+    """Parse optional content-free `|ok:<8hex>` hash of a pre-v7 raw numeric msg_key."""
+    for tag in str(encoded_key_spec or "").split("|")[1:]:
+        t = tag.strip()
+        if t.startswith("ok:"):
+            v = t[3:].strip()
+            if len(v) == 8 and all(ch in "0123456789abcdef" for ch in v):
+                return v
+    return ""
+
+
+def _strip_trailing_sentence_punct(text: str | None) -> str:
+    """Collapse whitespace and strip ONLY trailing sentence punctuation (never touches +, #, -, $, or internal symbols)."""
+    return " ".join(str(text or "").strip().split()).rstrip(".!?,;:")
+
+
+def _turn_trim_hash16(text: str | None, hmac_key: bytes | None) -> str:
+    """Compute a 64-bit keyed (or legacy normalized) digest of text with only trailing sentence punctuation trimmed."""
+    s = _strip_trailing_sentence_punct(text)
+    if not s or truth.is_trivial_scalar_value(s):
+        return ""
+    if hmac_key is not None:
+        hm = compute_content_hmac(hmac_key, s)
+        if hm.startswith("hmac:"):
+            return hm[5:21]
+    return truth.normalize_content_hash(s)[:16]
+
+
+def _text_matches_trim_hashes(
+    text: str | None,
+    hmac_key: bytes | None,
+    trim_hashes: frozenset[str] | set[str],
+) -> bool:
+    if not text or not trim_hashes:
+        return False
+    s = _strip_trailing_sentence_punct(text)
+    if not s or truth.is_trivial_scalar_value(s):
+        return False
+    if truth.normalize_content_hash(s)[:16] in trim_hashes:
+        return True
+    if hmac_key is not None:
+        hm = compute_content_hmac(hmac_key, s)
+        if hm.startswith("hmac:") and hm[5:21] in trim_hashes:
+            return True
+    return False
+
+
 def _ts_h12(role: str, ts_norm: float) -> str:
     return hashlib.sha256(f"{role}:{ts_norm:.6f}".encode("utf-8")).hexdigest()[:12]
 
@@ -411,7 +471,10 @@ def _legacy_explicit_ts_for_row(
         st_f = float(started_at or 0.0)
         if ts_f > 0.0:
             # v0.3.6 synthesized `descriptor.started_at + line_no / 1000.0` only when `created_at` was absent.
-            if msg_key.isdigit() and st_f > 0.0 and abs(ts_f - (st_f + int(msg_key) / 1000.0)) < 1e-6:
+            if st_f > 0.0 and (
+                (seq >= 1 and abs(ts_f - (st_f + seq / 1000.0)) < 1e-6)
+                or (msg_key.isdigit() and abs(ts_f - (st_f + int(msg_key) / 1000.0)) < 1e-6)
+            ):
                 return 0.0
             return _normalize_epoch_seconds(ts_f)
         if source_rows is not None:
@@ -599,6 +662,8 @@ def format_turn_tombstone_target_id(
     erased_seqs: tuple[int, ...] | list[int] | set[int] | frozenset[int] = (),
     positional_key: bool = False,
     primary_ts_h12: str = "",
+    trim_hashes: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
+    orig_legacy_h8: str = "",
 ) -> str:
     """Format the ONE canonical content_tombstones.target_id for a forgotten session turn (zero plaintext metadata)."""
     base = f"{sid}#key:{quote(orig_mk, safe=':_-.')}"
@@ -622,6 +687,12 @@ def format_turn_tombstone_target_id(
     ts_s = str(primary_ts_h12 or "").strip()
     if len(ts_s) == 12 and all(ch in "0123456789abcdef" for ch in ts_s):
         tags.append(f"ts:{ts_s}")
+    pt_s = sorted({str(x).strip() for x in trim_hashes if len(str(x).strip()) == 16 and all(ch in "0123456789abcdef" for ch in str(x).strip())})
+    if pt_s:
+        tags.append("pt:" + ",".join(pt_s))
+    ok_s = str(orig_legacy_h8 or "").strip()
+    if len(ok_s) == 8 and all(ch in "0123456789abcdef" for ch in ok_s):
+        tags.append(f"ok:{ok_s}")
     th_s = sorted({str(x).strip() for x in title_hashes if str(x).strip()})
     if th_s:
         tags.append("th:" + ",".join(th_s))
@@ -695,6 +766,8 @@ class TurnTombstone:
     erased_seqs: frozenset[int] = frozenset()
     positional_key: bool = False
     primary_ts_h12: str = ""
+    trim_hashes: frozenset[str] = frozenset()
+    orig_legacy_h8: str = ""
     title_only: bool = False
 
 
@@ -740,18 +813,30 @@ def _is_protected_sibling(
     """Return True if `(mk, role, explicit_ts)` matches a protected surviving sibling recorded on `t`."""
     if not t.sib_h8s or not mk:
         return False
-    # If `t`'s own primary key was reassigned to an unrelated surviving turn after `t` moved to a learned alias,
-    # skip key-only suppression (Step 3) while still allowing exact content matches (Steps 1/2) if the erased text returns!
-    if (
-        exact_content_phase
-        and t.primary_spec is not None
-        and mk == t.primary_spec[0]
-        and t.alias_h16s
-        and _DUP_TS_SUFFIX_RE.search(mk) is not None
-    ):
-        return False
+    # If `t`'s own timestamped primary key was reassigned to an unrelated surviving turn after `t` moved to a learned
+    # alias, skip key-only suppression (Step 3) while still allowing exact content matches (Steps 1/2) if erased text returns!
+    if exact_content_phase and t.primary_spec is not None and t.alias_h16s:
+        pmk_s = t.primary_spec[0]
+        if _DUP_TS_SUFFIX_RE.search(pmk_s) is not None:
+            if mk == pmk_s:
+                return False
+            if explicit_ts > 0.0 and not mk.startswith(("h:", "ht:")) and not _DUP_TS_SUFFIX_RE.search(mk):
+                suf_p = f"~t{_ts_h12(role, explicit_ts)}"
+                trim_p = mk[: 128 - len(suf_p)] if len(mk) + len(suf_p) > 128 else mk
+                if f"{trim_p}{suf_p}" == pmk_s:
+                    return False
+        elif pmk_s.startswith("ht:") and len(pmk_s) == 19 and mk == pmk_s:
+            return False
+        elif t.primary_ts_h12 and not pmk_s.startswith(("h:", "ht:")):
+            suf_u = f"~t{t.primary_ts_h12}"
+            trim_u = pmk_s[: 128 - len(suf_u)] if len(pmk_s) + len(suf_u) > 128 else pmk_s
+            if mk == f"{trim_u}{suf_u}" or (mk == pmk_s and explicit_ts > 0.0 and _ts_h12(role, explicit_ts) == t.primary_ts_h12):
+                return False
     if _msg_key_h8(mk) in t.sib_h8s:
         return True
+    if t.positional_key and explicit_ts > 0.0 and mk.isdigit():
+        if _msg_key_h8("ht:" + _ts_h16(role, explicit_ts)) in t.sib_h8s:
+            return True
     if (
         explicit_ts > 0.0
         and not mk.startswith("h:")
@@ -1362,6 +1447,8 @@ def _load_session_turn_tombstones_from_con(
         erased_seqs: set[int] | frozenset[int] = frozenset(),
         positional_key: bool = False,
         primary_ts_h12: str = "",
+        trim_hashes: set[str] | frozenset[str] = frozenset(),
+        orig_legacy_h8: str = "",
     ) -> None:
         s_map = acc.setdefault(sid, {})
         if tk not in s_map:
@@ -1376,6 +1463,8 @@ def _load_session_turn_tombstones_from_con(
                 "erased_seqs": set(erased_seqs),
                 "positional_key": bool(positional_key),
                 "primary_ts_h12": str(primary_ts_h12 or ""),
+                "trim_hashes": set(trim_hashes),
+                "orig_legacy_h8": str(orig_legacy_h8 or ""),
                 "forgotten_ats": ({forgotten_at} if forgotten_at else set()),
                 "has_h12": bool(spec is not None and spec[1]),
             }
@@ -1395,6 +1484,9 @@ def _load_session_turn_tombstones_from_con(
                 ent["positional_key"] = True
             if primary_ts_h12 and not ent["primary_ts_h12"]:
                 ent["primary_ts_h12"] = str(primary_ts_h12)
+            ent["trim_hashes"].update(trim_hashes)
+            if orig_legacy_h8 and not ent["orig_legacy_h8"]:
+                ent["orig_legacy_h8"] = str(orig_legacy_h8)
             if forgotten_at:
                 ent["forgotten_ats"].add(forgotten_at)
 
@@ -1418,6 +1510,8 @@ def _load_session_turn_tombstones_from_con(
             sq_k = _parse_key_spec_erased_seqs(key_part)
             pos_k = _parse_key_spec_positional(key_part)
             ts_k = _parse_key_spec_ts_h12(key_part)
+            pt_k = frozenset() if is_shared_vault else _parse_key_spec_trim_hashes(key_part)
+            ok_k = _parse_key_spec_orig_legacy_h8(key_part)
             if not spec_k[0]:
                 continue
             # Migrate legacy Pass-15 (`a4a99ba`) `#key:__scrubbed_title__|th:...` title-only tombstones cleanly
@@ -1448,6 +1542,8 @@ def _load_session_turn_tombstones_from_con(
                 erased_seqs=sq_k,
                 positional_key=pos_k,
                 primary_ts_h12=ts_k,
+                trim_hashes=pt_k,
+                orig_legacy_h8=ok_k,
             )
         elif "#title|" in tid:
             sid_t, title_part = tid.split("#title|", 1)
@@ -1874,6 +1970,8 @@ def _load_session_turn_tombstones_from_con(
                 erased_seqs=frozenset(s_map[tk]["erased_seqs"]),
                 positional_key=bool(s_map[tk]["positional_key"]),
                 primary_ts_h12=str(s_map[tk]["primary_ts_h12"] or ""),
+                trim_hashes=frozenset(s_map[tk]["trim_hashes"]),
+                orig_legacy_h8=str(s_map[tk]["orig_legacy_h8"] or ""),
                 title_only=False,
             )
             for tk in acc_order.get(sid, ())
@@ -1925,20 +2023,40 @@ def reconcile_turn_tombstones(
         for i in range(len(messages))
     ]
 
-    # Step 1: Direct primary_spec / alias / from_h8 match WITH exact content hash (or exact h12 for positional keys).
-    same_dup_base_satisfied: set[str] = set()
+    # Step 1: Direct primary_spec / alias / from_h8 / orig_legacy_h8 match WITH exact content hash (or exact h12).
+    same_ts_family_satisfied: set[str] = set()
+    primary_ts_suppressed: set[str] = set()
 
-    def _same_dup_ts_base(t_obj: TurnTombstone, cand_mk: str) -> bool:
+    def _at_primary_ts(t_obj: TurnTombstone, role_c: str, ts_c: float) -> bool:
+        if ts_c <= 0.0 or t_obj.primary_spec is None:
+            return False
+        pmk = t_obj.primary_spec[0]
+        if pmk.startswith("ht:") and len(pmk) == 19:
+            return _ts_h16(role_c, ts_c) == pmk[3:]
+        if not pmk.startswith(("h:", "ht:")):
+            m_p = _DUP_TS_SUFFIX_RE.search(pmk)
+            if m_p is not None:
+                return _ts_h12(role_c, ts_c) == m_p.group(1)
+            if t_obj.primary_ts_h12:
+                return _ts_h12(role_c, ts_c) == t_obj.primary_ts_h12
+        return False
+
+    def _same_ts_key_family(t_obj: TurnTombstone, cand_mk: str) -> bool:
         if t_obj.primary_spec is None:
             return False
         pmk = t_obj.primary_spec[0]
         if cand_mk == pmk:
             return False
-        m_p = _DUP_TS_SUFFIX_RE.search(pmk) if not pmk.startswith(("h:", "ht:")) else None
-        if m_p is None:
-            return False
-        base_p = pmk[: m_p.start()]
-        return bool(base_p and (cand_mk == base_p or cand_mk.startswith(f"{base_p}~")))
+        if pmk.startswith("ht:") and len(pmk) == 19:
+            return cand_mk.startswith("ht:")
+        if not pmk.startswith(("h:", "ht:")):
+            m_p = _DUP_TS_SUFFIX_RE.search(pmk)
+            if m_p is not None:
+                base_p = pmk[: m_p.start()]
+                return bool(base_p and (cand_mk == base_p or cand_mk.startswith(f"{base_p}~")))
+            if t_obj.primary_ts_h12:
+                return cand_mk.startswith(f"{pmk}~")
+        return False
 
     for idx, (mk, role, content) in enumerate(messages):
         mk_h16 = _msg_key_h16(mk)
@@ -1959,10 +2077,11 @@ def reconcile_turn_tombstones(
                     primary_ts_h12=t.primary_ts_h12,
                 )
             )
-            alias_hit = bool((mk_h16 in t.alias_h16s) or (mk_h8 in t.from_h8s))
+            legacy_ok_hit = bool(t.positional_key and t.orig_legacy_h8 and mk_h8 == t.orig_legacy_h8)
+            alias_hit = bool((mk_h16 in t.alias_h16s) or (mk_h8 in t.from_h8s) or legacy_ok_hit)
             if not (primary_hit or alias_hit):
                 continue
-            if t.positional_key and not alias_hit:
+            if (t.positional_key and not alias_hit) or legacy_ok_hit:
                 if t.hashes:
                     if not _text_matches_turn_hashes(content, hmac_key, set(t.hashes)):
                         continue
@@ -1975,10 +2094,14 @@ def reconcile_turn_tombstones(
                 continue
             suppressed_indices.add(idx)
             satisfied_tkeys.add(t.tomb_key)
-            if _same_dup_ts_base(t, mk):
-                same_dup_base_satisfied.add(t.tomb_key)
+            if _at_primary_ts(t, role, ts_i):
+                primary_ts_suppressed.add(t.tomb_key)
+            if _same_ts_key_family(t, mk):
+                same_ts_family_satisfied.add(t.tomb_key)
             if idx not in suppressed_by_tomb_key:
                 suppressed_by_tomb_key[idx] = t.tomb_key
+            if legacy_ok_hit and not legacy_archive and mk_h16 not in t.alias_h16s:
+                discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))[0].add(mk_h16)
 
     # Step 2: Bounded 1-turn EXACT content-hash AND original `@h12` fallback for UNSATISFIED tombstones.
     # Runs BEFORE key-only edit suppression (Step 3) so `[a:X., c:X, k]` and `[c:X, a:X., k]` both suppress
@@ -1997,8 +2120,10 @@ def reconcile_turn_tombstones(
                 if _text_matches_turn_hashes(content, hmac_key, t_hashes):
                     suppressed_indices.add(idx)
                     satisfied_tkeys.add(t.tomb_key)
-                    if _same_dup_ts_base(t, mk):
-                        same_dup_base_satisfied.add(t.tomb_key)
+                    if _at_primary_ts(t, role, norm_ts[idx]):
+                        primary_ts_suppressed.add(t.tomb_key)
+                    if _same_ts_key_family(t, mk):
+                        same_ts_family_satisfied.add(t.tomb_key)
                     suppressed_by_tomb_key[idx] = t.tomb_key
                     mk_h16 = _msg_key_h16(mk)
                     if (
@@ -2022,8 +2147,10 @@ def reconcile_turn_tombstones(
                 if any(_turn_content_h12(r_try, content) == h12_want for r_try in (role, "user", "assistant")):
                     suppressed_indices.add(idx)
                     satisfied_tkeys.add(t.tomb_key)
-                    if _same_dup_ts_base(t, mk):
-                        same_dup_base_satisfied.add(t.tomb_key)
+                    if _at_primary_ts(t, role, norm_ts[idx]):
+                        primary_ts_suppressed.add(t.tomb_key)
+                    if _same_ts_key_family(t, mk):
+                        same_ts_family_satisfied.add(t.tomb_key)
                     suppressed_by_tomb_key[idx] = t.tomb_key
                     mk_h16 = _msg_key_h16(mk)
                     upd = discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))
@@ -2045,11 +2172,42 @@ def reconcile_turn_tombstones(
         mk_h8 = _msg_key_h8(mk)
         ts_i = norm_ts[idx]
         for t in body_tombs:
-            if _is_protected_sibling(mk, role, ts_i, t, exact_content_phase=False):
+            is_prot_sib = _is_protected_sibling(mk, role, ts_i, t, exact_content_phase=False)
+            # Even when another timestamp-family copy satisfied `t` (e.g. `[dup:X.@t1, dup:Y@t2, dup:X@t3]` or
+            # `[X.@t1, Y@t2, X@t3]`), or `t`'s reassigned primary slot later receives edited `X.@t1`, still catch
+            # trailing-punctuation-edited `X.` at `t.primary_spec[0]` without ever deleting unrelated `Y@t1`!
+            reassigned_primary_slot = False
+            if t.primary_spec is not None:
+                pmk_r = t.primary_spec[0]
+                if pmk_r.startswith("ht:") and len(pmk_r) == 19:
+                    reassigned_primary_slot = mk == pmk_r
+                elif not pmk_r.startswith(("h:", "ht:")) and _DUP_TS_SUFFIX_RE.search(pmk_r) is not None:
+                    reassigned_primary_slot = mk == pmk_r
+                elif (
+                    t.primary_ts_h12
+                    and not pmk_r.startswith(("h:", "ht:"))
+                    and ts_i > 0.0
+                    and _ts_h12(role, ts_i) == t.primary_ts_h12
+                ):
+                    suf_r = f"~t{t.primary_ts_h12}"
+                    trim_r = pmk_r[: 128 - len(suf_r)] if len(pmk_r) + len(suf_r) > 128 else pmk_r
+                    reassigned_primary_slot = mk in (pmk_r, f"{trim_r}{suf_r}")
+            same_ts_family_trim_match = bool(
+                reassigned_primary_slot
+                and t.tomb_key not in primary_ts_suppressed
+                and t.trim_hashes
+                and (
+                    t.tomb_key in same_ts_family_satisfied
+                    or (is_prot_sib and bool(t.alias_h16s) and t.tomb_key not in satisfied_tkeys)
+                )
+                and _text_matches_trim_hashes(content, hmac_key, t.trim_hashes)
+            )
+            if is_prot_sib and not same_ts_family_trim_match:
                 continue
             key_match = bool(
-                not t.positional_key
-                and t.tomb_key not in same_dup_base_satisfied
+                not is_prot_sib
+                and not t.positional_key
+                and t.tomb_key not in same_ts_family_satisfied
                 and t.primary_spec is not None
                 and _turn_matches_key_specs(
                     mk,
@@ -2062,12 +2220,38 @@ def reconcile_turn_tombstones(
                 )
             )
             ht_exact_match = bool(
-                t.primary_spec is not None
+                not is_prot_sib
+                and t.tomb_key not in same_ts_family_satisfied
+                and t.primary_spec is not None
                 and t.primary_spec[0].startswith("ht:")
                 and mk == t.primary_spec[0]
             )
+            # If a competing message collides on the exact same timestamp `t1` (`[dup:X.@t1, dup:Y@t2, dup:K@t1]`
+            # or ID-less `[X.@t1, Y@t2, K@t1]`), catch edited `X.@t1` via scoped `(base, role, t1) + trim_hashes`
+            # while leaving innocent `K@t1` and identical surviving twins at `t1` completely untouched!
+            ts_collision_trim_match = False
+            if (
+                not is_prot_sib
+                and t.tomb_key not in primary_ts_suppressed
+                and (t.tomb_key not in satisfied_tkeys or t.tomb_key in same_ts_family_satisfied)
+                and t.primary_spec is not None
+                and t.trim_hashes
+            ):
+                pmk = t.primary_spec[0]
+                if pmk.startswith("ht:") and len(pmk) == 19 and mk.startswith(f"{pmk}~"):
+                    ts_collision_trim_match = _text_matches_trim_hashes(content, hmac_key, t.trim_hashes)
+                elif not pmk.startswith(("h:", "ht:")):
+                    m_pts = _DUP_TS_SUFFIX_RE.search(pmk)
+                    if m_pts is not None and ts_i > 0.0 and _ts_h12(role, ts_i) == m_pts.group(1):
+                        base_p = pmk[: m_pts.start()]
+                        if base_p and (mk == base_p or mk.startswith(f"{base_p}~")):
+                            ts_collision_trim_match = _text_matches_trim_hashes(content, hmac_key, t.trim_hashes)
+                    elif t.primary_ts_h12 and ts_i > 0.0 and _ts_h12(role, ts_i) == t.primary_ts_h12:
+                        if mk == pmk or mk.startswith(f"{pmk}~"):
+                            ts_collision_trim_match = _text_matches_trim_hashes(content, hmac_key, t.trim_hashes)
             offline_ts_numeric_match = bool(
-                t.positional_key
+                not is_prot_sib
+                and t.positional_key
                 and t.tomb_key not in satisfied_tkeys
                 and t.primary_spec is not None
                 and t.primary_spec[0].startswith("ht:")
@@ -2076,17 +2260,49 @@ def reconcile_turn_tombstones(
                 and ts_i > 0.0
                 and _ts_h16(role, ts_i) == t.primary_spec[0][3:]
             )
-            alias_match = bool(
-                not (legacy_archive and mk.isdigit())
-                and ((mk_h16 in t.alias_h16s) or (mk_h8 in t.from_h8s))
+            # Offline pre-v7 undated explicit numeric IDs (e.g. `401:X` forgotten offline, restored as `401:X.`):
+            # requires BOTH the exact original pre-v7 numeric key (`orig_legacy_h8`) AND trailing-punct match (`trim_hashes`)
+            # so unrelated turns imported under `"2"`/`"3"`/`"1"` are never touched!
+            offline_legacy_key_trim_match = bool(
+                not is_prot_sib
+                and t.positional_key
+                and t.tomb_key not in satisfied_tkeys
+                and t.orig_legacy_h8
+                and mk_h8 == t.orig_legacy_h8
+                and t.trim_hashes
+                and _text_matches_trim_hashes(content, hmac_key, t.trim_hashes)
             )
-            if not (key_match or ht_exact_match or offline_ts_numeric_match or alias_match):
+            is_ts_synth_key = bool(
+                (mk.startswith("ht:") and len(mk) == 19)
+                or (not mk.startswith(("h:", "ht:")) and _DUP_TS_SUFFIX_RE.search(mk) is not None)
+            )
+            alias_match = bool(
+                not is_prot_sib
+                and not (legacy_archive and mk.isdigit())
+                and ((mk_h16 in t.alias_h16s) or (mk_h8 in t.from_h8s))
+                and (
+                    not is_ts_synth_key
+                    or (t.primary_spec is not None and mk == t.primary_spec[0])
+                    or (t.trim_hashes and _text_matches_trim_hashes(content, hmac_key, t.trim_hashes))
+                )
+            )
+            if not (
+                key_match
+                or same_ts_family_trim_match
+                or ht_exact_match
+                or ts_collision_trim_match
+                or offline_ts_numeric_match
+                or offline_legacy_key_trim_match
+                or alias_match
+            ):
                 continue
             suppressed_indices.add(idx)
             satisfied_tkeys.add(t.tomb_key)
+            if _at_primary_ts(t, role, ts_i):
+                primary_ts_suppressed.add(t.tomb_key)
             if idx not in suppressed_by_tomb_key:
                 suppressed_by_tomb_key[idx] = t.tomb_key
-            if offline_ts_numeric_match and not legacy_archive and mk_h16 not in t.alias_h16s:
+            if (offline_ts_numeric_match or offline_legacy_key_trim_match) and not legacy_archive and mk_h16 not in t.alias_h16s:
                 discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))[0].add(mk_h16)
 
     # Step 4: Surviving sibling discovery for SATISFIED tombstones (exact content hash & exact `@h12`)
@@ -2547,6 +2763,8 @@ def _filter_incoming_messages_against_tombstones(
                     erased_seqs=t.erased_seqs,
                     positional_key=t.positional_key,
                     primary_ts_h12=t.primary_ts_h12,
+                    trim_hashes=t.trim_hashes,
+                    orig_legacy_h8=t.orig_legacy_h8,
                 )
                 recovered_updates.setdefault(t.tomb_key, (set(), set(), set()))[2].update(rec_hs)
         eff_tombstones.append(t)
@@ -2647,7 +2865,19 @@ def _filter_incoming_messages_against_tombstones(
                 if t_obj is None or post_h not in t_obj.hashes:
                     discovered_updates.setdefault(tk, (set(), set(), set()))[2].add(post_h)
                 for rm in remaining_msgs:
-                    if _text_matches_turn_hashes(rm.content, live_hmac_key, {post_h}):
+                    occ_reassigned = (
+                        ms.message_key != tk
+                        and (
+                            rm.message_key == tk
+                            or (
+                                t_obj is not None
+                                and t_obj.primary_ts_h12
+                                and not tk.startswith(("h:", "ht:"))
+                                and rm.message_key == f"{tk[: 128 - len(f'~t{t_obj.primary_ts_h12}')]}~t{t_obj.primary_ts_h12}"
+                            )
+                        )
+                    )
+                    if _text_matches_turn_hashes(rm.content, live_hmac_key, {post_h}) or occ_reassigned:
                         discovered_updates.setdefault(tk, (set(), set(), set()))[1].update(_sibling_h8_keys(rm.message_key))
     if discovered_updates:
         _save_reconciled_tombstones_in_tx(con, sid=sid, updates=discovered_updates, now=now)
@@ -2731,11 +2961,26 @@ def _purge_unpurged_session_turns_in_archive(
                         t_obj = tomb_by_tk.get(tk)
                         if t_obj is None or post_h not in t_obj.hashes:
                             discovered_updates.setdefault(tk, (set(), set(), set()))[2].add(post_h)
+                        ms_eff_mk = canon_by_idx.get(idx_s, str(mr_s["msg_key"] or ""))
                         for rm_idx, rm in remaining_with_idx:
-                            if _text_matches_turn_hashes(str(rm["content"] or ""), hmac_key, {post_h}):
-                                rm_eff_mk = canon_by_idx.get(rm_idx, str(rm["msg_key"] or ""))
-                                if rm_eff_mk:
-                                    discovered_updates.setdefault(tk, (set(), set(), set()))[1].update(_sibling_h8_keys(rm_eff_mk))
+                            rm_eff_mk = canon_by_idx.get(rm_idx, str(rm["msg_key"] or ""))
+                            occ_reassigned_p = (
+                                ms_eff_mk != tk
+                                and (
+                                    rm_eff_mk == tk
+                                    or (
+                                        t_obj is not None
+                                        and t_obj.primary_ts_h12
+                                        and not tk.startswith(("h:", "ht:"))
+                                        and rm_eff_mk == f"{tk[: 128 - len(f'~t{t_obj.primary_ts_h12}')]}~t{t_obj.primary_ts_h12}"
+                                    )
+                                )
+                            )
+                            if rm_eff_mk and (
+                                _text_matches_turn_hashes(str(rm["content"] or ""), hmac_key, {post_h})
+                                or occ_reassigned_p
+                            ):
+                                discovered_updates.setdefault(tk, (set(), set(), set()))[1].update(_sibling_h8_keys(rm_eff_mk))
             title_bad = _title_is_tombstoned_in_session(
                 title, tuples, sup_idx, s_tombs, hmac_key, sess_hmacs, harness=harness
             )
@@ -4800,11 +5045,14 @@ def resolve_session_turn_ref_with_content(
                 )
                 eff_mk = mk
                 pos_tag = ""
+                ok_tag = ""
                 if target_idx is not None and target_idx in canon_by_idx_r:
                     if content and not truth.is_trivial_scalar_value(content):
                         eff_mk = canon_by_idx_r[target_idx]
                         if eff_mk.startswith(("h:", "ht:")):
                             pos_tag = "|pos"
+                            if mk.isdigit():
+                                ok_tag = f"|ok:{_msg_key_h8(mk)}"
                     else:
                         pos_tag = "|pos"
                 ts_tag = ""
@@ -4829,7 +5077,7 @@ def resolve_session_turn_ref_with_content(
                         sib_h8s_set.update(_sibling_h8_keys(r_mk))
                 sib_h8s = sorted(sib_h8s_set)
                 sib_tag = f"|sib:{','.join(sib_h8s)}" if sib_h8s else ""
-                return f"{sid}#key:{quote(eff_mk, safe=':_-.')}@{h12}{sib_tag}{pos_tag}{ts_tag}", (content or None)
+                return f"{sid}#key:{quote(eff_mk, safe=':_-.')}@{h12}{sib_tag}{pos_tag}{ts_tag}{ok_tag}", (content or None)
     except sqlite3.Error:
         pass
     finally:
@@ -4864,8 +5112,15 @@ def _compile_canary_matchers(canary_values: list[str] | tuple[str, ...]) -> list
         seen.add(key)
         body_rx = r"\s+".join(re.escape(p) for p in parts)
         use_bounds = len(parts) == 1 and len(collapsed) < 12
-        prefix_b = r"(?<![A-Za-z0-9_])" if (use_bounds and collapsed[0].isascii() and collapsed[0].isalnum()) else ""
-        suffix_b = r"(?![A-Za-z0-9_])" if (use_bounds and collapsed[-1].isascii() and collapsed[-1].isalnum()) else ""
+        if use_bounds and collapsed[0].isascii() and collapsed[0].isdigit():
+            prefix_b = r"(?<![A-Za-z0-9_+\-\u2212])"
+        elif use_bounds and collapsed[0].isascii() and collapsed[0].isalnum():
+            prefix_b = r"(?<![A-Za-z0-9_])"
+        elif use_bounds and collapsed[0] in "$€£¥₹":
+            prefix_b = r"(?<![+\-\u2212])"
+        else:
+            prefix_b = ""
+        suffix_b = r"(?![A-Za-z0-9_])(?!\+\+|#)" if (use_bounds and collapsed[-1].isascii() and collapsed[-1].isalnum()) else ""
         patterns.append(re.compile(f"(?i){prefix_b}{body_rx}{suffix_b}"))
     return patterns
 
@@ -5064,6 +5319,8 @@ def scrub_sessions_for_forget(
             parsed_spec, parsed_hmac, parsed_sibs, parsed_from, parsed_aliases = _parse_key_spec_meta(raw_kspec)
             parsed_pos = _parse_key_spec_positional(raw_kspec)
             parsed_ts = _parse_key_spec_ts_h12(raw_kspec)
+            parsed_pt = _parse_key_spec_trim_hashes(raw_kspec)
+            parsed_ok = _parse_key_spec_orig_legacy_h8(raw_kspec)
             orig_mk = parsed_spec[0]
             if not orig_mk:
                 continue
@@ -5078,6 +5335,8 @@ def scrub_sessions_for_forget(
                     "aliases": set(),
                     "positional": bool(parsed_pos),
                     "ts_h12": parsed_ts,
+                    "trim_hashes": set(parsed_pt),
+                    "orig_legacy_h8": parsed_ok,
                 }
                 s_map[orig_mk] = ent
             elif parsed_spec[1] and not ent["spec"][1]:
@@ -5087,10 +5346,13 @@ def scrub_sessions_for_forget(
             ent["sibs"].update(parsed_sibs)
             ent["froms"].update(parsed_from)
             ent["aliases"].update(parsed_aliases)
+            ent["trim_hashes"].update(parsed_pt)
             if parsed_pos:
                 ent["positional"] = True
             if parsed_ts and not ent.get("ts_h12"):
                 ent["ts_h12"] = parsed_ts
+            if parsed_ok and not ent.get("orig_legacy_h8"):
+                ent["orig_legacy_h8"] = parsed_ok
         else:
             seq_targets.setdefault(sid, set()).add(int(suffix))
 
@@ -5106,6 +5368,8 @@ def scrub_sessions_for_forget(
             "scrubbed_title_updates": [],
             "scrubbed_seq_updates": [],
             "scrubbed_pos_updates": [],
+            "scrubbed_trim_updates": [],
+            "scrubbed_ok_updates": [],
             "legacy_positional_unverified": bool(mode != "all" and seq_targets),
             "unlinked_session_matches": [],
             "scrubbed_texts": [],
@@ -5159,6 +5423,8 @@ def scrub_sessions_for_forget(
             "scrubbed_title_updates": [],
             "scrubbed_seq_updates": [],
             "scrubbed_pos_updates": [],
+            "scrubbed_trim_updates": [],
+            "scrubbed_ok_updates": [],
             "legacy_positional_unverified": False,
             "unlinked_session_matches": [],
             "scrubbed_texts": [],
@@ -5179,6 +5445,8 @@ def scrub_sessions_for_forget(
     scrubbed_title_updates: list[tuple[str, str, str]] = []
     scrubbed_seq_updates: list[tuple[str, str, int]] = []
     scrubbed_pos_updates: list[tuple[str, str]] = []
+    scrubbed_trim_updates: list[tuple[str, str, str]] = []
+    scrubbed_ok_updates: list[tuple[str, str, str]] = []
     legacy_positional_unverified = False
     unlinked_matches: list[str] = []
     scrubbed_texts: list[str] = []
@@ -5304,6 +5572,8 @@ def scrub_sessions_for_forget(
                     title_hashes=(ex_t.title_hashes if ex_t is not None else frozenset()),
                     positional_key=bool(meta.get("positional") or (ex_t.positional_key if ex_t is not None else False)),
                     primary_ts_h12=str(meta.get("ts_h12") or (ex_t.primary_ts_h12 if ex_t is not None else "")),
+                    trim_hashes=frozenset(set(meta.get("trim_hashes") or ()) | (set(ex_t.trim_hashes) if ex_t else set())),
+                    orig_legacy_h8=str(meta.get("orig_legacy_h8") or (ex_t.orig_legacy_h8 if ex_t is not None else "")),
                 )
                 target_tombs.append(t_obj)
                 target_tomb_by_tk[orig_mk] = t_obj
@@ -5491,9 +5761,19 @@ def scrub_sessions_for_forget(
                     rm_c = str(rm["content"] or "")
                     if not rm_mk:
                         continue
-                    if (all_hashes_tk and _text_matches_turn_hashes(rm_c, eff_hmac_key, all_hashes_tk)) or (
-                        eff_mkey != tk and rm_mk == tk
-                    ):
+                    occ_reassigned_s = (
+                        eff_mkey != tk
+                        and (
+                            rm_mk == tk
+                            or (
+                                t_ref is not None
+                                and t_ref.primary_ts_h12
+                                and not tk.startswith(("h:", "ht:"))
+                                and rm_mk == f"{tk[: 128 - len(f'~t{t_ref.primary_ts_h12}')]}~t{t_ref.primary_ts_h12}"
+                            )
+                        )
+                    )
+                    if (all_hashes_tk and _text_matches_turn_hashes(rm_c, eff_hmac_key, all_hashes_tk)) or occ_reassigned_s:
                         sibs_tk.update(_sibling_h8_keys(rm_mk))
                 if aliases_tk or sibs_tk or all_hashes_tk:
                     upd_slot = recon_updates_for_sid.setdefault(tk, (set(), set(), set()))
@@ -5507,6 +5787,12 @@ def scrub_sessions_for_forget(
                     scrubbed_seq_updates.append((sid, tk, int(mr["seq"])))
                 if tk and is_pos_mkey and eff_mkey.startswith(("h:", "ht:")):
                     scrubbed_pos_updates.append((sid, tk))
+                    if mkey.isdigit():
+                        scrubbed_ok_updates.append((sid, tk, _msg_key_h8(mkey)))
+                if tk and raw_c and not is_shared_l:
+                    pt16_s = _turn_trim_hash16(raw_c, eff_hmac_key)
+                    if pt16_s:
+                        scrubbed_trim_updates.append((sid, tk, pt16_s))
                 turns_scrubbed += 1
 
             # Persist dedicated scrubbed-title HMAC (`|th:` on turn row, or `#title|th:` when no turn was hit)
@@ -5599,6 +5885,8 @@ def scrub_sessions_for_forget(
         "scrubbed_title_updates": scrubbed_title_updates,
         "scrubbed_seq_updates": scrubbed_seq_updates,
         "scrubbed_pos_updates": scrubbed_pos_updates,
+        "scrubbed_trim_updates": scrubbed_trim_updates,
+        "scrubbed_ok_updates": scrubbed_ok_updates,
         "legacy_positional_unverified": legacy_positional_unverified,
         "unlinked_session_matches": unlinked_matches,
         "scrubbed_texts": scrubbed_texts,

@@ -287,9 +287,9 @@ def _is_safe_digit_echo_canary(val: str) -> bool:
     s = str(val or "").strip()
     if len(s) < 4 or not any(ch.isdigit() for ch in s):
         return False
-    if s[0] in "+-#$%<>=~" or s[-1] in "+#%<>=~":
+    if s[0] in "+-\u2212#$%<>=~" or s[-1] in "+#%<>=~":
         return False
-    if re.search(r"(?:^|[\s(\[$€£¥])[+-]\d", s):
+    if re.search(r"(?:^|[\s(\[])(?:[A-Za-z]{0,3}[$€£¥₹])?[+\-\u2212](?:[A-Za-z]{0,3}[$€£¥₹])?\d", s):
         return False
     low = s.lower()
     if any(op in low for op in ("++", "--", "+=", "-=", "!=", "==", "<=", ">=", "c#", "f#")):
@@ -360,8 +360,15 @@ def _compile_bytes_canary_patterns(canaries: list[str]) -> list[re.Pattern[bytes
         seen.add(k)
         body = rb"\s+".join(re.escape(p.encode("utf-8")) for p in parts)
         use_bounds = len(parts) == 1 and len(collapsed) < 12
-        pb = rb"(?<![A-Za-z0-9_])" if (use_bounds and collapsed[0].isascii() and collapsed[0].isalnum()) else b""
-        sb = rb"(?![A-Za-z0-9_])" if (use_bounds and collapsed[-1].isascii() and collapsed[-1].isalnum()) else b""
+        if use_bounds and collapsed[0].isascii() and collapsed[0].isdigit():
+            pb = rb"(?<![A-Za-z0-9_+-])"
+        elif use_bounds and collapsed[0].isascii() and collapsed[0].isalnum():
+            pb = rb"(?<![A-Za-z0-9_])"
+        elif use_bounds and collapsed[0] in "$€£¥₹":
+            pb = rb"(?<![+-])"
+        else:
+            pb = b""
+        sb = rb"(?![A-Za-z0-9_])(?!\+\+|#)" if (use_bounds and collapsed[-1].isascii() and collapsed[-1].isalnum()) else b""
         patterns.append(re.compile(rb"(?i)" + pb + body + sb))
 
     for c in canaries:
@@ -785,9 +792,15 @@ def upgrade_legacy_session_seq_refs(
                 and "|hmac:" not in eff_loc
                 and not is_trivial_scalar_value(turn_content)
             ):
+                from brill_brain.sessions.store import _turn_trim_hash16
+
                 th = make_tombstone_content_hash_in_tx(lcon_rw, turn_content)
                 if th.startswith("hmac:"):
                     eff_loc = f"{eff_loc}|{th}"
+                if "|pt:" not in eff_loc:
+                    pt16_u = _turn_trim_hash16(turn_content, read_vault_hmac_key(lcon_rw))
+                    if pt16_u:
+                        eff_loc = f"{eff_loc}|pt:{pt16_u}"
             cur = lcon_rw.execute(
                 "UPDATE sources SET location = ? WHERE id = ? AND location = ?",
                 (eff_loc, src_id, raw_loc),
@@ -827,17 +840,21 @@ def _upsert_session_turn_tombstone_in_tx(
     add_erased_seqs: list[int] | tuple[int, ...] | set[int] | frozenset[int] = (),
     positional_key: bool = False,
     primary_ts_h12: str = "",
+    add_trim_hashes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
+    orig_legacy_h8: str = "",
     reason_code: str,
     actor: str,
     now: str,
     insert_if_missing: bool = True,
 ) -> None:
-    """Upsert ONE canonical content_tombstones row per (space, sid, orig_mk), merging hashes, |akh:, |sib:, |seq:, |pos, |ts:, and |th: in place."""
+    """Upsert ONE canonical content_tombstones row per (space, sid, orig_mk), merging hashes, |akh:, |sib:, |seq:, |pos, |ts:, |pt:, |ok:, and |th: in place."""
     from brill_brain.sessions.store import (
         _parse_key_spec_erased_seqs as _parse_sess_erased_seqs,
         _parse_key_spec_meta as _parse_sess_meta,
+        _parse_key_spec_orig_legacy_h8 as _parse_sess_orig_legacy_h8,
         _parse_key_spec_positional as _parse_sess_positional,
         _parse_key_spec_title_hashes as _parse_sess_title_hashes,
+        _parse_key_spec_trim_hashes as _parse_sess_trim_hashes,
         _parse_key_spec_ts_h12 as _parse_sess_ts_h12,
         _split_tomb_hashes as _split_sess_hashes,
         format_turn_tombstone_target_id,
@@ -869,6 +886,8 @@ def _upsert_session_turn_tombstone_in_tx(
     }
     merged_positional: bool = bool(positional_key)
     merged_ts_h12: str = str(primary_ts_h12 or "").strip()
+    merged_trim_hashes: set[str] = {str(x).strip() for x in add_trim_hashes if str(x).strip()}
+    merged_orig_legacy_h8: str = str(orig_legacy_h8 or "").strip()
 
     for er in ex_rows:
         etid = str(er["target_id"] or "")
@@ -887,6 +906,10 @@ def _upsert_session_turn_tombstone_in_tx(
             ets = _parse_sess_ts_h12(ekey_part)
             if ets and not merged_ts_h12:
                 merged_ts_h12 = ets
+            merged_trim_hashes.update(_parse_sess_trim_hashes(ekey_part))
+            eok = _parse_sess_orig_legacy_h8(ekey_part)
+            if eok and not merged_orig_legacy_h8:
+                merged_orig_legacy_h8 = eok
         for h_item in _split_sess_hashes(str(er["content_sha256"] or "")):
             if h_item not in merged_hashes:
                 merged_hashes.append(h_item)
@@ -907,6 +930,8 @@ def _upsert_session_turn_tombstone_in_tx(
         erased_seqs=merged_erased_seqs,
         positional_key=merged_positional,
         primary_ts_h12=merged_ts_h12,
+        trim_hashes=merged_trim_hashes,
+        orig_legacy_h8=merged_orig_legacy_h8,
     )
     new_ch = ",".join(merged_hashes)
 
@@ -989,7 +1014,9 @@ def _mirror_linked_turn_tombstones_in_tx(
     """Persist durable partial-turn tombstones (including precomputed keyed turn content HMAC & |sib: tags) inside the ledger forget tx."""
     from brill_brain.sessions.store import (
         _parse_key_spec_meta as _parse_sess_meta,
+        _parse_key_spec_orig_legacy_h8 as _parse_sess_orig_legacy_h8,
         _parse_key_spec_positional as _parse_sess_positional,
+        _parse_key_spec_trim_hashes as _parse_sess_trim_hashes,
         _parse_key_spec_ts_h12 as _parse_sess_ts_h12,
     )
 
@@ -1013,6 +1040,8 @@ def _mirror_linked_turn_tombstones_in_tx(
             add_from_h8s=froms,
             positional_key=_parse_sess_positional(key_part),
             primary_ts_h12=_parse_sess_ts_h12(key_part),
+            add_trim_hashes=_parse_sess_trim_hashes(key_part),
+            orig_legacy_h8=_parse_sess_orig_legacy_h8(key_part),
             reason_code=reason_code,
             actor=actor,
             now=now,
@@ -1147,6 +1176,8 @@ def _finalize_forget_everywhere(
         scrubbed_title_updates: list[tuple[str, str, str]] = []
         scrubbed_seq_updates: list[tuple[str, str, int]] = []
         scrubbed_pos_updates: list[tuple[str, str]] = []
+        scrubbed_trim_updates: list[tuple[str, str, str]] = []
+        scrubbed_ok_updates: list[tuple[str, str, str]] = []
         extra_scrubbed_all: list[str] = []
         extra_scrubbed_matching: list[str] = []
         retry_hints_to_save: dict[str, list[list[object]]] = {}
@@ -1172,6 +1203,8 @@ def _finalize_forget_everywhere(
                 scrubbed_title_updates.extend(sres.get("scrubbed_title_updates") or ())
                 scrubbed_seq_updates.extend(sres.get("scrubbed_seq_updates") or ())
                 scrubbed_pos_updates.extend(sres.get("scrubbed_pos_updates") or ())
+                scrubbed_trim_updates.extend(sres.get("scrubbed_trim_updates") or ())
+                scrubbed_ok_updates.extend(sres.get("scrubbed_ok_updates") or ())
                 unlinked_session_matches = list(sres.get("unlinked_session_matches") or [])
                 extra_scrubbed_all = list(sres.get("scrubbed_texts") or [])
                 remaining_messages = int(sres.get("remaining_messages", 0))
@@ -1264,6 +1297,8 @@ def _finalize_forget_everywhere(
                         scrubbed_title_updates.extend(pres.get("scrubbed_title_updates") or ())
                         scrubbed_seq_updates.extend(pres.get("scrubbed_seq_updates") or ())
                         scrubbed_pos_updates.extend(pres.get("scrubbed_pos_updates") or ())
+                        scrubbed_trim_updates.extend(pres.get("scrubbed_trim_updates") or ())
+                        scrubbed_ok_updates.extend(pres.get("scrubbed_ok_updates") or ())
                         extra_scrubbed_all.extend(pres.get("scrubbed_texts") or ())
                         extra_scrubbed_matching.extend(pres.get("scrubbed_texts") or ())
                         remaining_messages = int(pres.get("remaining_messages", 0))
@@ -1341,6 +1376,8 @@ def _finalize_forget_everywhere(
                         scrubbed_title_updates.extend(pres.get("scrubbed_title_updates") or ())
                         scrubbed_seq_updates.extend(pres.get("scrubbed_seq_updates") or ())
                         scrubbed_pos_updates.extend(pres.get("scrubbed_pos_updates") or ())
+                        scrubbed_trim_updates.extend(pres.get("scrubbed_trim_updates") or ())
+                        scrubbed_ok_updates.extend(pres.get("scrubbed_ok_updates") or ())
                         p_unlinked = list(pres.get("unlinked_session_matches") or ())
                         unlinked_session_matches.extend(p_unlinked)
                         extra_scrubbed_all.extend(pres.get("scrubbed_texts") or ())
@@ -1400,6 +1437,8 @@ def _finalize_forget_everywhere(
                 scrubbed_title_updates.extend(sres.get("scrubbed_title_updates") or ())
                 scrubbed_seq_updates.extend(sres.get("scrubbed_seq_updates") or ())
                 scrubbed_pos_updates.extend(sres.get("scrubbed_pos_updates") or ())
+                scrubbed_trim_updates.extend(sres.get("scrubbed_trim_updates") or ())
+                scrubbed_ok_updates.extend(sres.get("scrubbed_ok_updates") or ())
                 scrubbed_turn_set = set(scrubbed_turn_ids)
                 purged_sids_set = set(purged_sids)
                 title_scrubbed_sids_set = set(sres.get("title_scrubbed_session_ids") or ())
@@ -1518,6 +1557,8 @@ def _finalize_forget_everywhere(
                 or scrubbed_title_updates
                 or scrubbed_seq_updates
                 or scrubbed_pos_updates
+                or scrubbed_trim_updates
+                or scrubbed_ok_updates
                 or recon_mirror_updates
                 or recon_th_mirror
                 or matching_phrase_vals
@@ -1596,6 +1637,32 @@ def _finalize_forget_everywhere(
                         orig_mk=pos_tk,
                         h12=None,
                         positional_key=True,
+                        reason_code=reason_code,
+                        actor=actor,
+                        now=now,
+                        insert_if_missing=False,
+                    )
+                for pt_sid, pt_tk, pt_val in dict.fromkeys(scrubbed_trim_updates):
+                    _upsert_session_turn_tombstone_in_tx(
+                        rcon,
+                        space=space,
+                        sid=pt_sid,
+                        orig_mk=pt_tk,
+                        h12=None,
+                        add_trim_hashes=[pt_val],
+                        reason_code=reason_code,
+                        actor=actor,
+                        now=now,
+                        insert_if_missing=False,
+                    )
+                for ok_sid, ok_tk, ok_val in dict.fromkeys(scrubbed_ok_updates):
+                    _upsert_session_turn_tombstone_in_tx(
+                        rcon,
+                        space=space,
+                        sid=ok_sid,
+                        orig_mk=ok_tk,
+                        h12=None,
+                        orig_legacy_h8=ok_val,
                         reason_code=reason_code,
                         actor=actor,
                         now=now,
@@ -2322,9 +2389,15 @@ def remember(
 
             eff_loc_fact = eff_source_location
             if linked_turn_content and "#key:" in eff_loc_fact and "|hmac:" not in eff_loc_fact and not is_trivial_scalar_value(linked_turn_content):
+                from brill_brain.sessions.store import _turn_trim_hash16
+
                 th_f = make_tombstone_content_hash_in_tx(con, linked_turn_content)
                 if th_f.startswith("hmac:"):
                     eff_loc_fact = f"{eff_loc_fact}|{th_f}"
+                if "|pt:" not in eff_loc_fact:
+                    pt16_f = _turn_trim_hash16(linked_turn_content, read_vault_hmac_key(con))
+                    if pt16_f:
+                        eff_loc_fact = f"{eff_loc_fact}|pt:{pt16_f}"
             src_id = _unique_source_id()
             _insert_source(
                 con,
@@ -2641,9 +2714,15 @@ def remember(
 
         eff_loc_rec = eff_source_location
         if linked_turn_content and "#key:" in eff_loc_rec and "|hmac:" not in eff_loc_rec and not is_trivial_scalar_value(linked_turn_content):
+            from brill_brain.sessions.store import _turn_trim_hash16
+
             th_r = make_tombstone_content_hash_in_tx(con, linked_turn_content)
             if th_r.startswith("hmac:"):
                 eff_loc_rec = f"{eff_loc_rec}|{th_r}"
+            if "|pt:" not in eff_loc_rec:
+                pt16_r = _turn_trim_hash16(linked_turn_content, read_vault_hmac_key(con))
+                if pt16_r:
+                    eff_loc_rec = f"{eff_loc_rec}|pt:{pt16_r}"
         rid = existing["id"] if (clean_rid and existing is not None) else (clean_rid or _opaque_record_id(kind))
         src_id = _unique_source_id()
         _insert_source(

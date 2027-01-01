@@ -276,8 +276,9 @@ def slot_bag_tombstone_hash(slot: str | None) -> str | None:
 
 _PHRASE_TOK_RE = re.compile(
     r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]"
+    r"|(?<![^\W_])(?:[a-z]{0,3}[$€£¥₹])?[+\-\u2212](?:[a-z]{0,3}[$€£¥₹])?\d+"
     r"|\d+"
-    r"|[^\W_\d\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]+",
+    r"|[^\W_\d\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]+(?:\+\+|#)?",
     re.UNICODE,
 )
 
