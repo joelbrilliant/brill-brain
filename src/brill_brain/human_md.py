@@ -3625,14 +3625,29 @@ def commit_edit_apply(
                         actor=clean_actor,
                         now=now,
                     )
-                if (purge_mode == "matching" or bool(forget_links)) and forget_canaries:
+                if purge_mode == "matching" and forget_canaries:
                     record_erased_phrase_tombstones_in_tx(
                         con,
                         space=forget_space,
                         values=_filter_erasure_canaries(forget_canaries),
                         now=now,
-                        include_plain_single_words=(purge_mode == "matching"),
+                        include_plain_single_words=True,
+                        session_fk="",
                     )
+                elif purge_mode == "linked" and forget_links and forget_canaries:
+                    seen_md_sids: set[str] = set()
+                    for ref_md in forget_links:
+                        sid_md = str(ref_md or "").strip().split("#", 1)[0].strip()
+                        if sid_md and ":" in sid_md and sid_md not in seen_md_sids:
+                            seen_md_sids.add(sid_md)
+                            record_erased_phrase_tombstones_in_tx(
+                                con,
+                                space=forget_space,
+                                values=_filter_erasure_canaries(forget_canaries),
+                                now=now,
+                                include_plain_single_words=True,
+                                session_fk=sid_md,
+                            )
                 if has_sessions_archive and (forget_links or purge_mode != "linked"):
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
@@ -3660,6 +3675,10 @@ def commit_edit_apply(
 
     erasure_proof: dict[str, Any] | None = None
     if had_forgets:
+        md_hint_keys = [
+            f"{item['space']}:{item['key'] if item['entity'] == 'fact' else item['id']}"
+            for item in plan.forgets
+        ] if purge_mode == "linked" else ()
         erasure_proof = _finalize_forget_everywhere(
             root,
             linked_refs=forget_links,
@@ -3672,6 +3691,7 @@ def commit_edit_apply(
             purge_sessions=purge_mode,
             current_pending_gen=pending_sess_gen,
             has_unverifiable_trivial=forget_any_trivial,
+            hint_keys=md_hint_keys,
         )
         overview_path = root / "OVERVIEW.md"
     else:

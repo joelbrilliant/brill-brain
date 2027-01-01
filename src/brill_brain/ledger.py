@@ -20,20 +20,25 @@ from urllib.parse import quote
 from brill_brain.config import FACT_KEY_RE, BrainConfig, load_config, sanitize_name
 from brill_brain.store import (
     add_pending_session_scrub_in_tx,
+    clear_unlinked_forget_hint,
     complete_pending_physical_scrub,
     compute_canary_hmacs_in_tx,
     connect_ro,
     connect_rw,
     db_path,
     get_or_create_vault_hmac_key,
+    get_unlinked_forget_hint,
     has_pending_physical_scrub,
     list_pending_session_scrubs,
     make_tombstone_content_hash_in_tx,
     mark_pending_physical_scrub_in_tx,
     read_vault_hmac_key,
     record_erased_phrase_tombstones_in_tx,
+    record_raw_phrase_hmacs_in_tx,
+    save_unlinked_forget_hint,
     tombstone_content_hashes_for_lookup,
     update_pending_session_scrub,
+    update_pending_session_scrub_hmacs_in_tx,
     utc_now,
 )
 from brill_brain.truth import (
@@ -351,7 +356,7 @@ def _hmac_pairs_to_map(pairs: list[object] | tuple[object, ...] | None) -> dict[
             try:
                 tc = int(pair[0])
                 hm = str(pair[1] or "")
-                if tc >= 1 and hm:
+                if tc != 0 and hm:
                     out.setdefault(tc, set()).add(hm)
             except (TypeError, ValueError):
                 continue
@@ -360,8 +365,22 @@ def _hmac_pairs_to_map(pairs: list[object] | tuple[object, ...] | None) -> dict[
 
 def _merge_hmac_maps(dst: dict[int, set[str]], src: dict[int, set[str]]) -> None:
     for tc, s in src.items():
-        if tc >= 1 and s:
+        if tc != 0 and s:
             dst.setdefault(tc, set()).update(s)
+
+
+def _linked_session_ids(refs: list[str] | tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for ref in refs:
+        clean = str(ref or "").strip()
+        if not clean:
+            continue
+        sid = clean.split("#", 1)[0].strip()
+        if sid and ":" in sid and sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
 
 
 def _scan_decoded_dbs_for_canaries(
@@ -394,10 +413,12 @@ def _scan_decoded_dbs_for_canaries(
             "SELECT value, quote FROM fact_overrides WHERE status != 'forgotten'",
             "SELECT title, body, next_step, owner FROM records WHERE status != 'forgotten'",
             "SELECT old_title, old_body, reason FROM record_history",
-            "SELECT author, title, content FROM sources WHERE redacted_at IS NULL",
+            "SELECT author, title, content, location FROM sources WHERE redacted_at IS NULL",
             "SELECT intent, receipt_json FROM write_log",
             "SELECT result_json FROM idempotency_keys",
             "SELECT title, body FROM search_fts",
+            "SELECT target_id FROM content_tombstones WHERE target_type = 'session'",
+            "SELECT target_id FROM redactions WHERE target_type = 'session'",
         ):
             try:
                 rows = lcon.execute(sql).fetchall()
@@ -501,7 +522,7 @@ def _scan_live_vault_files(
     return {
         "files_scanned": files_scanned,
         "bytes_scanned": bytes_scanned,
-        "canaries_checked": max(len(canaries), hmac_count),
+        "canaries_checked": len(canaries),
         "residual_hits": residual_hits + decoded_hits,
         "decoded_residual_hits": decoded_hits,
         "residual_files": all_residual_files,
@@ -552,6 +573,9 @@ def _finalize_forget_everywhere(
     session_scrub_override: dict | None = None,
     current_pending_gen: str | None = None,
     has_unverifiable_trivial: bool = False,
+    hint_keys: list[str] | tuple[str, ...] = (),
+    followup_target_hmacs: dict[int, set[str]] | None = None,
+    clear_hint_keys: list[str] | tuple[str, ...] = (),
 ) -> dict:
     """Scrub linked/matching sessions, invalidate caches, refresh OVERVIEW.md, and verify zero residual data."""
     root = Path(instance_dir).expanduser().resolve()
@@ -657,6 +681,10 @@ def _finalize_forget_everywhere(
         purged_sids: list[str] = []
         forgotten_turns: list[tuple[str, str, str]] = []
         extra_scrubbed: list[str] = []
+        extra_scrubbed_by_sess: list[tuple[str, str]] = []
+        drained_linked_hmac_entries: list[tuple[list[str], list[list[object]]]] = []
+        if followup_target_hmacs:
+            _merge_hmac_maps(verify_canary_hmacs, followup_target_hmacs)
         try:
             if mode == "all":
                 sres = scrub_sessions_for_forget(
@@ -675,6 +703,7 @@ def _finalize_forget_everywhere(
                 forgotten_turns = list(sres.get("forgotten_turn_records") or [])
                 unlinked_session_matches = list(sres.get("unlinked_session_matches") or [])
                 extra_scrubbed = list(sres.get("scrubbed_texts") or [])
+                extra_scrubbed_by_sess = list(sres.get("scrubbed_texts_by_session") or [])
                 remaining_messages = int(sres.get("remaining_messages", 0))
             else:
                 scrubbed_sids_set: set[str] = set()
@@ -706,6 +735,8 @@ def _finalize_forget_everywhere(
                                 scrubbed_sids_set.add(pe_tsid)
                                 turns_scrubbed += int(f_res_p.get("turns_scrubbed", 0))
                                 purged_sids.append(pe_tsid)
+                            if f_res_p.get("scrubbed_texts"):
+                                pe_canaries_live = list(dict.fromkeys([*pe_canaries_live, *(f_res_p.get("scrubbed_texts") or ())]))
                             if pe_canaries_live:
                                 extra_scrubbed.extend(pe_canaries_live)
                         if pe_hmacs or pe_canaries_live or pe_refs:
@@ -724,6 +755,7 @@ def _finalize_forget_everywhere(
                             purged_sids.extend(pres.get("purged_session_ids") or ())
                             forgotten_turns.extend(pres.get("forgotten_turn_records") or ())
                             extra_scrubbed.extend(pres.get("scrubbed_texts") or ())
+                            extra_scrubbed_by_sess.extend(pres.get("scrubbed_texts_by_session") or ())
                             remaining_messages = int(pres.get("remaining_messages", 0))
                             _merge_hmac_maps(verify_canary_hmacs, pe_hmacs)
                             if pe_gen:
@@ -746,6 +778,8 @@ def _finalize_forget_everywhere(
                             scrubbed_sids_set.add(pe_tsid)
                             turns_scrubbed += int(f_res_l.get("turns_scrubbed", 0))
                             purged_sids.append(pe_tsid)
+                        if f_res_l.get("scrubbed_texts"):
+                            extra_scrubbed.extend(f_res_l.get("scrubbed_texts") or ())
                     elif pe_refs:
                         pres = scrub_sessions_for_forget(
                             root,
@@ -763,7 +797,10 @@ def _finalize_forget_everywhere(
                         forgotten_turns.extend(pres.get("forgotten_turn_records") or ())
                         unlinked_session_matches.extend(pres.get("unlinked_session_matches") or ())
                         extra_scrubbed.extend(pres.get("scrubbed_texts") or ())
+                        extra_scrubbed_by_sess.extend(pres.get("scrubbed_texts_by_session") or ())
                         remaining_messages = int(pres.get("remaining_messages", 0))
+                        if pe.get("canary_hmacs"):
+                            drained_linked_hmac_entries.append((_linked_session_ids(pe_refs), list(pe.get("canary_hmacs") or ())))
                     _merge_hmac_maps(verify_canary_hmacs, pe_hmacs)
                     if pe_gen:
                         prior_clearable_gens.add(pe_gen)
@@ -774,6 +811,7 @@ def _finalize_forget_everywhere(
                     canary_values=canaries,
                     purge_mode=mode,
                     hmac_key=vault_hmac_key,
+                    target_hmacs=followup_target_hmacs if followup_target_hmacs else None,
                 )
                 sessions_scrub_ok = bool(sessions_scrub_ok and sres.get("physical_scrub_complete", True))
                 turns_scrubbed += int(sres.get("turns_scrubbed", 0))
@@ -785,6 +823,7 @@ def _finalize_forget_everywhere(
                 forgotten_turns.extend(sres.get("forgotten_turn_records") or ())
                 unlinked_session_matches = list(dict.fromkeys([*unlinked_session_matches, *(sres.get("unlinked_session_matches") or ())]))
                 extra_scrubbed.extend(sres.get("scrubbed_texts") or ())
+                extra_scrubbed_by_sess.extend(sres.get("scrubbed_texts_by_session") or ())
                 remaining_messages = int(sres.get("remaining_messages", 0))
 
             if extra_scrubbed:
@@ -796,8 +835,7 @@ def _finalize_forget_everywhere(
         # (protects ledger-only backup restore when an unrelated import purged a locked turn before retry!).
         backfill_turn_hashes: list[tuple[str, str, str]] = []
         try:
-            from brill_brain.sessions.store import _connect_ro as _connect_sess_ro
-            from urllib.parse import unquote as _unquote
+            from brill_brain.sessions.store import _connect_ro as _connect_sess_ro, _parse_key_spec as _parse_sess_key_spec
 
             scon_bf = _connect_sess_ro(root)
             if scon_bf is not None:
@@ -814,11 +852,16 @@ def _finalize_forget_everywhere(
                         if "#key:" not in tid_e:
                             continue
                         sid_e, enc_k = tid_e.split("#key:", 1)
-                        dec_k = _unquote(enc_k)
+                        dec_k, h12_e = _parse_sess_key_spec(enc_k)
                         fm_r = scon_bf.execute(
                             "SELECT content_sha256 FROM forgotten_messages WHERE session_fk = ? AND msg_key = ? AND content_sha256 != ''",
                             (sid_e, dec_k),
                         ).fetchone()
+                        if fm_r is None and h12_e:
+                            fm_r = scon_bf.execute(
+                                "SELECT content_sha256 FROM forgotten_messages WHERE session_fk = ? AND (msg_key = ? OR msg_key LIKE ?) AND content_sha256 != ''",
+                                (sid_e, f"{dec_k}~{h12_e}", f"{dec_k}~{h12_e}~%"),
+                            ).fetchone()
                         if fm_r and fm_r["content_sha256"]:
                             backfill_turn_hashes.append((str(fm_r["content_sha256"]), str(etr["space"]), tid_e))
                 finally:
@@ -830,7 +873,11 @@ def _finalize_forget_everywhere(
         # and update pending_session_scrub state durably.
         rcon = connect_rw(root)
         try:
-            if purged_sids or forgotten_turns or extra_scrubbed or backfill_turn_hashes or (mode == "matching" and canaries):
+            has_phrase_writes = bool(
+                (mode == "matching" and (canaries or extra_scrubbed))
+                or (mode == "linked" and (extra_scrubbed_by_sess or drained_linked_hmac_entries))
+            )
+            if purged_sids or forgotten_turns or backfill_turn_hashes or has_phrase_writes:
                 rcon.execute("BEGIN IMMEDIATE")
                 for bf_hash, bf_sp, bf_tid in backfill_turn_hashes:
                     rcon.execute(
@@ -859,9 +906,10 @@ def _finalize_forget_everywhere(
                             """
                             UPDATE content_tombstones
                             SET content_sha256 = ?
-                            WHERE space = ? AND target_type = 'session' AND target_id = ? AND content_sha256 = ''
+                            WHERE space = ? AND target_type = 'session'
+                              AND (target_id = ? OR target_id LIKE ?) AND content_sha256 = ''
                             """,
-                            (tchash, space, tid_full),
+                            (tchash, space, tid_full, f"{tid_full}@%"),
                         )
                     rcon.execute(
                         """
@@ -876,22 +924,49 @@ def _finalize_forget_everywhere(
                         """,
                         (space, tid_full, tchash, reason_code, actor, now, space, tid_full),
                     )
-                if extra_scrubbed and (mode == "matching" or bool(linked_refs) or bool(forgotten_turns)):
-                    record_erased_phrase_tombstones_in_tx(
-                        rcon,
-                        space=space,
-                        values=extra_scrubbed,
-                        now=now,
-                        include_plain_single_words=(mode == "matching"),
-                    )
-                if mode == "matching" and canaries:
-                    record_erased_phrase_tombstones_in_tx(
-                        rcon,
-                        space=space,
-                        values=canaries,
-                        now=now,
-                        include_plain_single_words=True,
-                    )
+                if mode == "matching":
+                    if extra_scrubbed:
+                        record_erased_phrase_tombstones_in_tx(
+                            rcon,
+                            space=space,
+                            values=extra_scrubbed,
+                            now=now,
+                            include_plain_single_words=True,
+                            session_fk="",
+                        )
+                    if canaries:
+                        record_erased_phrase_tombstones_in_tx(
+                            rcon,
+                            space=space,
+                            values=canaries,
+                            now=now,
+                            include_plain_single_words=True,
+                            session_fk="",
+                        )
+                elif mode == "linked":
+                    # Scope phrase tombstones strictly to each scrubbed linked session (never vault-wide!).
+                    by_sid: dict[str, list[str]] = {}
+                    for tsid_s, txt_s in extra_scrubbed_by_sess:
+                        if tsid_s and txt_s:
+                            by_sid.setdefault(tsid_s, []).append(txt_s)
+                    for tsid_s, txts_s in by_sid.items():
+                        record_erased_phrase_tombstones_in_tx(
+                            rcon,
+                            space=space,
+                            values=txts_s,
+                            now=now,
+                            include_plain_single_words=True,
+                            session_fk=tsid_s,
+                        )
+                    for l_sids, l_hmacs in drained_linked_hmac_entries:
+                        for lsid in l_sids:
+                            record_raw_phrase_hmacs_in_tx(
+                                rcon,
+                                space=space,
+                                hmac_pairs=l_hmacs,
+                                now=now,
+                                session_fk=lsid,
+                            )
                 rcon.commit()
                 try:
                     rcon.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -919,6 +994,17 @@ def _finalize_forget_everywhere(
                         )
                     else:
                         pending_entries_after = list_pending_session_scrubs(rcon)
+                if mode == "linked" and unlinked_session_matches and hint_keys and canaries:
+                    rcon.execute("BEGIN IMMEDIATE")
+                    hint_hmacs = compute_canary_hmacs_in_tx(rcon, canaries)
+                    rcon.commit()
+                    for hk in dict.fromkeys(hint_keys):
+                        if hk:
+                            save_unlinked_forget_hint(rcon, hint_key=str(hk), canary_hmacs=hint_hmacs)
+                if clear_hint_keys:
+                    for hk in dict.fromkeys(clear_hint_keys):
+                        if hk:
+                            clear_unlinked_forget_hint(rcon, str(hk))
             else:
                 lost_gens = set(prior_lost_gens)
                 if lost_gens:
@@ -3625,10 +3711,12 @@ def forget(
         sess_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
 
         sid = target.split("#", 1)[0].strip()
+        canaries_collection_failed = False
         try:
             sess_canaries = collect_session_canaries(instance_dir, sid)
         except sqlite3.OperationalError:
             sess_canaries = []
+            canaries_collection_failed = True
 
         cascaded_ledger_ids: list[str] = []
         cascaded_canaries: list[str] = []
@@ -3940,8 +4028,39 @@ def forget(
             "physical_scrub_complete": False,
             "target_session_id": sid,
         }
+        sess_unverifiable = False
         try:
+            if canaries_collection_failed or (eff_sess_purge == "matching" and not sess_canaries):
+                # Re-collect canaries while sid is intact (never swallow OperationalError here, so a
+                # still-locked archive leaves sid intact and pending_session_scrub queued for retry!).
+                fresh_c = collect_session_canaries(instance_dir, sid)
+                if fresh_c:
+                    sess_canaries = list(dict.fromkeys([*sess_canaries, *fresh_c]))
+                    if cfg.scope in ("personal", "work"):
+                        ucon = connect_rw(instance_dir)
+                        try:
+                            ucon.execute("BEGIN IMMEDIATE")
+                            if sess_pending_gen:
+                                update_pending_session_scrub_hmacs_in_tx(
+                                    ucon,
+                                    gen=sess_pending_gen,
+                                    canary_hmacs=compute_canary_hmacs_in_tx(ucon, _filter_erasure_canaries(sess_canaries)),
+                                )
+                            if eff_sess_purge == "matching":
+                                record_erased_phrase_tombstones_in_tx(
+                                    ucon,
+                                    space=sess_space,
+                                    values=sess_canaries,
+                                    now=now,
+                                    include_plain_single_words=True,
+                                    session_fk="",
+                                )
+                            ucon.commit()
+                        finally:
+                            ucon.close()
             fres = forget_session(instance_dir, sid)
+            if fres.get("scrubbed_texts"):
+                sess_canaries = list(dict.fromkeys([*sess_canaries, *(fres.get("scrubbed_texts") or ())]))
             phys_ok = bool(fres.get("physical_scrub_complete", False))
             sess_override = {
                 "sessions_scrubbed": int(fres.get("sessions_scrubbed", 1 if phys_ok else 0)),
@@ -3969,6 +4088,8 @@ def forget(
                     hcon.close()
                 if prior_sid_hmacs:
                     sess_override["verify_canary_hmacs"] = prior_sid_hmacs
+                if eff_sess_purge == "matching" and canaries_collection_failed and not sess_canaries and not prior_sid_hmacs and int(fres.get("sessions_scrubbed", 0)) == 0:
+                    sess_unverifiable = True
                 if sess_canaries or cascaded_canaries or prior_sid_hmacs or eff_sess_purge == "all":
                     mres = scrub_sessions_for_forget(
                         instance_dir,
@@ -4109,6 +4230,7 @@ def forget(
             purge_sessions=eff_sess_purge,
             session_scrub_override=sess_override,
             current_pending_gen=sess_pending_gen,
+            has_unverifiable_trivial=sess_unverifiable,
         )
         out["erasure_proof"] = proof_s
         out["physical_scrub_complete"] = bool(
@@ -4142,7 +4264,11 @@ def forget(
         if fact is not None:
             fspace = str(fact["space"])
             out_space = fspace
-            fact_val_trivial = is_trivial_scalar_value(str(fact["value"] or ""))
+            fact_was_forgotten = str(fact["status"] or "") == "forgotten"
+            fact_val_trivial = (not fact_was_forgotten) and is_trivial_scalar_value(str(fact["value"] or ""))
+            followup_hmacs_f: dict[int, set[str]] | None = None
+            clear_hints_f: list[str] = []
+            hint_key_f = f"{fspace}:{target}"
             version = _redact_fact_in_tx(
                 con,
                 fact,
@@ -4163,21 +4289,47 @@ def forget(
                         actor=agent,
                         now=now,
                     )
-                if (purge_mode == "matching" or bool(linked_refs)) and raw_canaries:
+                filt_canaries_f = _filter_erasure_canaries(raw_canaries)
+                if purge_mode == "matching" and filt_canaries_f:
                     record_erased_phrase_tombstones_in_tx(
                         con,
                         space=fspace,
-                        values=_filter_erasure_canaries(raw_canaries),
+                        values=filt_canaries_f,
                         now=now,
-                        include_plain_single_words=(purge_mode == "matching"),
+                        include_plain_single_words=True,
+                        session_fk="",
                     )
-                if has_sessions_archive and (linked_refs or purge_mode != "linked"):
+                elif purge_mode == "linked" and linked_refs and filt_canaries_f:
+                    for lsid in _linked_session_ids(linked_refs):
+                        record_erased_phrase_tombstones_in_tx(
+                            con,
+                            space=fspace,
+                            values=filt_canaries_f,
+                            now=now,
+                            include_plain_single_words=True,
+                            session_fk=lsid,
+                        )
+                if fact_was_forgotten and purge_mode == "matching" and not filt_canaries_f:
+                    hint_pairs_f = get_unlinked_forget_hint(con, hint_key_f)
+                    if hint_pairs_f:
+                        followup_hmacs_f = _hmac_pairs_to_map(hint_pairs_f)
+                        clear_hints_f.append(hint_key_f)
+                        record_raw_phrase_hmacs_in_tx(con, space=fspace, hmac_pairs=hint_pairs_f, now=now, session_fk="")
+                        if has_sessions_archive:
+                            pending_sess_gen = add_pending_session_scrub_in_tx(
+                                con,
+                                linked_refs=[],
+                                purge_mode="matching",
+                                needs_substring_scan=True,
+                                canary_hmacs=hint_pairs_f,
+                            )
+                elif has_sessions_archive and (linked_refs or purge_mode != "linked"):
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
                         linked_refs=linked_refs,
                         purge_mode=purge_mode,
-                        needs_substring_scan=(purge_mode == "matching" and bool(_filter_erasure_canaries(raw_canaries))),
-                        canary_hmacs=compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(raw_canaries)),
+                        needs_substring_scan=(purge_mode == "matching" and bool(filt_canaries_f)),
+                        canary_hmacs=compute_canary_hmacs_in_tx(con, filt_canaries_f),
                     )
             scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending fact physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
@@ -4214,6 +4366,9 @@ def forget(
                 purge_sessions=purge_mode,
                 current_pending_gen=pending_sess_gen,
                 has_unverifiable_trivial=fact_val_trivial,
+                hint_keys=[hint_key_f] if (purge_mode == "linked" and not fact_was_forgotten) else (),
+                followup_target_hmacs=followup_hmacs_f,
+                clear_hint_keys=clear_hints_f,
             )
             out["erasure_proof"] = proof
             out["physical_scrub_complete"] = bool(
@@ -4226,7 +4381,11 @@ def forget(
         if rec is not None:
             rspace = str(rec["space"])
             out_space = rspace
-            rec_val_trivial = is_trivial_scalar_value(str(rec["body"] or ""))
+            rec_was_forgotten = str(rec["status"] or "") == "forgotten"
+            rec_val_trivial = (not rec_was_forgotten) and is_trivial_scalar_value(str(rec["body"] or ""))
+            followup_hmacs_r: dict[int, set[str]] | None = None
+            clear_hints_r: list[str] = []
+            hint_key_r = f"{rspace}:{target}"
             version = _redact_record_in_tx(
                 con,
                 rec,
@@ -4247,21 +4406,47 @@ def forget(
                         actor=agent,
                         now=now,
                     )
-                if (purge_mode == "matching" or bool(linked_refs)) and raw_canaries:
+                filt_canaries_r = _filter_erasure_canaries(raw_canaries)
+                if purge_mode == "matching" and filt_canaries_r:
                     record_erased_phrase_tombstones_in_tx(
                         con,
                         space=rspace,
-                        values=_filter_erasure_canaries(raw_canaries),
+                        values=filt_canaries_r,
                         now=now,
-                        include_plain_single_words=(purge_mode == "matching"),
+                        include_plain_single_words=True,
+                        session_fk="",
                     )
-                if has_sessions_archive and (linked_refs or purge_mode != "linked"):
+                elif purge_mode == "linked" and linked_refs and filt_canaries_r:
+                    for lsid in _linked_session_ids(linked_refs):
+                        record_erased_phrase_tombstones_in_tx(
+                            con,
+                            space=rspace,
+                            values=filt_canaries_r,
+                            now=now,
+                            include_plain_single_words=True,
+                            session_fk=lsid,
+                        )
+                if rec_was_forgotten and purge_mode == "matching" and not filt_canaries_r:
+                    hint_pairs_r = get_unlinked_forget_hint(con, hint_key_r)
+                    if hint_pairs_r:
+                        followup_hmacs_r = _hmac_pairs_to_map(hint_pairs_r)
+                        clear_hints_r.append(hint_key_r)
+                        record_raw_phrase_hmacs_in_tx(con, space=rspace, hmac_pairs=hint_pairs_r, now=now, session_fk="")
+                        if has_sessions_archive:
+                            pending_sess_gen = add_pending_session_scrub_in_tx(
+                                con,
+                                linked_refs=[],
+                                purge_mode="matching",
+                                needs_substring_scan=True,
+                                canary_hmacs=hint_pairs_r,
+                            )
+                elif has_sessions_archive and (linked_refs or purge_mode != "linked"):
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
                         linked_refs=linked_refs,
                         purge_mode=purge_mode,
-                        needs_substring_scan=(purge_mode == "matching" and bool(_filter_erasure_canaries(raw_canaries))),
-                        canary_hmacs=compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(raw_canaries)),
+                        needs_substring_scan=(purge_mode == "matching" and bool(filt_canaries_r)),
+                        canary_hmacs=compute_canary_hmacs_in_tx(con, filt_canaries_r),
                     )
             scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending record physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
@@ -4306,6 +4491,9 @@ def forget(
                 purge_sessions=purge_mode,
                 current_pending_gen=pending_sess_gen,
                 has_unverifiable_trivial=rec_val_trivial,
+                hint_keys=[hint_key_r] if (purge_mode == "linked" and not rec_was_forgotten) else (),
+                followup_target_hmacs=followup_hmacs_r,
+                clear_hint_keys=clear_hints_r,
             )
             out["erasure_proof"] = proof
             out["physical_scrub_complete"] = bool(
@@ -4653,6 +4841,19 @@ def forget_scoped(
 
         if not removed_ids:
             existing_pending_sess = list_pending_session_scrubs(con) if cfg.scope in ("personal", "work") else []
+            followup_hint_keys: list[str] = []
+            followup_hint_pairs: list[list[object]] = []
+            if eff_purge == "matching" and cfg.scope in ("personal", "work"):
+                cand_hks: list[str] = []
+                if clean_tid:
+                    cand_hks.append(f"{eff_space}:{clean_tid}")
+                if clean_topic:
+                    cand_hks.append(f"{eff_space}:topic:{clean_topic.lower()}")
+                for chk in cand_hks:
+                    hp = get_unlinked_forget_hint(con, chk)
+                    if hp:
+                        followup_hint_keys.append(chk)
+                        followup_hint_pairs.extend(hp)
             if eff_purge == "all" and cfg.scope in ("personal", "work") and (has_sessions_archive or existing_pending_sess):
                 pending_sess_gen = add_pending_session_scrub_in_tx(
                     con,
@@ -4692,6 +4893,50 @@ def forget_scoped(
                 if pending_detail is not None:
                     res_wipe["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
                 return res_wipe
+            if followup_hint_pairs:
+                record_raw_phrase_hmacs_in_tx(con, space=eff_space, hmac_pairs=followup_hint_pairs, now=now, session_fk="")
+                if has_sessions_archive:
+                    pending_sess_gen = add_pending_session_scrub_in_tx(
+                        con,
+                        linked_refs=[],
+                        purge_mode="matching",
+                        needs_substring_scan=True,
+                        canary_hmacs=followup_hint_pairs,
+                    )
+                con.commit()
+                _retry_pending_ledger_scrub(con)
+                pending_detail = has_pending_physical_scrub(con)
+                con.close()
+                con_closed = True
+                proof = _finalize_forget_everywhere(
+                    instance_dir,
+                    linked_refs=(),
+                    raw_canaries=(),
+                    ledger_scrub_ok=(pending_detail is None),
+                    reason_code=reason_code,
+                    actor=actor,
+                    now=now,
+                    space=eff_space,
+                    purge_sessions="matching",
+                    current_pending_gen=pending_sess_gen,
+                    followup_target_hmacs=_hmac_pairs_to_map(followup_hint_pairs),
+                    clear_hint_keys=followup_hint_keys,
+                )
+                scrubbed_s = list(proof.get("scrubbed_session_ids") or [])
+                res_fu: dict = {
+                    "status": "applied" if (scrubbed_s or int(proof.get("turns_scrubbed", 0)) > 0) else "no_match",
+                    "space": eff_space,
+                    "removed_ids": scrubbed_s,
+                    "physical_scrub_complete": bool(
+                        pending_detail is None
+                        and proof.get("sessions_scrub_complete", True)
+                        and int(proof.get("pending_session_scrubs", 0)) == 0
+                    ),
+                    "erasure_proof": proof,
+                }
+                if pending_detail is not None:
+                    res_fu["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
+                return res_fu
             if existing_pending_sess:
                 con.rollback()
                 _retry_pending_ledger_scrub(con)
@@ -4748,21 +4993,33 @@ def forget_scoped(
                     actor=actor,
                     now=now,
                 )
-            if (eff_purge == "matching" or bool(scoped_links)) and scoped_canaries:
+            filt_scoped_canaries = _filter_erasure_canaries(scoped_canaries)
+            if eff_purge == "matching" and filt_scoped_canaries:
                 record_erased_phrase_tombstones_in_tx(
                     con,
                     space=eff_space,
-                    values=_filter_erasure_canaries(scoped_canaries),
+                    values=filt_scoped_canaries,
                     now=now,
-                    include_plain_single_words=(eff_purge == "matching"),
+                    include_plain_single_words=True,
+                    session_fk="",
                 )
+            elif eff_purge == "linked" and scoped_links and filt_scoped_canaries:
+                for lsid in _linked_session_ids(scoped_links):
+                    record_erased_phrase_tombstones_in_tx(
+                        con,
+                        space=eff_space,
+                        values=filt_scoped_canaries,
+                        now=now,
+                        include_plain_single_words=True,
+                        session_fk=lsid,
+                    )
             if has_sessions_archive and (scoped_links or eff_purge != "linked"):
                 pending_sess_gen = add_pending_session_scrub_in_tx(
                     con,
                     linked_refs=scoped_links,
                     purge_mode=eff_purge,
-                    needs_substring_scan=(eff_purge == "matching" and bool(_filter_erasure_canaries(scoped_canaries))),
-                    canary_hmacs=compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(scoped_canaries)),
+                    needs_substring_scan=(eff_purge == "matching" and bool(filt_scoped_canaries)),
+                    canary_hmacs=compute_canary_hmacs_in_tx(con, filt_scoped_canaries),
                 )
         scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending scoped forget physical scrub")
         con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
@@ -4793,6 +5050,11 @@ def forget_scoped(
         out = _finish_ledger_forget_scrub(con, change_id=cid, base_receipt=receipt, out=out, expected_gen=scrub_gen)
         con.close()
         con_closed = True
+        scoped_hint_keys: list[str] = []
+        if eff_purge == "linked":
+            scoped_hint_keys = [f"{eff_space}:{rid}" for rid in removed_ids]
+            if clean_topic:
+                scoped_hint_keys.append(f"{eff_space}:topic:{clean_topic.lower()}")
         proof = _finalize_forget_everywhere(
             instance_dir,
             linked_refs=scoped_links,
@@ -4805,6 +5067,7 @@ def forget_scoped(
             purge_sessions=eff_purge,
             current_pending_gen=pending_sess_gen,
             has_unverifiable_trivial=scoped_any_trivial,
+            hint_keys=scoped_hint_keys,
         )
         out["erasure_proof"] = proof
         out["physical_scrub_complete"] = bool(

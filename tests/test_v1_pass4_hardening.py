@@ -317,7 +317,12 @@ def test_p0_5_p0_6_p0_7_alpha_digit_retry_msg_key_scan_restored_title_and_backfi
     _write_jsonl(tmp_path / "unr.jsonl", [{"session_id": "u", "started_at": "2026-09-02T10:00:00Z", "messages": [{"role": "user", "content": "Unrelated"}]}])
     import_sessions_jsonl(inst3, tmp_path / "unr.jsonl")
     r_bf = ledger.forget_scoped(inst3, space="personal", target_id="c.ind")
-    assert r_bf["erasure_proof"]["verified_zero_bytes"] is True
+    # Turn was already purged during the intervening import so retry had 0 plaintext canaries to byte-scan:
+    # honest not_checked + 0 pending + 0 residual hits, AND content_sha256 is backfilled for ledger-only restore!
+    assert r_bf["erasure_proof"]["pending_session_scrubs"] == 0
+    assert r_bf["erasure_proof"]["residual_hits"] == 0
+    assert r_bf["erasure_proof"]["erasure_status"] == "not_checked"
+    assert r_bf["erasure_proof"]["verified_zero_bytes"] is False
 
     # Delete sessions.sqlite3 (ledger-only restore) and reimport with CHANGED message ID!
     for suf in ("", "-wal", "-shm"):

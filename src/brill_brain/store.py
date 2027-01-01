@@ -115,13 +115,38 @@ def ensure_erased_phrase_tombstones_table(con: sqlite3.Connection) -> None:
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             space        TEXT NOT NULL DEFAULT 'general'
                          CHECK (space IN ('personal', 'work', 'general')),
+            session_fk   TEXT NOT NULL DEFAULT '',
             token_count  INTEGER NOT NULL CHECK (token_count >= 1),
             phrase_hmac  TEXT NOT NULL,
             forgotten_at TEXT NOT NULL,
-            UNIQUE (space, token_count, phrase_hmac)
+            UNIQUE (space, session_fk, token_count, phrase_hmac)
         )
         """
     )
+    cols = {str(r[1]) for r in con.execute("PRAGMA table_info(erased_phrase_tombstones)").fetchall()}
+    if "session_fk" not in cols:
+        con.execute(
+            """
+            CREATE TABLE erased_phrase_tombstones_v2 (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                space        TEXT NOT NULL DEFAULT 'general'
+                             CHECK (space IN ('personal', 'work', 'general')),
+                session_fk   TEXT NOT NULL DEFAULT '',
+                token_count  INTEGER NOT NULL CHECK (token_count >= 1),
+                phrase_hmac  TEXT NOT NULL,
+                forgotten_at TEXT NOT NULL,
+                UNIQUE (space, session_fk, token_count, phrase_hmac)
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT OR IGNORE INTO erased_phrase_tombstones_v2 (space, session_fk, token_count, phrase_hmac, forgotten_at)
+            SELECT space, '', token_count, phrase_hmac, forgotten_at FROM erased_phrase_tombstones
+            """
+        )
+        con.execute("DROP TABLE erased_phrase_tombstones")
+        con.execute("ALTER TABLE erased_phrase_tombstones_v2 RENAME TO erased_phrase_tombstones")
 
 
 def get_or_create_vault_hmac_key(con: sqlite3.Connection) -> bytes:
@@ -155,6 +180,11 @@ def read_vault_hmac_key(con: sqlite3.Connection) -> bytes | None:
 def compute_phrase_hmac(key_bytes: bytes, tokens: list[str] | tuple[str, ...]) -> str:
     joined = " ".join(tokens).encode("utf-8")
     return hmac.new(key_bytes, joined, hashlib.sha256).hexdigest()
+
+
+def compute_substr_hmac(key_bytes: bytes, text_cf: str) -> str:
+    """Compute a per-vault keyed HMAC for a >=12-char single-word substring (casefolded, zero plaintext)."""
+    return hmac.new(key_bytes, b"sub:" + text_cf.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def compute_content_hmac(key_bytes: bytes, text: str) -> str:
@@ -202,17 +232,18 @@ def record_erased_phrase_tombstones_in_tx(
     values: list[str] | tuple[str, ...],
     now: str,
     include_plain_single_words: bool = False,
+    session_fk: str = "",
 ) -> int:
     """Store keyed HMAC phrase tombstones for erased non-trivial values (blocks brute-force & sync resurrection).
 
-    By default, stores multi-word phrases (>= 2 tokens) and digit-bearing tokens (IDs, codes, phone numbers)
-    so forgetting a common single word like 'Python' or 'Brisbane' never blackholes unrelated chats unless
-    include_plain_single_words=True (explicit matching purge).
+    session_fk == "" applies vault-wide (explicit matching purge only); non-empty session_fk restricts
+    suppression to that single linked session so unrelated chats are never hidden or deleted.
     """
     from brill_brain.truth import is_trivial_scalar_value, phrase_tokens
 
     ensure_erased_phrase_tombstones_table(con)
     key_bytes = get_or_create_vault_hmac_key(con)
+    clean_sfk = str(session_fk or "").strip()
     inserted = 0
     for raw in values:
         s = str(raw or "").strip()
@@ -239,13 +270,126 @@ def record_erased_phrase_tombstones_in_tx(
             mac = compute_phrase_hmac(key_bytes, w)
             con.execute(
                 """
-                INSERT OR IGNORE INTO erased_phrase_tombstones (space, token_count, phrase_hmac, forgotten_at)
-                VALUES (?, ?, ?, ?)
+                INSERT OR IGNORE INTO erased_phrase_tombstones (space, session_fk, token_count, phrase_hmac, forgotten_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (space, len(w), mac, now),
+                (space, clean_sfk, len(w), mac, now),
             )
             inserted += 1
     return inserted
+
+
+def record_raw_phrase_hmacs_in_tx(
+    con: sqlite3.Connection,
+    *,
+    space: str,
+    hmac_pairs: list[list[object]] | tuple[list[object], ...],
+    now: str,
+    session_fk: str = "",
+) -> int:
+    """Persist pre-computed keyed phrase HMAC pairs (zero plaintext) into erased_phrase_tombstones."""
+    ensure_erased_phrase_tombstones_table(con)
+    clean_sfk = str(session_fk or "").strip()
+    inserted = 0
+    for pair in hmac_pairs:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        try:
+            tc = int(pair[0])
+            mac = str(pair[1] or "")
+        except (TypeError, ValueError):
+            continue
+        if tc >= 1 and mac:
+            con.execute(
+                """
+                INSERT OR IGNORE INTO erased_phrase_tombstones (space, session_fk, token_count, phrase_hmac, forgotten_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (space, clean_sfk, tc, mac, now),
+            )
+            inserted += 1
+    return inserted
+
+
+def save_unlinked_forget_hint(
+    con: sqlite3.Connection,
+    *,
+    hint_key: str,
+    canary_hmacs: list[list[object]] | tuple[list[object], ...],
+) -> None:
+    """Store keyed HMAC hint for a follow-up `matching` forget (never blocks reads, zero plaintext)."""
+    clean_pairs = [
+        [int(p[0]), str(p[1])]
+        for p in canary_hmacs
+        if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")
+    ]
+    if not hint_key or not clean_pairs:
+        return
+    con.execute("BEGIN IMMEDIATE")
+    ensure_maintenance_table(con)
+    hints: dict[str, list] = {}
+    row = con.execute("SELECT value FROM maintenance_state WHERE key = 'unlinked_forget_hints'").fetchone()
+    if row and row[0]:
+        try:
+            parsed = json.loads(str(row[0]))
+            if isinstance(parsed, dict):
+                hints = parsed
+        except ValueError:
+            pass
+    hints[str(hint_key)] = clean_pairs
+    con.execute(
+        "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('unlinked_forget_hints', ?, ?)",
+        (json.dumps(hints, sort_keys=True), utc_now()),
+    )
+    con.commit()
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass
+
+
+def get_unlinked_forget_hint(con: sqlite3.Connection, hint_key: str) -> list[list[object]]:
+    """Read keyed HMAC hint for a follow-up `matching` forget."""
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'unlinked_forget_hints'").fetchone()
+        if row and row[0]:
+            parsed = json.loads(str(row[0]))
+            if isinstance(parsed, dict) and str(hint_key) in parsed:
+                val = parsed[str(hint_key)]
+                if isinstance(val, list):
+                    return val
+    except (sqlite3.OperationalError, ValueError):
+        pass
+    return []
+
+
+def clear_unlinked_forget_hint(con: sqlite3.Connection, hint_key: str) -> None:
+    """Remove a consumed unlinked forget hint."""
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        ensure_maintenance_table(con)
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'unlinked_forget_hints'").fetchone()
+        if not row or not row[0]:
+            con.commit()
+            return
+        parsed = json.loads(str(row[0]))
+        if isinstance(parsed, dict) and str(hint_key) in parsed:
+            parsed.pop(str(hint_key), None)
+            if parsed:
+                con.execute(
+                    "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('unlinked_forget_hints', ?, ?)",
+                    (json.dumps(parsed, sort_keys=True), utc_now()),
+                )
+            else:
+                con.execute("DELETE FROM maintenance_state WHERE key = 'unlinked_forget_hints'")
+        con.commit()
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+    except (sqlite3.OperationalError, ValueError):
+        if con.in_transaction:
+            con.rollback()
 
 
 def compute_canary_hmacs_in_tx(
@@ -274,6 +418,17 @@ def compute_canary_hmacs_in_tx(
             if pair not in seen:
                 seen.add(pair)
                 out.append([len(w), mac])
+        # Match unlocked _compile_canary_matchers substring parity for >=12-char single-word identifiers
+        # (e.g. 'BlueOrchidVault' inside 'BlueOrchidVaultArchive') with zero plaintext on disk.
+        parts = s.split()
+        if len(parts) == 1:
+            cf = parts[0].casefold()
+            if len(cf) >= 12:
+                smac = compute_substr_hmac(key_bytes, cf)
+                spair = (-len(cf), smac)
+                if spair not in seen:
+                    seen.add(spair)
+                    out.append([-len(cf), smac])
     return out
 
 
@@ -319,6 +474,38 @@ def add_pending_session_scrub_in_tx(
         (json.dumps(items, sort_keys=True), utc_now()),
     )
     return gen
+
+
+def update_pending_session_scrub_hmacs_in_tx(
+    con: sqlite3.Connection,
+    *,
+    gen: str,
+    canary_hmacs: list[list[object]] | tuple[list[object], ...],
+) -> None:
+    """Merge additional keyed canary HMACs into an existing pending session scrub entry inside a tx."""
+    if not gen or not canary_hmacs:
+        return
+    ensure_maintenance_table(con)
+    items = list_pending_session_scrubs(con)
+    changed = False
+    for it in items:
+        if str(it.get("gen") or "") != str(gen):
+            continue
+        existing_pairs = {
+            (int(p[0]), str(p[1]))
+            for p in (it.get("canary_hmacs") or ())
+            if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")
+        }
+        for p in canary_hmacs:
+            if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or ""):
+                existing_pairs.add((int(p[0]), str(p[1])))
+        it["canary_hmacs"] = [[k, v] for k, v in sorted(existing_pairs)]
+        changed = True
+    if changed:
+        con.execute(
+            "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('pending_session_scrub', ?, ?)",
+            (json.dumps(items, sort_keys=True), utc_now()),
+        )
 
 
 def update_pending_session_scrub(
