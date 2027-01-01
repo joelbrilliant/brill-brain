@@ -276,20 +276,32 @@ def slot_bag_tombstone_hash(slot: str | None) -> str | None:
 
 _PHRASE_TOK_RE = re.compile(
     r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]"
-    r"|(?<![^\W_])(?:[a-z]{0,3}[$€£¥₹])?[+\-\u2212](?:[a-z]{0,3}[$€£¥₹])?\d+(?:[.,]\d+)*"
-    r"|\d+(?:[.,]\d+)*"
-    r"|[^\W_\d\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]+(?:\+\+|#)?",
+    r"|(?<![^\W_])(?:[a-z]{0,3}[$€£¥₹])?[+\-\u2212](?:[a-z]{0,3}[$€£¥₹])?\d+(?:[.,]\d+)*(?![^\W_\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f])"
+    r"|(?<![^\W_])(?:[a-z]{0,3}[$€£¥₹])\d+(?:[.,]\d+)*(?![^\W_\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f])"
+    r"|(?<![^\W_])\d+(?:[.,]\d+)*(?![^\W_\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f])"
+    r"|[^\W_\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]+(?:\+\+|#)?",
     re.UNICODE,
 )
 
 _LEAD_SIGN_NUM_RE = re.compile(
-    r"(?:(?<![^\W_])-|(?<![^\W_])[+\u2212]|[+\u2212]|(?:[A-Za-z]{0,3}[$€£¥₹])?[+\-\u2212][A-Za-z]{0,3}[$€£¥₹]|[A-Za-z]{0,3}[$€£¥₹][+\-\u2212]|\d[.,])$",
+    r"(?:(?<![^\W_])-|(?<![^\W_])[+\u2212]|[+\u2212]|(?:[A-Za-z]{0,3}[$€£¥₹])?[+\-\u2212][A-Za-z]{0,3}[$€£¥₹]|[A-Za-z]{0,3}[$€£¥₹][+\-\u2212]|[$€£¥₹]|\d[.,])$",
     re.UNICODE,
 )
 _LEAD_SIGN_CURR_RE = re.compile(
-    r"(?:(?<![^\W_])-|[+\u2212]|[+\-\u2212][A-Za-z]{1,3})$",
+    r"(?:(?<![^\W_])-|[+\u2212]|[+\-\u2212][A-Za-z]{1,3}|[A-Za-z])$",
     re.UNICODE,
 )
+
+
+def is_long_unbounded_identifier(collapsed: str) -> bool:
+    """True only for >=12-char single-word alphanumeric identifiers starting with a letter (never numeric/currency amounts)."""
+    s = str(collapsed or "")
+    return bool(
+        len(s) >= 12
+        and (" " not in s)
+        and s[0].isalpha()
+        and s.isalnum()
+    )
 
 
 def canary_boundary_ok(prefix: str, suffix: str, collapsed: str) -> bool:
@@ -300,24 +312,24 @@ def canary_boundary_ok(prefix: str, suffix: str, collapsed: str) -> bool:
     if prefix:
         p_last = prefix[-1]
         if c0.isascii() and c0.isdigit():
-            if (p_last.isascii() and (p_last.isalnum() or p_last == "_")) or _LEAD_SIGN_NUM_RE.search(prefix):
+            if p_last.isalnum() or p_last == "_" or _LEAD_SIGN_NUM_RE.search(prefix):
                 return False
         elif c0 in "$€£¥₹":
             if _LEAD_SIGN_CURR_RE.search(prefix):
                 return False
         elif c0.isascii() and c0.isalnum():
-            if p_last.isascii() and (p_last.isalnum() or p_last == "_"):
+            if p_last.isalnum() or p_last == "_":
                 return False
     c_end = collapsed[-1]
     if suffix:
         s0 = suffix[0]
         if c_end.isascii() and c_end.isdigit():
-            if (s0.isascii() and (s0.isalnum() or s0 == "_")) or (
+            if s0.isalnum() or s0 == "_" or (
                 len(suffix) >= 2 and s0 in ".," and suffix[1].isdigit()
             ):
                 return False
         elif c_end.isascii() and c_end.isalnum():
-            if (s0.isascii() and (s0.isalnum() or s0 == "_")) or suffix.startswith("++") or s0 == "#":
+            if s0.isalnum() or s0 == "_" or suffix.startswith("++") or s0 == "#":
                 return False
         elif c_end == "+":
             if s0 == "+":

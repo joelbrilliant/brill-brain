@@ -888,11 +888,13 @@ def _is_protected_sibling(
     """Return True if `(mk, role, explicit_ts)` matches a protected surviving sibling recorded on `t`."""
     if not t.sib_h8s or not mk:
         return False
-    # If `t`'s own uncollided timestamp slot was guarded for a surviving colliding or swapped turn, skip key-only
-    # suppression (Step 3) while still allowing exact content matches (Steps 1/2) if the erased text returns!
+    # If `t`'s own uncollided timestamp slot was guarded ONLY for an unrelated surviving colliding/swapped turn
+    # (never when a real same-text/punct sibling exists in `t.sib_h8s`!), skip key-only suppression (Step 3) while
+    # still allowing exact content matches (Steps 1/2) if the erased text returns!
     if exact_content_phase and t.primary_spec is not None:
         slot_k = _primary_ts_slot_key(t)
-        if slot_k and (bool(t.alias_h16s) or slot_k != t.primary_spec[0]):
+        only_slot_guard = bool(slot_k and t.sib_h8s == frozenset({_msg_key_h8(slot_k)}))
+        if only_slot_guard and (bool(t.alias_h16s) or slot_k != t.primary_spec[0]):
             if mk == slot_k:
                 return False
             if explicit_ts > 0.0 and not mk.startswith(("h:", "ht:")) and _DUP_TS_SUFFIX_RE.search(mk) is None:
@@ -2254,6 +2256,7 @@ def reconcile_turn_tombstones(
         for t in body_tombs:
             is_prot_sib = _is_protected_sibling(mk, role, ts_i, t, exact_content_phase=False)
             slot_k = _primary_ts_slot_key(t)
+            only_slot_guard = bool(slot_k and t.sib_h8s == frozenset({_msg_key_h8(slot_k)}))
             reassigned_primary_slot = bool(
                 slot_k
                 and (
@@ -2275,6 +2278,7 @@ def reconcile_turn_tombstones(
                     t.tomb_key in same_ts_family_satisfied
                     or (
                         is_prot_sib
+                        and only_slot_guard
                         and t.primary_spec is not None
                         and (bool(t.alias_h16s) or slot_k != t.primary_spec[0])
                         and t.tomb_key not in satisfied_tkeys
@@ -2307,9 +2311,9 @@ def reconcile_turn_tombstones(
                 and mk == t.primary_spec[0]
             )
             # Consolidated same-timestamp collision edit check: covers BOTH `t`'s original timestamp `t1`
-            # (including `[X@t1, Y@t1] -> [X.@t1, Y@t1]`, `[X.@t1, Y@t2, K@t1]`, `[X.@t1, Y@t2, X@t1]`) AND
-            # any swapped timestamp `t2` where Step 1/2 just matched `X` (`[Y@t1, X.@t2, X@t2]`), while leaving
-            # innocent colliding turns `K`/`Y` and exact surviving twins completely untouched!
+            # (including `[X@t1, Y@t1] -> [X.@t1, Y@t1]`, `[X@t1, Y@t1, X.@t1]`, `[X.@t1, Y@t2, K@t1]`,
+            # `[X.@t1, Y@t2, X@t1]`) AND any swapped timestamp `t2` where Step 1/2 just matched `X`
+            # (`[Y@t1, X.@t2, X@t2]`), while leaving innocent colliding turns `K`/`Y` and protected/exact siblings untouched!
             at_target_ts = _at_primary_ts(t, role, ts_i) or (
                 ts_i > 0.0 and (role, ts_i) in matched_ts_by_tkey.get(t.tomb_key, ())
             )
@@ -2321,7 +2325,6 @@ def reconcile_turn_tombstones(
                     t.tomb_key not in primary_ts_suppressed
                     or not _text_matches_turn_hashes(content, hmac_key, set(t.hashes))
                 )
-                and (t.tomb_key not in satisfied_tkeys or t.tomb_key in same_ts_family_satisfied)
                 and t.trim_hashes
                 and _same_ts_key_family(t, mk, allow_same_key=True)
                 and _text_matches_trim_hashes(content, hmac_key, t.trim_hashes)
@@ -5182,6 +5185,15 @@ def resolve_session_turn_ref_with_content(
                     else ""
                 )
                 sib_h8s_set: set[str] = set()
+                target_slot_k = ""
+                if _ht_ts_prefix(eff_mk):
+                    target_slot_k = _ht_ts_prefix(eff_mk)
+                elif target_idx is not None and target_idx < len(exp_ts_r) and exp_ts_r[target_idx] > 0.0 and not eff_mk.startswith("h:"):
+                    base_e = _dup_base_id(eff_mk)
+                    if base_e:
+                        suf_e = f"~t{_ts_h12(role_s, exp_ts_r[target_idx])}"
+                        trim_e = base_e[: 128 - len(suf_e)] if len(base_e) + len(suf_e) > 128 else base_e
+                        target_slot_k = f"{trim_e}{suf_e}"
                 for i, r in enumerate(all_rows):
                     if i == target_idx:
                         continue
@@ -5198,6 +5210,26 @@ def resolve_session_turn_ref_with_content(
                         sib_h8s_set.update(_sibling_h8_keys(r_mk))
                         if i in canon_by_idx_r and raw_r_mk and raw_r_mk != mk:
                             sib_h8s_set.add(_msg_key_h8(raw_r_mk))
+                        # If this pre-existing sibling shares target's exact timestamp (e.g. `[X@t1, X.@t1]`),
+                        # also guard the uncollided slot `target_slot_k` so `#2` survives when `#1` is absent!
+                        if (
+                            target_slot_k
+                            and r_mk != target_slot_k
+                            and (
+                                _ht_ts_prefix(r_mk) == target_slot_k
+                                or (
+                                    i < len(exp_ts_r)
+                                    and exp_ts_r[i] > 0.0
+                                    and target_idx is not None
+                                    and target_idx < len(exp_ts_r)
+                                    and exp_ts_r[target_idx] > 0.0
+                                    and str(r["role"] or "") == role_s
+                                    and exp_ts_r[i] == exp_ts_r[target_idx]
+                                    and _dup_base_id(r_mk) == _dup_base_id(eff_mk)
+                                )
+                            )
+                        ):
+                            sib_h8s_set.add(_msg_key_h8(target_slot_k))
                 sib_h8s = sorted(sib_h8s_set)
                 sib_tag = f"|sib:{','.join(sib_h8s)}" if sib_h8s else ""
                 return f"{sid}#key:{quote(eff_mk, safe=':_-.')}@{h12}{sib_tag}{pos_tag}{ts_tag}{ok_tag}", (content or None)
@@ -5234,7 +5266,7 @@ def _compile_canary_matchers(canary_values: list[str] | tuple[str, ...]) -> list
             continue
         seen.add(key)
         body_rx = r"\s+".join(re.escape(p) for p in parts)
-        use_bounds = not (len(parts) == 1 and len(collapsed) >= 12)
+        use_bounds = not truth.is_long_unbounded_identifier(collapsed)
         patterns.append(truth.CanaryMatcher(re.compile(f"(?i){body_rx}"), collapsed, use_bounds))
     return patterns
 
@@ -5903,6 +5935,14 @@ def scrub_sessions_for_forget(
                         sibs_tk.update(_sibling_h8_keys(rm_mk))
                         if is_same_content_sib and rm_idx in canon_by_idx_s and raw_rm_mk and raw_rm_mk != mkey:
                             sibs_tk.add(_msg_key_h8(raw_rm_mk))
+                        if (
+                            is_same_content_sib
+                            and ms_at_pts_s
+                            and t_ref is not None
+                            and _at_primary_ts(t_ref, str(rm["role"] or ""), exp_ts_s[rm_idx])
+                            and _same_ts_key_family(t_ref, rm_mk, allow_same_key=True)
+                        ):
+                            sibs_tk.add(_msg_key_h8(slot_k_s))
                     elif (
                         ms_at_pts_s
                         and t_ref is not None

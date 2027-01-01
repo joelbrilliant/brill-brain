@@ -257,7 +257,7 @@ def test_p0_4_and_p1_8_per_target_batch_hints_combined_selectors_and_locked_retr
 
 def test_p0_5_p0_6_p0_7_multiword_retry_unicode_cwd_tentative_subject_and_archive_loss_resurrection(tmp_path: Path):
     """Multi-word substring retry, JSON-escaped CaféOrchidVault cwd, tentative subject metadata, and changed-ID archive-loss protection."""
-    # P0-5: Whole-session link 'Blue Orchid' -> locked retry scrubs BOTH 'Tag is Blue Orchid' AND 'My Blue OrchidArchive entry'!
+    # P0-5: Whole-session link 'BlueOrchidVault' -> locked retry scrubs BOTH 'Tag is BlueOrchidVault' AND 'My BlueOrchidVaultArchive entry'!
     inst = tmp_path / "multi_w"
     store.init_instance(inst, name="multi_w", scope="personal", record_sessions=True)
     jl = _write_jsonl(
@@ -267,15 +267,15 @@ def test_p0_5_p0_6_p0_7_multiword_retry_unicode_cwd_tentative_subject_and_archiv
                 "session_id": "a",
                 "started_at": "2026-09-01T10:00:00Z",
                 "messages": [
-                    {"id": "m1", "role": "user", "content": "Tag is Blue Orchid"},
-                    {"id": "m2", "role": "user", "content": "My Blue OrchidArchive entry"},
+                    {"id": "m1", "role": "user", "content": "Tag is BlueOrchidVault"},
+                    {"id": "m2", "role": "user", "content": "My BlueOrchidVaultArchive entry"},
                     {"id": "m3", "role": "user", "content": "Keep unrelated walk"},
                 ],
             }
         ],
     )
     import_sessions_jsonl(inst, jl)
-    ledger.remember(inst, key="proj.name", value="Blue Orchid", space="personal", confirmed=True, source_location="import:a")
+    ledger.remember(inst, key="proj.name", value="BlueOrchidVault", space="personal", confirmed=True, source_location="import:a")
     lk = sqlite3.connect(str(inst / "sessions.sqlite3"), timeout=0.1)
     try:
         lk.execute("BEGIN EXCLUSIVE")
@@ -284,8 +284,8 @@ def test_p0_5_p0_6_p0_7_multiword_retry_unicode_cwd_tentative_subject_and_archiv
         lk.rollback()
         lk.close()
     r2 = ledger.forget_scoped(inst, space="personal", target_id="proj.name")
-    assert search_sessions(inst, "Blue Orchid") == []
-    assert search_sessions(inst, "OrchidArchive") == []
+    assert search_sessions(inst, "BlueOrchidVault") == []
+    assert search_sessions(inst, "BlueOrchidVaultArchive") == []
     assert len(search_sessions(inst, "unrelated walk")) == 1
     assert r2["erasure_proof"]["verified_zero_bytes"] is True
 

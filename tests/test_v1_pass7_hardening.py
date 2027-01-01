@@ -161,10 +161,10 @@ def test_p0_3_p0_4_p1_4_topic_hint_zero_plaintext_project_desc_decode_and_hint_k
 
 def test_p0_5_p0_6_p0_7_long_msg_long_canary_and_batch_whole_session_links(tmp_path: Path):
     """Long >65536-char messages scrubbed on retry; long >256-char canaries don't over-delete; batch whole-session links stay isolated."""
-    # P0-5: Message longer than 65,536 chars scrubbed on locked retry
+    # P0-5: Message longer than 65,536 chars scrubbed on locked retry (unbounded >=12-char identifier substring parity)
     inst = tmp_path / "long_m"
     store.init_instance(inst, name="long_m", scope="personal", record_sessions=True)
-    long_msg = ("x" * 65540) + " Blue OrchidArchive"
+    long_msg = ("x" * 65540) + " BlueOrchidVaultArchive"
     jl = _write_jsonl(
         tmp_path / "lm.jsonl",
         [
@@ -172,7 +172,7 @@ def test_p0_5_p0_6_p0_7_long_msg_long_canary_and_batch_whole_session_links(tmp_p
                 "session_id": "a",
                 "started_at": "2026-09-01T10:00:00Z",
                 "messages": [
-                    {"id": "m1", "role": "user", "content": "Tag is Blue Orchid"},
+                    {"id": "m1", "role": "user", "content": "Tag is BlueOrchidVault"},
                     {"id": "m2", "role": "user", "content": long_msg},
                     {"id": "m3", "role": "user", "content": "Keep calm note"},
                 ],
@@ -180,7 +180,7 @@ def test_p0_5_p0_6_p0_7_long_msg_long_canary_and_batch_whole_session_links(tmp_p
         ],
     )
     import_sessions_jsonl(inst, jl)
-    ledger.remember(inst, key="proj.name", value="Blue Orchid", space="personal", confirmed=True, source_location="import:a")
+    ledger.remember(inst, key="proj.name", value="BlueOrchidVault", space="personal", confirmed=True, source_location="import:a")
     lk = sqlite3.connect(str(inst / "sessions.sqlite3"), timeout=0.1)
     try:
         lk.execute("BEGIN EXCLUSIVE")
@@ -189,7 +189,7 @@ def test_p0_5_p0_6_p0_7_long_msg_long_canary_and_batch_whole_session_links(tmp_p
         lk.rollback()
         lk.close()
     r_lm = ledger.forget_scoped(inst, space="personal", target_id="proj.name")
-    assert search_sessions(inst, "OrchidArchive") == []
+    assert search_sessions(inst, "BlueOrchidVaultArchive") == []
     assert len(search_sessions(inst, "calm note")) == 1
     assert r_lm["erasure_proof"]["verified_zero_bytes"] is True
 

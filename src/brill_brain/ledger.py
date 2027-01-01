@@ -344,7 +344,7 @@ def _collect_source_links_and_canaries(
 
 
 def _compile_bytes_canary_patterns(canaries: list[str]) -> list[object]:
-    from brill_brain.truth import BytesCanaryMatcher
+    from brill_brain.truth import BytesCanaryMatcher, is_long_unbounded_identifier
 
     patterns: list[object] = []
     seen: set[str] = set()
@@ -361,7 +361,7 @@ def _compile_bytes_canary_patterns(canaries: list[str]) -> list[object]:
             return
         seen.add(k)
         body = rb"\s+".join(re.escape(p.encode("utf-8")) for p in parts)
-        use_bounds = allow_bounds and not (len(parts) == 1 and len(collapsed) >= 12)
+        use_bounds = allow_bounds and not is_long_unbounded_identifier(collapsed)
         patterns.append(BytesCanaryMatcher(re.compile(rb"(?i)" + body), collapsed, use_bounds))
 
     for c in canaries:

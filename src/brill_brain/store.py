@@ -671,11 +671,13 @@ def compute_canary_hmacs_in_tx(
         if pair not in seen:
             seen.add(pair)
             out.append([len(toks), mac])
-        # Match unlocked _compile_canary_matchers substring parity for >=12-char single-word identifiers
-        # AND multi-word phrases (full collapsed string — never split into partial anchors!).
+        # Match unlocked _compile_canary_matchers substring parity strictly for >=12-char alphanumeric identifiers
+        # (never unbounded multi-word or numeric/currency substrings, preserving locked-retry parity!).
+        from brill_brain.truth import is_long_unbounded_identifier
+
         parts = s.split()
         collapsed_cf = " ".join(parts).casefold()
-        if (len(parts) == 1 and len(collapsed_cf) >= 12) or (len(parts) >= 2 and len(collapsed_cf) >= 4):
+        if is_long_unbounded_identifier(collapsed_cf):
             smac = compute_substr_hmac(key_bytes, collapsed_cf)
             spair = (-len(collapsed_cf), smac)
             if spair not in seen:
