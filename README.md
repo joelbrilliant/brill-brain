@@ -22,7 +22,7 @@ graph LR
 Copy this prompt into Claude Code, Codex, Antigravity, Cursor, Hermes, Grok CLI, or Gemini CLI:
 
 ```text
-Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v0.3.6/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
+Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v1.0.0/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
 ```
 
 Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, previews planned changes, asks once for your consent, creates a local `personal` SQLite vault, connects detected harnesses via read-only MCP, prints a short `AGENTS.md`/`CLAUDE.md` snippet, and runs `brill-brain doctor --smoke`.
@@ -30,17 +30,17 @@ Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, p
 ### Option B: Direct Shell Install (macOS & Linux, Python 3.11+)
 
 ```sh
-mkdir -p ~/Downloads/brill-brain-v0.3.6 && cd ~/Downloads/brill-brain-v0.3.6
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.6/install-brill-brain-0.3.6.sh
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v0.3.6/SHA256SUMS
+mkdir -p ~/Downloads/brill-brain-v1.0.0 && cd ~/Downloads/brill-brain-v1.0.0
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.0.0/install-brill-brain-1.0.0.sh
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.0.0/SHA256SUMS
 shasum -a 256 -c SHA256SUMS    # Linux: sha256sum -c SHA256SUMS
-sh install-brill-brain-0.3.6.sh --yes --principal "Alex Rivera"
+sh install-brill-brain-1.0.0.sh --yes --principal "Alex Rivera"
 ```
 
 Or install from GitHub with `pip` / `uv`:
 
 ```sh
-python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v0.3.6"
+python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v1.0.0"
 ```
 
 ## Why Silence-First SQLite
@@ -71,12 +71,16 @@ brill-brain overview --instance ~/Brains/alex-ledger
 # Print a copy-pasteable AGENTS.md / CLAUDE.md snippet for your harnesses
 brill-brain snippet --instance ~/Brains/alex-ledger
 
-# Version-checked Markdown editing (preview diff first, then commit with --yes), supersession, and real physical erasure
+# Version-checked Markdown editing (preview diff first, then commit with --yes), capture-with-receipt, supersession, and real physical erasure
+brill-brain capture "Remember that staging deploys run on Thursdays." --instance ~/Brains/alex-ledger
 brill-brain export-md --instance ~/Brains/alex-ledger --out edits.md
 brill-brain edit-apply edits.md --instance ~/Brains/alex-ledger
 brill-brain edit-apply edits.md --yes --instance ~/Brains/alex-ledger
 brill-brain correct "deploy.staging_url" "https://preview.example.com" --reason "Moved staging domain" --confirmed --instance ~/Brains/alex-ledger
-brill-brain forget "deploy.staging_url" --reason user_forget --instance ~/Brains/alex-ledger
+brill-brain forget "deploy.staging_url" --everywhere --reason user_forget --instance ~/Brains/alex-ledger
+
+# Import external transcripts in JSONL format and inspect archive status
+brill-brain sessions import transcripts.jsonl --format jsonl --instance ~/Brains/alex-ledger
 
 # Verify health, MCP handshake, recall + silence, and redaction smoke
 brill-brain doctor --smoke --instance ~/Brains/alex-ledger
@@ -97,10 +101,10 @@ brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 
 ## Optional Local Semantic Add-On (Off by Default)
 
-Core `brill-brain` uses zero ML models and zero runtime dependencies. If you have a large vault (500+ memories) and want paraphrase recall when your question shares no words with the saved note, install the optional extra and enable `[semantic]` in your vault's `brain.toml`:
+Core `brill-brain` uses zero ML models and zero runtime dependencies. If you want hybrid dense + FTS5 session search over large chat archives (using a ~30 MB local `potion-base-8M` model on CPU) or an optional verifier veto, install the `[semantic]` extra and enable `[semantic]` in your vault's `brain.toml`:
 
 ```sh
-python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v0.3.6"
+python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.0.0"
 # Or from a local checkout:
 python3 -m pip install ".[semantic]"
 ```
@@ -108,13 +112,16 @@ python3 -m pip install ".[semantic]"
 ```toml
 [semantic]
 enabled = true
-verifier = "onnx_squad2"
-verifier_model = "/path/to/local/minilm-squad2-int8"
 embedder = "potion"
-embedder_model = "minishlab/potion-base-8M"
+embedder_model = "/path/to/local/potion-base-8M"
+verifier = "none"
 ```
 
-Everything stays strictly local on CPU (or loopback `127.0.0.1` if using `embedder = "ollama"`). Automatic turn recall (`auto_turn`) never triggers semantic rescue, and all truth, scope, and tombstone rules run first.
+Everything stays strictly local on CPU (or loopback `127.0.0.1` if using `embedder = "ollama"`). Automatic semantic rescue is disabled in v1.0 so unanswerable queries abstain cleanly, and all truth, scope, and tombstone rules run before any model sees candidates.
+
+## Opt-In Zero-LLM Capture-with-Receipt (Off by Default)
+
+Enable `[capture] enabled = true` in `brain.toml` to allow explicit user cues (such as `"Remember that..."`, `"From now on..."`, `"We decided..."`) via `brill-brain capture --hook` to save strictly into tentative `inbox` with the exact quote, verified session turn link, anti-echo and secret guards, and a concise 1-line receipt. Unreviewed inbox items never pollute default settled recall.
 
 ## Try the Fictional Example
 
