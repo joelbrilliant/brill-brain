@@ -418,7 +418,8 @@ class PotionEmbedder:
             if vault_key is None:
                 self._cache.clear()
             else:
-                for k in [key for key in self._cache if key[0] == vault_key]:
+                prefix = f"{vault_key}:"
+                for k in [key for key in self._cache if key[0] == vault_key or key[0].startswith(prefix)]:
                     self._cache.pop(k, None)
 
 
@@ -517,7 +518,8 @@ class OllamaEmbedder:
             if vault_key is None:
                 self._cache.clear()
             else:
-                for k in [key for key in self._cache if key[0] == vault_key]:
+                prefix = f"{vault_key}:"
+                for k in [key for key in self._cache if key[0] == vault_key or key[0].startswith(prefix)]:
                     self._cache.pop(k, None)
 
 

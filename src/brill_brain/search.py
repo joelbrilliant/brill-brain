@@ -977,13 +977,14 @@ def recall(
     now_ts = truth.parse_iso_utc(as_of) if as_of else datetime.now(timezone.utc).timestamp()
     assert now_ts is not None
     as_of_iso = truth.format_iso_utc(now_ts)
+    space_filter = eff_scope if eff_scope in ("personal", "work", "general") else None
 
     res = gate.evaluate_vault_recall(
         instance_dir_or_router,
         query,
         mode=mode,
         scope=eff_scope,
-        space_filter=eff_scope if eff_scope in ("personal", "work", "general") else None,
+        space_filter=space_filter,
         project=project,
         as_of=as_of_iso,
         max_tokens=max_tokens,
@@ -993,6 +994,39 @@ def recall(
         pack=True,
         semantic_hook=semantic_hook,
     )
+    if mode == "explicit_recall" and res.abstained:
+        from brill_brain.sessions.store import explicit_recall_session_fallback
+
+        fb = explicit_recall_session_fallback(
+            instance_dir_or_router,
+            query,
+            scope=eff_scope,
+            space_filter=space_filter,
+            requested_scope_raw=scope,
+            as_of_iso=as_of_iso,
+            as_of_explicit=(as_of is not None),
+            max_tokens=max_tokens,
+            max_items=max_items,
+            label_scope=(eff_scope == "both"),
+            ledger_abstain_reason=res.abstain_reason,
+            ledger_not_loaded=res.not_loaded,
+            semantic_hook=semantic_hook,
+        )
+        if fb is not None:
+            return {
+                "query": query,
+                "mode": mode,
+                "scope": eff_scope,
+                "as_of": as_of_iso,
+                "abstained": False,
+                "abstain_reason": "",
+                "source_tier": "session_excerpt",
+                "items": fb["items"],
+                "injected_text": fb["injected_text"],
+                "tokens_injected": fb["tokens_injected"],
+                "not_loaded": gate.collapse_not_loaded(res.not_loaded),
+                "latency_ms": round(res.latency_ms, 3),
+            }
     return {
         "query": query,
         "mode": mode,
@@ -1000,6 +1034,7 @@ def recall(
         "as_of": as_of_iso,
         "abstained": res.abstained,
         "abstain_reason": res.abstain_reason,
+        "source_tier": "none" if res.abstained else "settled_ledger",
         "items": res.items,
         "injected_text": res.injected_text,
         "tokens_injected": res.tokens_injected,
@@ -1025,6 +1060,19 @@ def preview(
     eff_scope = scope
     if isinstance(instance_dir_or_router, (str, Path)):
         eff_scope = _resolve_recall_scope(instance_dir_or_router, scope, project)
+        return preview_mod.preview_instance(
+            instance_dir_or_router,
+            query,
+            mode=mode,
+            scope=eff_scope or "unbound",
+            project=project,
+            as_of=as_of,
+            max_tokens=max_tokens,
+            max_items=max_items,
+            include_tentative=include_tentative,
+            semantic_hook=semantic_hook,
+            _requested_scope_raw=scope,
+        )
     return preview_mod.preview_instance(
         instance_dir_or_router,
         query,

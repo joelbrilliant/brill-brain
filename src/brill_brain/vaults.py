@@ -223,6 +223,41 @@ class VaultRouter:
                 pack=True,
                 semantic_hook=semantic_hook,
             )
+            if mode == "explicit_recall" and res.abstained:
+                from brill_brain.sessions.store import explicit_recall_session_fallback
+
+                fb = explicit_recall_session_fallback(
+                    self._vault_dirs[sc],
+                    query,
+                    scope=sc,
+                    space_filter=sc,
+                    requested_scope_raw=sc,
+                    as_of_iso=as_of_iso,
+                    as_of_explicit=(eff_as_of is not None),
+                    max_tokens=max_tokens,
+                    max_items=max_items,
+                    label_scope=False,
+                    ledger_abstain_reason=res.abstain_reason,
+                    ledger_not_loaded=res.not_loaded,
+                    semantic_hook=semantic_hook,
+                )
+                if fb is not None:
+                    if persist_receipt and fb["items"]:
+                        self._record_receipt(sc, mode=mode, harness=harness, items=fb["items"], tokens=fb["tokens_injected"])
+                    return {
+                        "query": query,
+                        "mode": mode,
+                        "scope": sc,
+                        "as_of": as_of_iso,
+                        "abstained": False,
+                        "abstain_reason": "",
+                        "source_tier": "session_excerpt",
+                        "items": fb["items"],
+                        "injected_text": fb["injected_text"],
+                        "tokens_injected": fb["tokens_injected"],
+                        "not_loaded": gate.collapse_not_loaded(res.not_loaded),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                    }
             if persist_receipt and res.items:
                 self._record_receipt(sc, mode=mode, harness=harness, items=res.items, tokens=res.tokens_injected)
             return {
@@ -232,6 +267,7 @@ class VaultRouter:
                 "as_of": as_of_iso,
                 "abstained": res.abstained,
                 "abstain_reason": res.abstain_reason,
+                "source_tier": "none" if res.abstained else "settled_ledger",
                 "items": res.items,
                 "injected_text": res.injected_text,
                 "tokens_injected": res.tokens_injected,
@@ -242,6 +278,8 @@ class VaultRouter:
         # Explicit authorized scope == "both": evaluate both vaults independently, then pack atomically under one shared budget!
         combined_admitted: list[gate.AdmittedItem] = []
         merged_not_loaded: dict[str, int] = defaultdict(int)
+        not_loaded_by_scope: dict[str, dict[str, int]] = {}
+        abstain_by_scope: dict[str, str] = {}
         abstain_reasons: list[str] = []
 
         for sc in ("personal", "work"):
@@ -263,6 +301,8 @@ class VaultRouter:
                 semantic_hook=semantic_hook,
             )
             combined_admitted.extend(vres.admitted)
+            not_loaded_by_scope[sc] = dict(vres.not_loaded)
+            abstain_by_scope[sc] = vres.abstain_reason
             for k, v in vres.not_loaded.items():
                 merged_not_loaded[k] += v
             if vres.abstain_reason:
@@ -270,6 +310,62 @@ class VaultRouter:
 
         if not combined_admitted:
             reason = "utility_task" if (abstain_reasons and all(r == "utility_task" for r in abstain_reasons)) else "below_gate"
+            if mode == "explicit_recall" and reason != "utility_task":
+                from brill_brain.sessions.store import explicit_recall_session_fallback
+
+                both_items: list[dict[str, Any]] = []
+                header = "Nothing settled in ledger. Related past session excerpts:"
+                both_lines: list[str] = [header]
+                eff_cap = 3 if max_items is None else max(1, min(int(max_items), 5))
+                for sc in ("personal", "work"):
+                    if not self._vault_exists(sc) or len(both_items) >= eff_cap:
+                        continue
+                    fb = explicit_recall_session_fallback(
+                        self._vault_dirs[sc],
+                        query,
+                        scope=sc,
+                        space_filter=sc,
+                        requested_scope_raw=sc,
+                        as_of_iso=as_of_iso,
+                        as_of_explicit=(eff_as_of is not None),
+                        max_tokens=max_tokens,
+                        max_items=eff_cap - len(both_items),
+                        label_scope=True,
+                        ledger_abstain_reason=abstain_by_scope.get(sc, reason),
+                        ledger_not_loaded=not_loaded_by_scope.get(sc, {}),
+                        semantic_hook=semantic_hook,
+                    )
+                    if fb is not None:
+                        for it in fb["items"]:
+                            if len(both_items) >= eff_cap:
+                                break
+                            cand_lines = [*both_lines, str(it["line"])]
+                            if truth.estimate_tokens("\n".join(cand_lines)) <= max_tokens:
+                                both_lines = cand_lines
+                                both_items.append(it)
+                if both_items:
+                    injected = "\n".join(both_lines)
+                    toks = truth.estimate_tokens(injected)
+                    if persist_receipt:
+                        for sc in ("personal", "work"):
+                            sc_items = [it for it in both_items if it.get("scope") == sc]
+                            if sc_items and self._vault_exists(sc):
+                                sc_toks = truth.estimate_tokens("\n".join(str(it["line"]) for it in sc_items))
+                                self._record_receipt(sc, mode=mode, harness=harness, items=sc_items, tokens=sc_toks)
+                    return {
+                        "query": query,
+                        "mode": mode,
+                        "scope": "both",
+                        "as_of": as_of_iso,
+                        "abstained": False,
+                        "abstain_reason": "",
+                        "source_tier": "session_excerpt",
+                        "items": both_items,
+                        "injected_text": injected,
+                        "tokens_injected": toks,
+                        "not_loaded": gate.collapse_not_loaded(dict(merged_not_loaded)),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                    }
             return {
                 "query": query,
                 "mode": mode,
@@ -277,6 +373,7 @@ class VaultRouter:
                 "as_of": as_of_iso,
                 "abstained": True,
                 "abstain_reason": reason,
+                "source_tier": "none",
                 "items": [],
                 "injected_text": "",
                 "tokens_injected": 0,

@@ -39,6 +39,7 @@ from brill_brain.truth import (
     normalize_iso_utc,
     normalize_slug,
     parse_iso_utc,
+    slot_tombstone_hash,
     validate_record_id,
     validate_standing_triggers,
     validate_strict_enum,
@@ -933,6 +934,7 @@ def reconcile_event(
     *,
     now_ts: float | None = None,
     enforce_content_tombstones: bool = True,
+    slot_tombstone_cutoffs: dict[str, str] | None = None,
 ) -> ReconcileDecision:
     invalid, obs_iso, vf_iso, exp_iso = _validate_event_barrier(event)
     if invalid is not None:
@@ -974,6 +976,23 @@ def reconcile_event(
         return ReconcileDecision(action="reject_tombstoned", warnings=["tombstoned_replay_blocked"])
 
     slot, subject, tags = _classify_slot_subject_tags(event)
+
+    if slot is not None and slot_tombstone_cutoffs:
+        shash = slot_tombstone_hash(_project_id(event.project), slot)
+        cutoff_iso = slot_tombstone_cutoffs.get(shash) if shash else None
+        if cutoff_iso:
+            cutoff_ts = _ts(cutoff_iso)
+            obs_ts = _ts(obs_iso)
+            if obs_ts <= cutoff_ts:
+                return ReconcileDecision(
+                    action="reject_tombstoned",
+                    warnings=["ERR_TOMBSTONED_REPLAY: slot_tombstoned_pre_deletion_replay"],
+                )
+            if event.source_type != "user_direct" or event.epistemic != "settled":
+                return ReconcileDecision(
+                    action="reject_tombstoned",
+                    warnings=["ERR_TOMBSTONED_REPLAY: slot_tombstoned_requires_user_direct"],
+                )
 
     by_id, by_lower = _index_records(existing_records)
     existing_same_id = _lookup(by_id, by_lower, event.event_id)

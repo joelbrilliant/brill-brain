@@ -69,6 +69,7 @@ from brill_brain.truth import (
     parse_iso_utc,
     row_to_truth_record,
     sanitize_reason_code,
+    slot_tombstone_hash,
     validate_record_id,
     validate_standing_triggers,
     validate_strict_enum,
@@ -3031,13 +3032,14 @@ def commit_edit_apply(
                         if h and h != chash:
                             extra_f_hashes.add(h)
 
+                fact_subj_hash = slot_tombstone_hash(str(live["project_id"]), fkey)
                 con.execute(
                     """
                     INSERT INTO content_tombstones (
                         space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                    ) VALUES (?, 'fact', ?, ?, NULL, ?, ?, ?)
+                    ) VALUES (?, 'fact', ?, ?, ?, ?, ?, ?)
                     """,
-                    (sp, fkey, chash, forget_reason_code, clean_actor, now),
+                    (sp, fkey, chash, fact_subj_hash, forget_reason_code, clean_actor, now),
                 )
                 for eh in sorted(extra_f_hashes):
                     con.execute(
@@ -3131,7 +3133,10 @@ def commit_edit_apply(
                 sp = str(live["space"])
                 new_ver = int(live["version"]) + 1
                 chash = str(live["content_sha256"] or "") or normalize_content_hash(str(live["body"]))
-                subj_hash = normalize_content_hash(str(live["subject"])) if live["subject"] else None
+                eff_slot_r = live["slot"] or (
+                    live["subject"] if is_single_valued_slot(live["subject"]) else None
+                )
+                subj_hash = slot_tombstone_hash(str(live["project_id"]), eff_slot_r)
 
                 con.execute(
                     """

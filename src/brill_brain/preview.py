@@ -133,6 +133,7 @@ def preview_instance(
     max_items: int | None = None,
     include_tentative: bool = False,
     semantic_hook: Any = None,
+    _requested_scope_raw: str | None = "__unset__",
 ) -> dict[str, Any]:
     """Run read-only preview against a single instance directory or a VaultRouter (persist_receipt=False)."""
     now_ts = truth.parse_iso_utc(as_of) if as_of else datetime.now(timezone.utc).timestamp()
@@ -168,12 +169,13 @@ def preview_instance(
 
     # Single-instance read-only evaluation (zero writes, zero receipts, identical space_filter to recall()).
     eff_scope = str(scope or "unbound").strip().lower()
+    space_filter = eff_scope if eff_scope in ("personal", "work", "general") else None
     res = gate.evaluate_vault_recall(
         instance_dir_or_router,
         query,
         mode=mode,
         scope=eff_scope,
-        space_filter=eff_scope if eff_scope in ("personal", "work", "general") else None,
+        space_filter=space_filter,
         project=project,
         as_of=as_of_iso,
         max_tokens=max_tokens,
@@ -183,6 +185,28 @@ def preview_instance(
         pack=True,
         semantic_hook=semantic_hook,
     )
+    if mode == "explicit_recall" and res.abstained:
+        from brill_brain.sessions.store import explicit_recall_session_fallback
+
+        req_raw = scope if _requested_scope_raw == "__unset__" else _requested_scope_raw
+        fb = explicit_recall_session_fallback(
+            instance_dir_or_router,
+            query,
+            scope=eff_scope,
+            space_filter=space_filter,
+            requested_scope_raw=req_raw,
+            as_of_iso=as_of_iso,
+            as_of_explicit=(as_of is not None),
+            max_tokens=max_tokens,
+            max_items=max_items,
+            label_scope=(eff_scope == "both"),
+            ledger_abstain_reason=res.abstain_reason,
+            ledger_not_loaded=res.not_loaded,
+            semantic_hook=semantic_hook,
+        )
+        if fb is not None:
+            fb_payload = {**fb, "not_loaded": res.not_loaded}
+            return format_preview(fb_payload, query=query, scope=scope, mode=mode, as_of=as_of_iso)
     return format_preview(res, query=query, scope=scope, mode=mode, as_of=as_of_iso)
 
 

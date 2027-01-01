@@ -237,6 +237,15 @@ def normalize_content_hash(text: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest() if norm else ""
 
 
+def slot_tombstone_hash(project_id: str | None, slot: str | None) -> str | None:
+    """Return the content-free tombstone hash for a single-valued (project, dotted slot) pair."""
+    clean_slot = normalize_slug(slot)
+    if not clean_slot or not is_single_valued_slot(clean_slot):
+        return None
+    pid = normalize_slug(project_id) or "general"
+    return normalize_content_hash(f"{pid}:{clean_slot}")
+
+
 TRIVIAL_SCALAR_HASHES: frozenset[str] = frozenset(
     normalize_content_hash(v) for v in _TRIVIAL_SCALAR_VALUES
 )

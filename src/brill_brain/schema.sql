@@ -280,6 +280,7 @@ CREATE INDEX IF NOT EXISTS idx_record_history_rec ON record_history(record_id, v
 CREATE INDEX IF NOT EXISTS idx_redactions_target ON redactions(space, target_type, target_id);
 CREATE INDEX IF NOT EXISTS idx_tombstones_space_target ON content_tombstones(space, target_id);
 CREATE INDEX IF NOT EXISTS idx_tombstones_space_hash ON content_tombstones(space, content_sha256);
+CREATE INDEX IF NOT EXISTS idx_tombstones_space_subject ON content_tombstones(space, subject_hash) WHERE subject_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_write_log_target ON write_log(space, target_type, target_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_recall_receipts_created ON recall_receipts(created_at DESC);
 
