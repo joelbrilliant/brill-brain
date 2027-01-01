@@ -258,6 +258,88 @@ def _parse_key_spec_erased_seqs(encoded_key_spec: str) -> frozenset[int]:
     return frozenset(out)
 
 
+def _load_legacy_source_msgs(harness: str, source_path: str) -> list[RawMessage] | None:
+    """Load v1 explicit-ID messages from a pre-v7 session's source file to distinguish explicit numeric IDs from line numbers."""
+    if harness not in ("claude", "codex", "antigravity"):
+        return None
+    sp = str(source_path or "").strip()
+    if not sp or sp.startswith("import:"):
+        return None
+    p = Path(sp)
+    if not p.is_file():
+        return None
+    try:
+        desc = SessionDescriptor(
+            harness=harness,
+            session_id="",
+            source_path=sp,
+            fingerprint="",
+            title="",
+            cwd="",
+            started_at=0.0,
+            updated_at=0.0,
+        )
+        return load_messages(desc)
+    except Exception:
+        return None
+
+
+def _is_legacy_positional_msg_key(
+    *,
+    harness: str,
+    adapter_version: int,
+    msg_key: str,
+    seq: int = 0,
+    role: str = "",
+    content: str = "",
+    source_msgs: list[RawMessage] | None = None,
+) -> bool:
+    """Return True iff `msg_key` in a pre-v7 session row was synthesized from a JSONL line number rather than an explicit ID."""
+    if int(adapter_version or 1) >= 7:
+        return False
+    mk = str(msg_key or "").strip()
+    if not mk.isdigit():
+        return False
+    h = str(harness or "").strip().lower()
+    if h == "hermes":
+        # Hermes messages.id is an autoincrement SQLite primary key, never a line number.
+        return False
+    if h == "grok":
+        # Pre-v7 load_grok always synthesized str(line_no).
+        return True
+    if source_msgs is not None:
+        if role and content and any(
+            m.message_key == mk and m.role == role and m.content == content for m in source_msgs
+        ):
+            return False
+        if role and content and any(
+            not m.message_key and m.role == role and m.content == content for m in source_msgs
+        ):
+            return True
+        if any(m.message_key == mk for m in source_msgs):
+            return False
+        if source_msgs:
+            # If the transcript still has any ID-less messages, treat this unseen numeric key as positional;
+            # if every remaining message in the transcript declares an explicit ID, treat it as explicit!
+            return any(not m.message_key for m in source_msgs)
+    if seq >= 1:
+        return int(mk) in (seq, seq + 1)
+    return False
+
+
+def _legacy_positional_canon_key(role: str, content: str, used_keys: set[str]) -> str:
+    """Map a pre-v7 positional line-number turn onto its collision-free v1 content-hash key (`h:<hex16>[~n]`)."""
+    base = "h:" + hashlib.sha256(f"{role}:{content}".encode("utf-8")).hexdigest()[:16]
+    if base not in used_keys:
+        return base
+    occ = 2
+    while True:
+        cand = f"{base}~{occ}"
+        if cand not in used_keys:
+            return cand
+        occ += 1
+
+
 def _parse_key_spec_positional(encoded_key_spec: str) -> bool:
     """Return True when a `#key:` spec carries the content-free `|pos` tag (legacy pre-v7 line-number key)."""
     return any(tag.strip() == "pos" for tag in str(encoded_key_spec or "").split("|")[1:])
@@ -1044,11 +1126,16 @@ def _load_session_turn_tombstones_from_con(
     fm_mkeys_by_sid: dict[str, set[str]] = {}
     fm_sib_kept_keys: set[tuple[str, str]] = set()
     fm_fgt_at_by_key: dict[tuple[str, str], str] = {}
-    sess_aver_by_sid: dict[str, int] = {}
+    sess_meta_by_sid: dict[str, tuple[str, int, str]] = {}
+    sess_src_cache: dict[str, list[RawMessage] | None] = {}
     if sessions_con is not None:
         try:
-            for s_arow in sessions_con.execute("SELECT id, adapter_version FROM sessions").fetchall():
-                sess_aver_by_sid[str(s_arow["id"] or "")] = int(s_arow["adapter_version"] or 1)
+            for s_arow in sessions_con.execute("SELECT id, harness, adapter_version, source_path FROM sessions").fetchall():
+                sess_meta_by_sid[str(s_arow["id"] or "")] = (
+                    str(s_arow["harness"] or ""),
+                    int(s_arow["adapter_version"] or 1),
+                    str(s_arow["source_path"] or ""),
+                )
         except sqlite3.OperationalError:
             pass
         try:
@@ -1228,7 +1315,17 @@ def _load_session_turn_tombstones_from_con(
             h_set = set() if (is_shared_vault or not fch or fch == "_sibling_kept_") else set(_split_tomb_hashes(fch))
             if not is_shared_vault:
                 h_set.update(r_hs)
-            pos_fm = bool(sess_aver_by_sid.get(sfk, 99) < 7 and fmk.isdigit())
+            s_h, s_av, s_sp = sess_meta_by_sid.get(sfk, ("", 99, ""))
+            pos_fm = False
+            if s_av < 7 and fmk.isdigit():
+                if sfk not in sess_src_cache:
+                    sess_src_cache[sfk] = _load_legacy_source_msgs(s_h, s_sp)
+                pos_fm = _is_legacy_positional_msg_key(
+                    harness=s_h,
+                    adapter_version=s_av,
+                    msg_key=fmk,
+                    source_msgs=sess_src_cache[sfk],
+                )
             _add_entry(
                 sfk,
                 fmk,
@@ -1477,25 +1574,7 @@ def reconcile_turn_tombstones(
     if not body_tombs:
         return suppressed_indices, discovered_updates, suppressed_by_tomb_key, satisfied_tkeys
 
-    def _has_unprotected_content_match_elsewhere(t_chk: TurnTombstone, skip_idx: int) -> bool:
-        if not t_chk.hashes:
-            return False
-        th_set = set(t_chk.hashes)
-        for j, (mk_j, _r_j, c_j) in enumerate(messages):
-            if j == skip_idx or j in suppressed_indices:
-                continue
-            if t_chk.sib_h8s and _msg_key_h8(mk_j) in t_chk.sib_h8s:
-                continue
-            if _text_matches_turn_hashes(c_j, hmac_key, th_set):
-                return True
-        return False
-
-    # Step 1a: Direct primary_spec / alias / from_h8 match WITH matching content hash (or exact h12 for positional keys).
-    # Step 1b: Key-only direct match (for in-place edits of non-positional explicit IDs or learned aliases) when the
-    #          tombstone is still unsatisfied and no other unprotected turn literally matches t.hashes.
-    #          Legacy pre-v7 positional line-number keys (`t.positional_key`) NEVER key-only match in Step 1b, so a
-    #          partial JSONL import carrying an unrelated turn under numeric ID '2' is preserved untouched and never
-    #          pollutes `t.hashes`, while explicit v1 IDs keep edit protection even after learning renamed aliases!
+    # Step 1: Direct primary_spec / alias / from_h8 match WITH matching content hash (or exact h12 for positional keys).
     for idx, (mk, role, content) in enumerate(messages):
         mk_h16 = _msg_key_h16(mk)
         mk_h8 = _msg_key_h8(mk)
@@ -1520,30 +1599,9 @@ def reconcile_turn_tombstones(
             if idx not in suppressed_by_tomb_key:
                 suppressed_by_tomb_key[idx] = t.tomb_key
 
-    for idx, (mk, role, content) in enumerate(messages):
-        if idx in suppressed_indices:
-            continue
-        mk_h16 = _msg_key_h16(mk)
-        mk_h8 = _msg_key_h8(mk)
-        for t in body_tombs:
-            if t.tomb_key in satisfied_tkeys:
-                continue
-            key_match = bool(
-                not t.positional_key
-                and t.primary_spec is not None
-                and _turn_matches_key_specs(mk, role, content, {t.primary_spec})
-            )
-            alias_match = bool((mk_h16 in t.alias_h16s) or (mk_h8 in t.from_h8s))
-            if not (key_match or alias_match):
-                continue
-            if t.hashes and _has_unprotected_content_match_elsewhere(t, idx):
-                continue
-            suppressed_indices.add(idx)
-            satisfied_tkeys.add(t.tomb_key)
-            if idx not in suppressed_by_tomb_key:
-                suppressed_by_tomb_key[idx] = t.tomb_key
-
-    # Step 2: Bounded 1-turn content-hash AND original `@h12` fallback for UNSATISFIED tombstones
+    # Step 2: Bounded 1-turn content-hash AND original `@h12` fallback for UNSATISFIED tombstones.
+    # Runs BEFORE key-only edit suppression (Step 3) so an unlearned renamed copy `[c:X, a:X.]` suppresses
+    # BOTH `c:X` (here) AND the edited original `a:X.` (in Step 3)!
     for t in body_tombs:
         if t.tomb_key in satisfied_tkeys:
             continue
@@ -1588,7 +1646,28 @@ def reconcile_turn_tombstones(
                             upd[2].add(rh)
                     break
 
-    # Step 3: Surviving sibling discovery for SATISFIED tombstones (covers both t.hashes and original `@h12`)
+    # Step 3: Key-only direct edit suppression for non-positional explicit IDs and learned aliases
+    # (runs even when `t` was already satisfied in Step 1/2 so `[b:X, a:X.]` and `[c:X, a:X.]` suppress both!).
+    for idx, (mk, role, content) in enumerate(messages):
+        if idx in suppressed_indices:
+            continue
+        mk_h16 = _msg_key_h16(mk)
+        mk_h8 = _msg_key_h8(mk)
+        for t in body_tombs:
+            key_match = bool(
+                not t.positional_key
+                and t.primary_spec is not None
+                and _turn_matches_key_specs(mk, role, content, {t.primary_spec})
+            )
+            alias_match = bool((mk_h16 in t.alias_h16s) or (mk_h8 in t.from_h8s))
+            if not (key_match or alias_match):
+                continue
+            suppressed_indices.add(idx)
+            satisfied_tkeys.add(t.tomb_key)
+            if idx not in suppressed_by_tomb_key:
+                suppressed_by_tomb_key[idx] = t.tomb_key
+
+    # Step 4: Surviving sibling discovery for SATISFIED tombstones (covers both t.hashes and original `@h12`)
     for t in body_tombs:
         if t.tomb_key not in satisfied_tkeys:
             continue
@@ -2092,7 +2171,7 @@ def _purge_unpurged_session_turns_in_archive(
     all_discovered: dict[tuple[str, str], tuple[set[str], set[str], set[str]]] = {}
     if not (tombstones_by_sid or hmacs_global or hmacs_by_session):
         return False, all_discovered
-    sess_rows = con.execute("SELECT id, harness, title FROM sessions").fetchall()
+    sess_rows = con.execute("SELECT id, harness, title, adapter_version, source_path FROM sessions").fetchall()
     if not sess_rows:
         return False, all_discovered
     msgs_by_sess: dict[str, list[sqlite3.Row]] = {}
@@ -2109,17 +2188,41 @@ def _purge_unpurged_session_turns_in_archive(
                 continue
             harness = str(srow["harness"] or "import")
             title = str(srow["title"] or "")
+            s_aver = int(srow["adapter_version"] or 1)
+            s_src = str(srow["source_path"] or "")
             s_msgs = msgs_by_sess.get(sid, [])
             s_tombs = tombstones_by_sid.get(sid, [])
             sess_hmacs = _merge_session_hmacs(sid, hmacs_global, hmacs_by_session)
             if not s_tombs and not sess_hmacs:
                 continue
 
+            legacy_src_msgs = _load_legacy_source_msgs(harness, s_src) if s_aver < 7 else None
             tuples = [(str(mr["msg_key"] or ""), str(mr["role"] or ""), str(mr["content"] or "")) for mr in s_msgs]
             sup_idx, discovered_updates, sup_by_tk, _sat = reconcile_turn_tombstones(tuples, s_tombs, hmac_key)
             for idx, mr in enumerate(s_msgs):
                 if idx not in sup_idx and _text_hits_erased_phrase(str(mr["content"] or ""), hmac_key, sess_hmacs):
                     sup_idx.add(idx)
+
+            pos_hit_indices: set[int] = set()
+            if s_aver < 7 and sup_idx:
+                for idx_p in sorted(sup_idx):
+                    mr_p = s_msgs[idx_p]
+                    mk_p = str(mr_p["msg_key"] or "")
+                    if _is_legacy_positional_msg_key(
+                        harness=harness,
+                        adapter_version=s_aver,
+                        msg_key=mk_p,
+                        seq=int(mr_p["seq"] or 0),
+                        role=str(mr_p["role"] or ""),
+                        content=str(mr_p["content"] or ""),
+                        source_msgs=legacy_src_msgs,
+                    ):
+                        pos_hit_indices.add(idx_p)
+                        tk_p = sup_by_tk.get(idx_p)
+                        if tk_p and tk_p in discovered_updates:
+                            discovered_updates[tk_p][0].discard(_msg_key_h16(mk_p))
+                            if not any(discovered_updates[tk_p]):
+                                discovered_updates.pop(tk_p, None)
 
             hit_msgs = [s_msgs[i] for i in sorted(sup_idx)]
             remaining = [s_msgs[i] for i in range(len(s_msgs)) if i not in sup_idx]
@@ -2165,15 +2268,21 @@ def _purge_unpurged_session_turns_in_archive(
             if not hit_msgs and not title_bad:
                 continue
             purged_any = True
-            for mr in hit_msgs:
+            used_fm_keys = {t.tomb_key for t in s_tombs if t.tomb_key}
+            for idx_h in sorted(sup_idx):
+                mr = s_msgs[idx_h]
                 mk = str(mr["msg_key"] or "")
                 rc = str(mr["content"] or "")
+                fm_mk = mk
+                if idx_h in pos_hit_indices:
+                    fm_mk = sup_by_tk.get(idx_h) or _legacy_positional_canon_key(str(mr["role"] or ""), rc, used_fm_keys)
+                    used_fm_keys.add(fm_mk)
                 ch_m = ""
                 if rc and not truth.is_trivial_scalar_value(rc):
                     ch_m = compute_content_hmac(hmac_key, rc) if hmac_key is not None else truth.normalize_content_hash(rc)
                 con.execute(
                     "INSERT OR REPLACE INTO forgotten_messages (session_fk, msg_key, content_sha256, forgotten_at) VALUES (?, ?, ?, ?)",
-                    (sid, mk, ch_m, now),
+                    (sid, fm_mk, ch_m, now),
                 )
             if not remaining:
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
@@ -4051,7 +4160,7 @@ def resolve_session_turn_ref_with_content(instance_dir: str | Path, raw_ref: str
             mk_dec, _h12_dec = _parse_key_spec(suffix[4:])
             if mk_dec:
                 row = con.execute(
-                    "SELECT msg_key, role, content FROM messages WHERE session_fk = ? AND msg_key = ? LIMIT 1",
+                    "SELECT seq, msg_key, role, content FROM messages WHERE session_fk = ? AND msg_key = ? LIMIT 1",
                     (sid, mk_dec),
                 ).fetchone()
         else:
@@ -4060,36 +4169,68 @@ def resolve_session_turn_ref_with_content(instance_dir: str | Path, raw_ref: str
             except ValueError:
                 return clean, None
             row = con.execute(
-                "SELECT msg_key, role, content FROM messages WHERE session_fk = ? AND seq = ?",
+                "SELECT seq, msg_key, role, content FROM messages WHERE session_fk = ? AND seq = ?",
                 (sid, seq_num),
             ).fetchone()
         if row and row["msg_key"]:
             mk = str(row["msg_key"]).strip()
+            role_s = str(row["role"] or "")
             content = str(row["content"] or "")
+            row_seq = int(row["seq"] or 0)
             if mk and not contains_secret(mk):
-                h12 = _turn_content_h12(str(row["role"] or ""), content)
+                h12 = _turn_content_h12(role_s, content)
                 # Record short content-free hashes of any pre-existing normalized-identical sibling msg_keys
                 # (uses truth.normalize_content_hash for exact case/whitespace parity with compute_content_hmac!).
                 norm_target_h = truth.normalize_content_hash(content)
                 sib_rows = con.execute(
-                    "SELECT msg_key, content FROM messages WHERE session_fk = ? AND msg_key != ?",
+                    "SELECT seq, msg_key, role, content FROM messages WHERE session_fk = ? AND msg_key != ? ORDER BY seq ASC",
                     (sid, mk),
                 ).fetchall()
                 sib_h8s = sorted({
-                    _msg_key_h8(str(r[0]))
+                    _msg_key_h8(str(r["msg_key"]))
                     for r in sib_rows
-                    if r[0] and truth.normalize_content_hash(str(r[1] or "")) == norm_target_h
+                    if r["msg_key"] and truth.normalize_content_hash(str(r["content"] or "")) == norm_target_h
                 })
                 sib_tag = f"|sib:{','.join(sib_h8s)}" if sib_h8s else ""
+                eff_mk = mk
                 pos_tag = ""
                 if mk.isdigit():
                     try:
-                        s_arow = con.execute("SELECT adapter_version FROM sessions WHERE id = ?", (sid,)).fetchone()
-                        if s_arow is not None and int(s_arow["adapter_version"] or 1) < 7:
-                            pos_tag = "|pos"
+                        s_arow = con.execute(
+                            "SELECT harness, adapter_version, source_path FROM sessions WHERE id = ?",
+                            (sid,),
+                        ).fetchone()
                     except sqlite3.OperationalError:
-                        pos_tag = "|pos"
-                return f"{sid}#key:{quote(mk, safe=':_-.')}@{h12}{sib_tag}{pos_tag}", (content or None)
+                        s_arow = None
+                    if s_arow is not None and int(s_arow["adapter_version"] or 1) < 7:
+                        s_h = str(s_arow["harness"] or "")
+                        s_av = int(s_arow["adapter_version"] or 1)
+                        s_sp = str(s_arow["source_path"] or "")
+                        src_msgs = _load_legacy_source_msgs(s_h, s_sp)
+                        if _is_legacy_positional_msg_key(
+                            harness=s_h,
+                            adapter_version=s_av,
+                            msg_key=mk,
+                            seq=row_seq,
+                            role=role_s,
+                            content=content,
+                            source_msgs=src_msgs,
+                        ):
+                            if content and not truth.is_trivial_scalar_value(content):
+                                earlier_used: set[str] = set()
+                                for er_m in sib_rows:
+                                    if int(er_m["seq"] or 0) < row_seq:
+                                        earlier_used.add(
+                                            _legacy_positional_canon_key(
+                                                str(er_m["role"] or ""),
+                                                str(er_m["content"] or ""),
+                                                earlier_used,
+                                            )
+                                        )
+                                eff_mk = _legacy_positional_canon_key(role_s, content, earlier_used)
+                            else:
+                                pos_tag = "|pos"
+                return f"{sid}#key:{quote(eff_mk, safe=':_-.')}@{h12}{sib_tag}{pos_tag}", (content or None)
     except sqlite3.Error:
         pass
     finally:
@@ -4470,7 +4611,7 @@ def scrub_sessions_for_forget(
         if eff_hmac_key is not None:
             _save_session_vault_hmac_key_in_tx(con, eff_hmac_key)
         recon_local_map = _load_reconciled_tombstones_map(con)
-        sess_rows = con.execute("SELECT id, harness, title, adapter_version FROM sessions").fetchall()
+        sess_rows = con.execute("SELECT id, harness, title, adapter_version, source_path FROM sessions").fetchall()
         msgs_by_sess: dict[str, list[sqlite3.Row]] = {}
         for mrow in con.execute("SELECT id, session_fk, seq, msg_key, role, content FROM messages ORDER BY seq ASC").fetchall():
             msgs_by_sess.setdefault(str(mrow["session_fk"]), []).append(mrow)
@@ -4480,6 +4621,7 @@ def scrub_sessions_for_forget(
             harness = str(srow["harness"] or "import")
             title = str(srow["title"] or "")
             s_aver = int(srow["adapter_version"] or 1)
+            s_src = str(srow["source_path"] or "")
             s_msgs = msgs_by_sess.get(sid, [])
 
             if mode == "all":
@@ -4672,11 +4814,23 @@ def scrub_sessions_for_forget(
             recon_updates_for_sid: dict[str, tuple[set[str], set[str], set[str]]] = {}
             recon_th_for_sid: dict[str, set[str]] = {}
             scrubbed_tks_for_sid: list[str] = []
+            legacy_src_msgs_scrub = _load_legacy_source_msgs(harness, s_src) if s_aver < 7 else None
+            used_pos_tks: set[str] = set(ex_for_sid.keys()) | set(target_tomb_by_tk.keys())
 
             for idx_m in hit_indices:
                 mr = s_msgs[idx_m]
                 raw_c = str(mr["content"] or "")
+                role_m = str(mr["role"] or "")
                 mkey = str(mr["msg_key"] or "")
+                is_pos_mkey = _is_legacy_positional_msg_key(
+                    harness=harness,
+                    adapter_version=s_aver,
+                    msg_key=mkey,
+                    seq=int(mr["seq"] or 0),
+                    role=role_m,
+                    content=raw_c,
+                    source_msgs=legacy_src_msgs_scrub,
+                )
                 scrubbed_turn_ids.append(f"{sid}#{mr['seq']}")
                 if raw_c:
                     scrubbed_texts.append(raw_c)
@@ -4687,24 +4841,30 @@ def scrub_sessions_for_forget(
                     post_chash = compute_content_hmac(eff_hmac_key, raw_c)
                 else:
                     post_chash = truth.normalize_content_hash(raw_c)
+
+                # Update the ONE canonical TurnTombstone for this physical turn (preserving all pre-edit + post-edit
+                # hashes, discovered renamed aliases, and ALL surviving identical sibling msg_keys!).
+                # Legacy pre-v7 positional line-number keys (`is_pos_mkey`) map onto their collision-free v1
+                # content-hash key (`h:<hex16>[~n]`) so they NEVER collide with explicit numeric JSONL IDs!
+                tk = sup_by_tk.get(idx_m) or mkey
+                t_ref = target_tomb_by_tk.get(tk)
+                if is_pos_mkey and (tk == mkey or (t_ref is not None and t_ref.positional_key)):
+                    tk = _legacy_positional_canon_key(role_m, raw_c, used_pos_tks)
+                    used_pos_tks.add(tk)
+                fm_key = tk if is_pos_mkey else mkey
                 con.execute(
                     """
                     INSERT OR REPLACE INTO forgotten_messages (session_fk, msg_key, content_sha256, forgotten_at)
                     VALUES (?, ?, ?, ?)
                     """,
-                    (sid, mkey, post_chash, now),
+                    (sid, fm_key, post_chash, now),
                 )
-
-                # Update the ONE canonical TurnTombstone for this physical turn (preserving all pre-edit + post-edit
-                # hashes, discovered renamed aliases, and ALL surviving identical sibling msg_keys!).
-                tk = sup_by_tk.get(idx_m) or mkey
                 if tk and tk not in scrubbed_tks_for_sid:
                     scrubbed_tks_for_sid.append(tk)
-                t_ref = target_tomb_by_tk.get(tk)
                 h12_tk = (
                     t_ref.primary_spec[1]
                     if (t_ref is not None and t_ref.primary_spec is not None and t_ref.primary_spec[1])
-                    else _turn_content_h12(str(mr["role"] or ""), raw_c)
+                    else _turn_content_h12(role_m, raw_c)
                 )
                 all_hashes_tk: set[str] = set(t_ref.hashes) if t_ref is not None else set()
                 if post_chash:
@@ -4715,8 +4875,10 @@ def scrub_sessions_for_forget(
                     aliases_tk.update(disc_upd[tk][0])
                     sibs_tk.update(disc_upd[tk][1])
                     all_hashes_tk.update(disc_upd[tk][2])
-                if mkey and mkey != tk:
+                if mkey and mkey != tk and not is_pos_mkey:
                     aliases_tk.add(_msg_key_h16(mkey))
+                if is_pos_mkey and mkey:
+                    aliases_tk.discard(_msg_key_h16(mkey))
                 if all_hashes_tk:
                     for rm in rem_msgs:
                         rm_mk = str(rm["msg_key"] or "")
@@ -4733,11 +4895,6 @@ def scrub_sessions_for_forget(
                 )
                 if tk and int(mr["seq"]) >= 1:
                     scrubbed_seq_updates.append((sid, tk, int(mr["seq"])))
-                if tk and (
-                    (s_aver < 7 and mkey.isdigit() and tk == mkey)
-                    or (t_ref is not None and t_ref.positional_key)
-                ):
-                    scrubbed_pos_updates.append((sid, tk))
                 turns_scrubbed += 1
 
             # Persist dedicated scrubbed-title HMAC (`|th:` on turn row, or `#title|th:` when no turn was hit)
