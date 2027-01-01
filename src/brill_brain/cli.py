@@ -1,4 +1,4 @@
-"""Command-line interface for brill-brain v0.2."""
+"""Command-line interface for brill-brain."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from brill_brain import __version__, doctor, ledger, mcp_server, migrations, search, setup_cmd
-from brill_brain.config import ConfigError, default_ledger_name, resolve_instance, sanitize_name
+from brill_brain.config import ConfigError, default_ledger_name, render_agent_snippet, resolve_instance, sanitize_name
 from brill_brain.connect import HARNESSES, ConnectError, connect_all
 from brill_brain.sessions.store import search_sessions, sessions_status, sync_sessions
 from brill_brain.store import StoreError, backup_instance, init_instance, utc_now
@@ -50,6 +50,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dir", default="~/Brains", dest="base_dir", help="Parent folder for ledgers (default ~/Brains).")
     sp.add_argument("--principal", default="", help="Owner full name.")
     sp.add_argument("--timezone", help="IANA timezone name.")
+    sp.add_argument(
+        "--scope",
+        default="personal",
+        choices=["personal", "work", "shared"],
+        help="Vault trust boundary (default 'personal'; use --scope work for a separate physical work vault or --scope shared for a 3-space ledger).",
+    )
     sp.add_argument("--no-connect", action="store_true", help="Create brain without modifying harness configs.")
     sp.add_argument("--import-sessions", action="store_true", help="Opt in to indexing local past sessions.")
     sp.add_argument("--agent", action="store_true", help="Agent mode (pairs cleanly with --json).")
@@ -76,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--expires-at", dest="expires_at")
     sp.add_argument("--valid-from", dest="valid_from")
     sp.add_argument("--standing", action="store_true")
-    sp.add_argument("--triggers", help="Comma-separated trigger tokens for standing constraints.")
+    sp.add_argument("--triggers", help="Required with --standing: comma-separated trigger phrases (for example 'force-push,database migrations').")
     sp.add_argument("--author")
     sp.add_argument("--agent", default="assistant")
     sp.add_argument("--next", dest="next_step", default="")
@@ -90,7 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("note", help="Ingest a reconciled v2 MemoryEvent with commit barrier, quarantine, and conflict detection.")
     sp.add_argument("text", help="Claim or event text.")
     sp.add_argument("--instance")
-    sp.add_argument("--space", default="personal", choices=["personal", "work", "general"])
+    sp.add_argument("--space", default=None, choices=["personal", "work", "general"], help="Optional space override (inferred from --project or vault scope if omitted).")
     sp.add_argument(
         "--kind",
         default="fact",
@@ -111,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["user_direct", "tool_verified", "file_canonical", "assistant_inferred", "untrusted_external"],
     )
     sp.add_argument("--standing", action="store_true")
-    sp.add_argument("--triggers", help="Comma-separated trigger words.")
+    sp.add_argument("--triggers", help="Required with --standing: comma-separated trigger phrases (for example 'force-push,database migrations').")
     sp.add_argument("--tags", help="Comma-separated tags.")
     sp.add_argument("--agent", default="assistant")
     sp.add_argument("--json", action="store_true", dest="as_json")
@@ -181,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("query")
     sp.add_argument("--instance")
     sp.add_argument("--mode", default="explicit_recall", choices=["auto_turn", "explicit_recall"])
-    sp.add_argument("--scope", "--space", dest="scope", choices=["personal", "work", "both", "unbound"])
+    sp.add_argument("--scope", "--space", dest="scope", choices=["personal", "work", "general", "both", "unbound"])
     sp.add_argument("--project")
     sp.add_argument("--as-of", dest="as_of")
     sp.add_argument("--max-tokens", type=int, default=400, dest="max_tokens")
@@ -193,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("query")
     sp.add_argument("--instance")
     sp.add_argument("--mode", default="explicit_recall", choices=["auto_turn", "explicit_recall"])
-    sp.add_argument("--scope", "--space", dest="scope", choices=["personal", "work", "both", "unbound"])
+    sp.add_argument("--scope", "--space", dest="scope", choices=["personal", "work", "general", "both", "unbound"])
     sp.add_argument("--project")
     sp.add_argument("--as-of", dest="as_of")
     sp.add_argument("--max-tokens", type=int, default=400, dest="max_tokens")
@@ -301,6 +307,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--label", default="backup")
     sp.add_argument("--json", action="store_true", dest="as_json")
 
+    sp = sub.add_parser("snippet", help="Print a copy-pasteable AGENTS.md / CLAUDE.md instruction block for this brain.")
+    sp.add_argument("--instance")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
     sp = sub.add_parser("serve", help="Run the read-only stdio MCP server.")
     sp.add_argument("--instance", required=True)
 
@@ -342,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_dir=ns.base_dir,
                 principal=ns.principal,
                 timezone_name=ns.timezone,
+                scope=ns.scope,
                 connect=not ns.no_connect,
                 import_sessions=ns.import_sessions,
                 yes=ns.yes,
@@ -392,10 +403,11 @@ def main(argv: list[str] | None = None) -> int:
         if ns.cmd == "note":
             trigs = tuple(t.strip() for t in (ns.triggers or "").split(",") if t.strip())
             tags = tuple(t.strip() for t in (ns.tags or "").split(",") if t.strip())
+            eff_note_space = ledger.resolve_instance_space(inst, project_id=ns.project, explicit_space=ns.space)
             ev = MemoryEvent(
                 event_id=ns.event_id or f"rec-note-{secrets.token_hex(6)}",
                 timestamp=utc_now(),
-                space=ns.space,
+                space=eff_note_space,
                 kind=ns.kind,
                 content=ns.text,
                 project=ns.project,
@@ -628,6 +640,11 @@ def main(argv: list[str] | None = None) -> int:
             res = doctor.run_doctor(inst, smoke=ns.smoke)
             _out(res, as_json=True)
             return 0 if res["ok"] else 1
+
+        if ns.cmd == "snippet":
+            text = render_agent_snippet(inst)
+            _out({"instance": str(inst), "snippet": text} if ns.as_json else text, as_json=ns.as_json)
+            return 0
 
         if ns.cmd == "backup":
             res = backup_instance(inst, ns.out, label=ns.label)

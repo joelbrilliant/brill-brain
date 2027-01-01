@@ -13,6 +13,7 @@
 # Usage:
 #   sh install-brill-brain-<version>.sh [--yes] [--principal NAME] [--name NAME]
 #                                   [--dir FOLDER] [--timezone ZONE]
+#                                   [--scope personal|work|shared]
 #                                   [--no-connect] [--import-sessions]
 set -eu
 
@@ -29,12 +30,13 @@ sha256() {
 }
 
 usage() {
-  say "usage: sh $0 [--yes] [--principal NAME] [--name NAME] [--dir FOLDER] [--timezone ZONE] [--no-connect] [--import-sessions]"
+  say "usage: sh $0 [--yes] [--principal NAME] [--name NAME] [--dir FOLDER] [--timezone ZONE] [--scope personal|work|shared] [--no-connect] [--import-sessions]"
   say "  --yes              install tool and apply setup after user consent (without --yes, previews plan only)"
   say "  --principal NAME   your name for confirmed memories"
   say "  --name SLUG        ledger name (default <first-name>-ledger or my-ledger)"
   say "  --dir FOLDER       folder for ledgers (default ~/Brains)"
   say "  --timezone ZONE    IANA timezone name (default auto-detected)"
+  say "  --scope SCOPE      vault trust boundary: personal (default), work, or shared"
   say "  --no-connect       create the brain without touching agent tool configs"
   say "  --import-sessions  opt in to indexing local past agent sessions (default off)"
 }
@@ -124,7 +126,7 @@ SHIM
 }
 
 main() {
-  YES=""; PRINCIPAL=""; HAVE_PRINCIPAL=""; NAME=""; DIR=""; ZONE=""; NO_CONNECT=""; IMPORT_SESSIONS=""
+  YES=""; PRINCIPAL=""; HAVE_PRINCIPAL=""; NAME=""; DIR=""; ZONE=""; SCOPE=""; NO_CONNECT=""; IMPORT_SESSIONS=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --yes) YES=1; shift ;;
@@ -134,6 +136,7 @@ main() {
       --name) [ $# -ge 2 ] || die "--name needs a name" 2; NAME="$2"; shift 2 ;;
       --dir) [ $# -ge 2 ] || die "--dir needs a folder" 2; DIR="$2"; shift 2 ;;
       --timezone) [ $# -ge 2 ] || die "--timezone needs a zone" 2; ZONE="$2"; shift 2 ;;
+      --scope) [ $# -ge 2 ] || die "--scope needs personal, work, or shared" 2; SCOPE="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option $1 (see --help)" 2 ;;
     esac
@@ -162,6 +165,7 @@ main() {
     [ -z "$NAME" ] || set -- "$@" --name "$NAME"
     [ -z "$DIR" ] || set -- "$@" --dir "$DIR"
     [ -z "$ZONE" ] || set -- "$@" --timezone "$ZONE"
+    [ -z "$SCOPE" ] || set -- "$@" --scope "$SCOPE"
     [ -z "$NO_CONNECT" ] || set -- "$@" --no-connect
     [ -z "$IMPORT_SESSIONS" ] || set -- "$@" --import-sessions
     say ""
@@ -181,6 +185,7 @@ main() {
   [ -z "$NAME" ] || set -- "$@" --name "$NAME"
   [ -z "$DIR" ] || set -- "$@" --dir "$DIR"
   [ -z "$ZONE" ] || set -- "$@" --timezone "$ZONE"
+  [ -z "$SCOPE" ] || set -- "$@" --scope "$SCOPE"
   [ -z "$NO_CONNECT" ] || set -- "$@" --no-connect
   [ -z "$IMPORT_SESSIONS" ] || set -- "$@" --import-sessions
 

@@ -337,14 +337,29 @@ def test_pass3_h6_h7_m5_config_strict_booleans_inline_comment_and_existing_previ
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("PATH", "")
 
-    # Default naming derives <first>-ledger from principal and seeds personal + work + general spaces!
+    # Default setup derives <first>-ledger from principal with bound 'personal' scope; --scope shared seeds all 3 spaces!
     plan_new = setup_cmd.run_setup(base_dir=fake_home / "Brains", principal="Alex Rivera", connect=False, yes=False)
     assert plan_new["plan"]["name"] == "alex-ledger"
+    assert plan_new["plan"]["scope"] == "personal"
     assert plan_new["plan"]["instance"].endswith("/alex-ledger")
     applied = setup_cmd.run_setup(base_dir=fake_home / "Brains", principal="Alex Rivera", connect=False, yes=True)
     inst = Path(applied["brain"]["instance"])
+    assert config.load_config(inst).scope == "personal"
     projs = {r["id"] for r in search.records_query(inst, "project")["rows"]}
-    assert {"personal", "work", "general"}.issubset(projs)
+    assert projs == {"personal", "general"}
+
+    shared_applied = setup_cmd.run_setup(
+        name="shared-ledger",
+        base_dir=fake_home / "Brains",
+        principal="Alex Rivera",
+        scope="shared",
+        connect=False,
+        yes=True,
+    )
+    shared_inst = Path(shared_applied["brain"]["instance"])
+    assert config.load_config(shared_inst).scope == "shared"
+    shared_projs = {r["id"] for r in search.records_query(shared_inst, "project")["rows"]}
+    assert {"personal", "work", "general"}.issubset(shared_projs)
 
     # H6: string "false" in brain.toml MUST raise ConfigError (never evaluate truthy!)
     bad_dir = tmp_path / "bad-bool"

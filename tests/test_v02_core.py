@@ -365,10 +365,28 @@ def test_chad_pass1_barrier_forget_depth_and_gate_regressions(tmp_path: Path):
     ledger.remember(wdir, key="sec.mode", value="strict", space="work", confirmed=True)
     with pytest.raises(ledger.LedgerError, match="ERR_TAINT_BLOCKED"):
         ledger.correct(wdir, "sec.mode", "loose", space="work", source_type="untrusted_external")
+    with pytest.raises(ledger.LedgerError, match="ERR_STANDING_TRIGGERS_REQUIRED"):
+        ledger.remember(wdir, "Never run job 0", kind="constraint", standing=True, confirmed=True, space="work")
     for idx in range(5):
-        ledger.remember(wdir, f"Never run job {idx}", kind="constraint", standing=True, confirmed=True, space="work")
+        ledger.remember(
+            wdir,
+            f"Never run job {idx}",
+            kind="constraint",
+            standing=True,
+            triggers=[f"job{idx}"],
+            confirmed=True,
+            space="work",
+        )
     with pytest.raises(ledger.LedgerError, match="ERR_STANDING_CAP"):
-        ledger.remember(wdir, "Never run job 5", kind="constraint", standing=True, confirmed=True, space="work")
+        ledger.remember(
+            wdir,
+            "Never run job 5",
+            kind="constraint",
+            standing=True,
+            triggers=["job5"],
+            confirmed=True,
+            space="work",
+        )
 
     # P1-4: forgetting topic present only in fact_override erases it & forgotten fact value cannot return via note()
     ledger.remember(wdir, key="ops.lane", value="GreenBase", space="work", confirmed=True)

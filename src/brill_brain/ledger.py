@@ -44,6 +44,7 @@ from brill_brain.truth import (
     row_to_truth_record,
     sanitize_reason_code,
     validate_record_id,
+    validate_standing_triggers,
 )
 
 REDACTED_MARKER = "[redacted]"
@@ -130,6 +131,12 @@ def resolve_space(
     if cfg.scope in ("personal", "work"):
         if clean_exp is not None and clean_exp != cfg.scope:
             raise LedgerError(f"ERR_SCOPE_MISMATCH: vault scope is {cfg.scope!r}, got {clean_exp!r}")
+        pid_check = sanitize_name(project_id)
+        if pid_check in ("personal", "work") and pid_check != cfg.scope:
+            raise LedgerError(
+                f"ERR_SCOPE_MISMATCH: vault scope is {cfg.scope!r}, cannot store --project {pid_check!r} here "
+                f"(create a separate vault with `brill-brain setup --name {pid_check}-ledger --scope {pid_check}`)"
+            )
         return cfg.scope  # type: ignore[return-value]
 
     if clean_exp is not None:
@@ -156,6 +163,23 @@ def resolve_space(
                 return str(prow["space"])  # type: ignore[return-value]
             parent = prow["parent_id"]
     return "general"
+
+
+def resolve_instance_space(
+    instance_dir: str | Path,
+    *,
+    project_id: str = "general",
+    explicit_space: str | None = None,
+) -> Space:
+    """Resolve effective space for CLI commands that construct a MemoryEvent before opening a write tx."""
+    from brill_brain.store import connect_ro
+
+    cfg = load_config(instance_dir)
+    con = connect_ro(instance_dir)
+    try:
+        return resolve_space(con, cfg, project_id=project_id, explicit_space=explicit_space)
+    finally:
+        con.close()
 
 
 def _ensure_project(
@@ -451,11 +475,16 @@ def remember(
             raise LedgerError("ERR_SECRET_REJECTED: secret material is not permitted in memory")
     if eff_source_type == "untrusted_external" and (kind in POLICY_KINDS or standing):
         raise LedgerError("ERR_TAINT_BLOCKED: untrusted_external cannot write policy or standing records")
+    validated_triggers: list[str] = []
     if standing:
         if is_fact or kind != "constraint":
             raise LedgerError("ERR_STANDING_INVALID: standing=True is permitted only on kind='constraint'")
         if not (confirmed and eff_source_type == "user_direct") or is_tentative:
             raise LedgerError("ERR_STANDING_PROVENANCE: standing constraints require confirmed user_direct provenance")
+        try:
+            validated_triggers = validate_standing_triggers(triggers)
+        except TruthValidationError as exc:
+            raise LedgerError(str(exc)) from exc
 
     try:
         vf_iso = normalize_iso_utc(valid_from)
@@ -737,7 +766,8 @@ def remember(
         )
         tag_list = list(dict.fromkeys([*(t.strip().lower() for t in tags if t.strip()), *([norm_subj] if norm_subj and eff_slot is None else [])]))
         key_list = list(dict.fromkeys(k.strip() for k in keys if k.strip()))
-        trig_list = list(dict.fromkeys(t.strip().lower() for t in triggers if t.strip()))
+        trig_list = validated_triggers if standing else list(dict.fromkeys(t.strip().lower() for t in triggers if t.strip()))
+        trig_json = json.dumps(trig_list)
         just_list = list(dict.fromkeys(j.strip() for j in justified_by if j.strip()))
 
         existing = None
@@ -773,6 +803,8 @@ def remember(
                 FROM records r JOIN sources s ON s.id = r.source_id
                 WHERE r.space = ? AND r.kind = ? AND r.project_id = ? AND r.title = ? AND r.body = ?
                   AND r.status = ? AND r.confidence = ? AND r.next_step = ? AND r.due_date = ? AND r.owner = ?
+                  AND r.standing = ? AND COALESCE(r.triggers_json, '[]') = ?
+                  AND COALESCE(r.subject, '') = ? AND COALESCE(r.valid_from, '') = ? AND COALESCE(r.expires_at, '') = ?
                   AND s.content = ? AND s.author = ?
                   AND r.status != 'forgotten'
                 ORDER BY r.updated_at DESC LIMIT 1
@@ -780,6 +812,8 @@ def remember(
                 (
                     eff_space, kind, pid, rec_title, body, rec_status, confidence,
                     next_step.strip(), due_date.strip(), owner.strip(),
+                    int(bool(standing)), trig_json,
+                    (norm_subj or ""), (vf_iso or ""), (ex_iso or ""),
                     src_body, src_author,
                 ),
             ).fetchone()
@@ -797,6 +831,11 @@ def remember(
             and existing["next_step"] == next_step.strip()
             and existing["due_date"] == due_date.strip()
             and existing["owner"] == owner.strip()
+            and int(existing["standing"] or 0) == int(bool(standing))
+            and str(existing["triggers_json"] or "[]") == trig_json
+            and str(existing["subject"] or "") == (norm_subj or "")
+            and str(existing["valid_from"] or "") == (vf_iso or "")
+            and str(existing["expires_at"] or "") == (ex_iso or "")
             and existing["source_content"] == src_body
             and existing["source_author"] == src_author
         ):

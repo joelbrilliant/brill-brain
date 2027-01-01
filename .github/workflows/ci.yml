@@ -45,7 +45,11 @@ jobs:
           if command -v shasum >/dev/null 2>&1; then shasum -a 256 -c SHA256SUMS; else sha256sum -c SHA256SUMS; fi
           sh install-brill-brain-*.sh --yes --principal "Alex Rivera" --no-connect
           brill-brain --version
-          brill-brain remember --key "cloud.dashboard_2fa" --value "Authenticator app enabled" --project work --confirmed --instance "$HOME/Brains/alex-ledger"
-          brill-brain recall "What is our dashboard 2FA setup?" --space work --instance "$HOME/Brains/alex-ledger" | grep -q "Authenticator app enabled"
-          brill-brain preview "Write a Python regex to parse ISO timestamps" --space work --instance "$HOME/Brains/alex-ledger" | grep -q "Nothing would load"
+          brill-brain remember "Prefer concise replies with runnable commands." --kind preference --confirmed --instance "$HOME/Brains/alex-ledger"
+          brill-brain recall "What are my communication preferences?" --instance "$HOME/Brains/alex-ledger" | grep -q "concise replies"
+          brill-brain preview "What are my travel preferences?" --instance "$HOME/Brains/alex-ledger" | grep -q "Nothing would load"
+          brill-brain remember --key "deploy.staging_url" --value "https://staging.example.com" --project app --confirmed --instance "$HOME/Brains/alex-ledger"
+          brill-brain recall "What is the staging URL?" --instance "$HOME/Brains/alex-ledger" | grep -q "staging.example.com"
+          brill-brain preview "Write a Python regex to parse ISO timestamps" --mode auto_turn --instance "$HOME/Brains/alex-ledger" | grep -q "Nothing would load"
+          brill-brain snippet --instance "$HOME/Brains/alex-ledger" | grep -q "brill-brain"
           brill-brain doctor --smoke --instance "$HOME/Brains/alex-ledger"

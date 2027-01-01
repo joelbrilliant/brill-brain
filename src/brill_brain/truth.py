@@ -297,6 +297,28 @@ def validate_strict_enum(value: str, allowed: frozenset[str], field_name: str) -
     return value
 
 
+def validate_standing_triggers(triggers: Sequence[str] | None) -> list[str]:
+    """Validate and normalise standing constraint triggers.
+
+    Rejects empty trigger lists and triggers made solely of 1-character or asking stopwords
+    so a caller cannot silently save a dead standing safety constraint.
+    """
+    from brill_brain import wording
+
+    clean = list(dict.fromkeys(str(t).strip().lower() for t in (triggers or ()) if str(t).strip()))
+    meaningful = [
+        t
+        for t in clean
+        if any(len(w) >= 2 and w not in wording.ASKING for w in wording.words(t))
+    ]
+    if not meaningful:
+        raise TruthValidationError(
+            'ERR_STANDING_TRIGGERS_REQUIRED: standing constraints require at least one meaningful '
+            '--triggers phrase (for example: --triggers "force-push,database migrations")'
+        )
+    return meaningful
+
+
 @dataclass(frozen=True)
 class MemoryEvent:
     event_id: str

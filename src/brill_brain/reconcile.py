@@ -40,6 +40,7 @@ from brill_brain.truth import (
     normalize_slug,
     parse_iso_utc,
     validate_record_id,
+    validate_standing_triggers,
     validate_strict_enum,
 )
 
@@ -953,6 +954,14 @@ def reconcile_event(
             action="reject_standing_cap",
             warnings=["standing_requires_human_constraint"],
         )
+    if event.standing:
+        try:
+            validate_standing_triggers(event.triggers)
+        except TruthValidationError as exc:
+            return ReconcileDecision(
+                action="reject_standing_triggers",
+                warnings=[str(exc)],
+            )
 
     content_hash = normalize_content_hash(event.content)
     tomb_ids_lower = {tid.lower() for tid in tombstoned_ids}

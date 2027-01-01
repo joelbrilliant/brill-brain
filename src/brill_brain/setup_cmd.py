@@ -11,7 +11,14 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
-from brill_brain.config import default_ledger_name, load_config, local_timezone, sanitize_name
+from brill_brain.config import (
+    VALID_INSTANCE_SCOPES,
+    ConfigError,
+    default_ledger_name,
+    load_config,
+    local_timezone,
+    sanitize_name,
+)
 from brill_brain.connect import (
     ConnectError,
     McpEntry,
@@ -43,12 +50,16 @@ def run_setup(
     base_dir: str | Path = "~/Brains",
     principal: str = "",
     timezone_name: str | None = None,
+    scope: str = "personal",
     connect: bool = True,
     import_sessions: bool = False,
     yes: bool = False,
     targets: list[str] | None = None,
     command: str | None = None,
 ) -> dict:
+    clean_scope = str(scope or "personal").strip().lower()
+    if clean_scope not in VALID_INSTANCE_SCOPES:
+        raise ConfigError(f"invalid setup scope {scope!r}; choose from {', '.join(VALID_INSTANCE_SCOPES)}")
     folder_name = sanitize_name(name) if name else default_ledger_name(principal)
     inst = (Path(base_dir).expanduser() / folder_name).resolve()
     tz = (timezone_name or local_timezone()).strip() or "UTC"
@@ -59,11 +70,13 @@ def run_setup(
         effective_name = existing_cfg.name
         effective_principal = existing_cfg.principal
         effective_tz = existing_cfg.timezone
+        effective_scope = existing_cfg.scope
         effective_import_sessions = bool(import_sessions) or existing_cfg.sessions.record
     else:
         effective_name = folder_name
         effective_principal = principal.strip()
         effective_tz = tz
+        effective_scope = clean_scope
         effective_import_sessions = bool(import_sessions)
 
     detected = detect_harnesses()
@@ -71,15 +84,18 @@ def run_setup(
     planned_changes = _preview_harness_changes(inst, effective_name, chosen_targets, command) if connect else []
 
     undo_cmd = format_undo_command(command or "brill-brain", inst)
+    snippet_cmd = f"{shlex.quote(command or 'brill-brain')} snippet --instance {shlex.quote(str(inst))}"
     plan = {
         "instance": str(inst),
         "name": effective_name,
         "principal": effective_principal,
         "timezone": effective_tz,
+        "scope": effective_scope,
         "connect_harnesses": chosen_targets if connect else [],
         "detected_harnesses": detected,
         "planned_config_changes": planned_changes,
         "import_past_sessions": effective_import_sessions,
+        "agent_snippet_command": snippet_cmd,
         "undo": {
             "disconnect": undo_cmd,
             "note": f"Your SQLite brain files stay at {shlex.quote(str(inst))} until you delete them yourself.",
@@ -99,6 +115,7 @@ def run_setup(
         name=effective_name,
         principal=effective_principal,
         timezone_name=effective_tz,
+        scope=effective_scope,
         record_sessions=True if import_sessions else None,
         exist_ok=True,
     )
@@ -137,5 +154,6 @@ def run_setup(
         "brain": init_res,
         "sessions": sess_res,
         "connect": connect_res,
+        "agent_snippet_command": snippet_cmd,
         "undo": undo,
     }

@@ -2620,11 +2620,68 @@ def _discover_semantic_fallback_candidates(
     return truth_verified[:top_k], by_ref
 
 
+_PREF_QUERY_TERMS = frozenset({"preference", "preferences"})
+_PREF_SCOPE_FILLER = frozenset({"personal", "work", "general", "user", "default", "own", "current"})
+_SELF_REF_RE = re.compile(r"\b(?:i|me|my|mine|we|our|ours)\b", re.I)
+_PREF_SUBJECT_ALIASES: dict[str, frozenset[str]] = {
+    "communication": frozenset({
+        "reply", "replies", "response", "responses", "answer", "answers",
+        "concise", "brief", "short", "verbose", "tone", "style", "message",
+        "messages", "writing", "write", "format", "formatted", "email", "slack",
+        "communicate", "communication", "comms", "direct", "plain",
+    }),
+    "comms": frozenset({
+        "reply", "replies", "response", "responses", "concise", "brief",
+        "short", "tone", "style", "message", "messages", "writing", "email", "slack",
+    }),
+    "writing": frozenset({
+        "reply", "replies", "response", "responses", "concise", "brief",
+        "short", "tone", "style", "prose", "markdown", "format", "write", "writing",
+    }),
+    "style": frozenset({
+        "reply", "replies", "response", "responses", "concise", "brief",
+        "short", "tone", "style", "format", "formatted", "writing",
+    }),
+    "coding": frozenset({
+        "code", "coding", "typescript", "javascript", "python", "pnpm", "npm",
+        "bun", "vitest", "jest", "lint", "test", "tests", "commit", "commits",
+        "pr", "prs", "git", "editor", "ide", "shell", "terminal", "strict",
+        "framework", "stack",
+    }),
+    "code": frozenset({
+        "code", "coding", "typescript", "javascript", "python", "pnpm", "npm",
+        "bun", "vitest", "jest", "commit", "commits", "pr", "prs", "strict", "style",
+    }),
+    "workflow": frozenset({
+        "commit", "commits", "pr", "prs", "git", "command", "commands",
+        "runnable", "terminal", "test", "tests", "workflow", "deploy",
+    }),
+}
+
+
+def _is_preference_inventory_query(q_analysis: QueryAnalysis) -> bool:
+    """True when an explicit_recall query asks about the user's saved preferences."""
+    if q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue:
+        return False
+    has_pref_term = any(
+        (not g.is_faint) and (g.term in _PREF_QUERY_TERMS or bool(set(g.lit) & _PREF_QUERY_TERMS))
+        for g in q_analysis.groups
+    )
+    if not has_pref_term:
+        return False
+    return bool(
+        _SELF_REF_RE.search(q_analysis.raw)
+        or q_analysis.has_memory_cue
+        or q_analysis.wh.focus_type in ("what", "which", "how")
+    )
+
+
 def _stage1_discover_and_hydrate(
     con: sqlite3.Connection,
     q_analysis: QueryAnalysis,
     stats: _VaultStats,
     *,
+    mode: RecallMode = "explicit_recall",
     v2_space: str | None,
     v1_proj_space: str | None,
     project: str | None,
@@ -2734,6 +2791,27 @@ def _stage1_discover_and_hydrate(
                         _add_ref(("fact", "general", str(r[0])), "expanded_or", 0.0)
             except sqlite3.Error:
                 pass
+
+    # 3B. Scoped preference discovery for explicit preference inventory queries (NEVER in auto_turn)
+    if mode == "explicit_recall" and _is_preference_inventory_query(q_analysis):
+        pref_where = ["kind = 'preference'", "status IN ('active','open','waiting','disputed')"]
+        pref_params: list[Any] = []
+        if stats.has_space_col and v2_space:
+            pref_where.append("space = ?")
+            pref_params.append(v2_space)
+        elif v1_proj_space:
+            pref_where.append("project_id = ?")
+            pref_params.append(v1_proj_space)
+        pref_cols = "id, space" if stats.has_space_col else "id"
+        try:
+            for r in con.execute(
+                f"SELECT {pref_cols} FROM records WHERE {' AND '.join(pref_where)} ORDER BY updated_at DESC LIMIT 25",
+                pref_params,
+            ).fetchall():
+                pspace = str(r[1]) if stats.has_space_col else "general"
+                _add_ref(("record", pspace, str(r[0])), "expanded_or", 0.0)
+        except sqlite3.Error:
+            pass
 
     # 4. FTS5 3-pass discovery (Pass 1 AND literal, Pass 2 AND expanded, Pass 3 OR expanded)
     active_groups = tuple(g for g in q_analysis.groups if not g.is_faint) or q_analysis.groups
@@ -3593,6 +3671,64 @@ def _evaluate_candidate(
     if contradicts_focus:
         return None, "focus_mismatch"
 
+    # Did the query explicitly name a different vault entity/project anchor that this candidate lacks?
+    vault_anchor_pool = stats.project_tokens | stats.key_prefixes
+    query_has_other_vault_anchor = bool(
+        not explicit_anchor
+        and any(g.term in vault_anchor_pool for g in asked_pred_groups)
+    )
+
+    # E2-pref: Bounded explicit_recall-only lookup over scoped kind='preference' records.
+    # Runs BEFORE generic E2/E4 so a bare 'preferences'->'prefer' hit cannot hijack a qualified
+    # preference question like 'What are my travel preferences?' or 'What are my coding preferences?'.
+    if _is_preference_inventory_query(q_analysis):
+        has_self_ref = bool(_SELF_REF_RE.search(q_analysis.raw) or q_analysis.has_memory_cue)
+        anchor_hit_set = set(anchor_matched_terms)
+        qualifiers = [
+            g
+            for g in q_analysis.groups
+            if not g.is_faint
+            and g.term not in _PREF_QUERY_TERMS
+            and not (set(g.lit) & _PREF_QUERY_TERMS)
+            and g.term not in _PREF_SCOPE_FILLER
+            and g.term not in anchor_hit_set
+        ]
+        cand_forms = surfaces.predicate_forms | surfaces.slot_leaf_forms | surfaces.entity_anchors
+
+        def _qual_matches(qg: QueryGroup) -> bool:
+            q_forms = set(qg.lit) | set(qg.syns) | {qg.term}
+            alias_forms = _PREF_SUBJECT_ALIASES.get(qg.term, frozenset())
+            return (
+                bool(q_forms & cand_forms)
+                or any(" " in t and _phrase_present(surfaces.full_folded_text, t) for t in q_forms)
+                or bool(alias_forms & cand_forms)
+            )
+
+        pref_other_anchor = bool(
+            not explicit_anchor
+            and any(
+                g.term in vault_anchor_pool and g.term not in _PREF_SUBJECT_ALIASES
+                for g in asked_pred_groups
+            )
+        )
+        if cand.kind == "preference" and not pref_other_anchor and not unmatched_named_entities:
+            if not qualifiers:
+                if has_self_ref:
+                    score = 4.5
+                    return _admit("E2_preference_inventory", "preference_match", "saved preference", anchored_flag=True)
+                return None, "below_gate"
+            if has_self_ref and all(_qual_matches(qg) for qg in qualifiers):
+                score = 5.0
+                return _admit(
+                    "E2_preference_subject",
+                    "preference_match",
+                    f"preference for {qualifiers[0].term}",
+                    anchored_flag=True,
+                )
+            return None, "below_gate"
+        if qualifiers and not any(_qual_matches(qg) for qg in qualifiers):
+            return None, "below_gate"
+
     # E2: Anchored (explicit entity anchor, unique slot, ambient project, or personal self-anchor)
     is_e2_anchored = explicit_anchor or unique_slot_anchor or ambient_project_anchor or personal_self_anchor
     if is_e2_anchored:
@@ -3668,13 +3804,6 @@ def _evaluate_candidate(
                 else:
                     reason = f"matched attribute {attr_label or anchor_label}"
                 return _admit("E2_anchored", "anchored_attribute", reason, anchored_flag=True)
-
-    # Did the query explicitly name a different vault entity/project anchor that this candidate lacks?
-    vault_anchor_pool = stats.project_tokens | stats.key_prefixes
-    query_has_other_vault_anchor = bool(
-        not explicit_anchor
-        and any(g.term in vault_anchor_pool for g in asked_pred_groups)
-    )
 
     # E4: Single-attribute personal / scope question (fixes C09 without 2-word unanchored floor!)
     if len(matched_pred_indices) >= 1 and generic_ratio <= 0.50 and not query_has_other_vault_anchor and not unmatched_named_entities:
@@ -4592,6 +4721,7 @@ def evaluate_vault_recall(
             con,
             q_analysis,
             stats,
+            mode=mode,
             v2_space=v2_space,
             v1_proj_space=v1_proj_space,
             project=project,
@@ -4803,10 +4933,14 @@ def evaluate_vault_recall(
             latency_ms=_elapsed_ms(),
         )
 
+    is_pref_list = bool(admitted) and all(
+        a.path in ("E2_preference_inventory", "E2_preference_subject") for a in admitted
+    )
+    eff_plural_list = bool(q_analysis.is_plural_list or is_pref_list)
     single_attr_focus = bool(
         q_analysis.wh_focus.focus_type in ("who", "what", "where", "when")
         and not q_analysis.wh_focus.is_multi_aspect
-        and not q_analysis.is_plural_list
+        and not eff_plural_list
     )
     q_terms = frozenset(
         w
@@ -4824,7 +4958,7 @@ def evaluate_vault_recall(
         max_items=max_items,
         label_scope=label_scope,
         single_attribute_focus=single_attr_focus,
-        is_plural_list=q_analysis.is_plural_list,
+        is_plural_list=eff_plural_list,
         query_terms=q_terms,
     )
     for k, v in packed.not_loaded.items():
