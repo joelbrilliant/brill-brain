@@ -1503,22 +1503,20 @@ def reconcile_turn_tombstones(
 
 
 def _title_backed_by_turn(title: str, turn_content: str) -> bool:
-    """True ONLY when the entire title matches whole Unicode word boundaries in turn_content (or is its exact '...' truncation prefix)."""
-    t_norm = " ".join(wording.fold(str(title or "")).split())
-    c_norm = " ".join(wording.fold(str(turn_content or "")).split())
+    """True ONLY when `title` matches the exact single-line text (or exact '...' prefix) of `turn_content`."""
+    t_norm = " ".join(str(title or "").split())
+    c_norm = " ".join(str(turn_content or "").split())
     if not t_norm or not c_norm:
         return False
+    if t_norm == c_norm:
+        return True
     if t_norm.endswith("..."):
         t_core = t_norm[:-3].rstrip()
-        if not t_core:
-            return False
         if len(t_core) >= 20 and c_norm.startswith(t_core):
             return True
-    else:
-        t_core = t_norm
-    pre = r"(?<![^\W_])" if t_core[0].isalnum() else ""
-    suf = r"(?![^\W_])" if t_core[-1].isalnum() else ""
-    return bool(re.search(f"{pre}{re.escape(t_core)}{suf}", c_norm))
+    if t_norm == safe_title_line(c_norm, fallback=""):
+        return True
+    return False
 
 
 _TITLE_PURE_STOPWORDS = frozenset({
@@ -1556,8 +1554,10 @@ def _title_is_tombstoned_in_session(
     tombstones: list[TurnTombstone],
     hmac_key: bytes | None,
     sess_hmacs: dict[int, set[str]],
+    *,
+    harness: str = "",
 ) -> bool:
-    """Return True if a session title leaks a forgotten turn or erased phrase without being fully backed by a surviving turn."""
+    """Return True if a session title leaks a forgotten turn or erased phrase without being backed verbatim by a surviving turn."""
     if not title:
         return False
     if _text_hits_erased_phrase(title, hmac_key, sess_hmacs):
@@ -1565,10 +1565,12 @@ def _title_is_tombstoned_in_session(
     surviving = [messages[i] for i in range(len(messages)) if i not in suppressed_indices]
     if any(_title_backed_by_turn(title, s[2]) for s in surviving):
         return False
-    # Whenever any turn in this session is suppressed and the title cannot be proved to come verbatim
-    # from surviving dialogue, rebuild it from surviving dialogue (handles English modal collisions,
-    # short names, CJK/non-spaced scripts, and custom titles uniformly).
+    # Whenever any turn in this session has been forgotten (suppressed now OR tombstoned in ledger/archive,
+    # even if the linked turn was removed before forget ran) and the title is neither backed verbatim by a
+    # surviving turn nor our safe fallback '<harness> session', rebuild it from surviving dialogue!
     if suppressed_indices:
+        return True
+    if tombstones and (not harness or title != f"{harness} session"):
         return True
     title_th24 = _title_hmac24(title, hmac_key)
     for t in tombstones:
@@ -1960,7 +1962,9 @@ def _purge_unpurged_session_turns_in_archive(
                         for rm in remaining:
                             if _text_matches_turn_hashes(str(rm["content"] or ""), hmac_key, {post_h}):
                                 discovered_updates.setdefault(tk, (set(), set(), set()))[1].add(_msg_key_h8(str(rm["msg_key"] or "")))
-            title_bad = _title_is_tombstoned_in_session(title, tuples, sup_idx, s_tombs, hmac_key, sess_hmacs)
+            title_bad = _title_is_tombstoned_in_session(
+                title, tuples, sup_idx, s_tombs, hmac_key, sess_hmacs, harness=harness
+            )
             disc_th: dict[str, set[str]] = {}
             if title_bad and title and title != f"{harness} session":
                 th24 = _title_hmac24(title, hmac_key)
@@ -2393,19 +2397,26 @@ def sync_sessions(
 
         for desc in descriptors:
             full_id = f"{desc.harness}:{desc.session_id}"
+            legacy_zero_id = ""
+            if desc.harness in ("claude", "codex") and desc.session_id in ("0", "0.0") and desc.source_path:
+                stem_id = f"{desc.harness}:{Path(desc.source_path).stem}"
+                if stem_id != full_id:
+                    legacy_zero_id = stem_id
             desc_cwds = _extract_cwds(desc.cwd, desc.cwds)
             if not _cwd_allowed(desc_cwds, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
                 skipped_excluded += 1
-                if full_id in known_by_id:
+                purge_ids = [pid for pid in (full_id, legacy_zero_id) if pid and pid in known_by_id]
+                if purge_ids:
                     con.execute("BEGIN IMMEDIATE")
-                    con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
-                    con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
-                    con.execute("DELETE FROM sessions WHERE id = ?", (full_id,))
-                    purged_excluded += 1
-                    purged_during_loop = True
-                    mark_pending_physical_scrub_in_tx(con, f"purged newly excluded session {full_id}")
+                    for pid in purge_ids:
+                        con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (pid,))
+                        con.execute("DELETE FROM messages WHERE session_fk = ?", (pid,))
+                        con.execute("DELETE FROM sessions WHERE id = ?", (pid,))
+                        purged_excluded += 1
+                        purged_during_loop = True
+                        mark_pending_physical_scrub_in_tx(con, f"purged newly excluded session {pid}")
+                        known_by_id.pop(pid, None)
                     con.commit()
-                    known_by_id.pop(full_id, None)
                 continue
             if desc.skip_reindex:
                 continue
@@ -2453,12 +2464,31 @@ def sync_sessions(
             if not is_fgt and full_id in live_fgt:
                 con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (full_id, utc_now()))
                 is_fgt = True
+            if not is_fgt and legacy_zero_id:
+                # Preserve v0.3.6 (50e7ef3) filename-stem session tombstones for numeric session_id=0 Claude/Codex files!
+                if (
+                    legacy_zero_id in live_fgt
+                    or con.execute("SELECT 1 FROM forgotten_sessions WHERE id = ?", (legacy_zero_id,)).fetchone() is not None
+                ):
+                    con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (legacy_zero_id, utc_now()))
+                    is_fgt = True
             if is_fgt:
                 con.commit()
                 continue
 
-            live_tombs = live_tombstones_by_sid.get(full_id, [])
+            live_tombs = list(live_tombstones_by_sid.get(full_id, []))
             live_hmacs = _merge_session_hmacs(full_id, live_hmacs_g, live_hmacs_s)
+            if legacy_zero_id:
+                if legacy_zero_id in live_tombstones_by_sid:
+                    live_tombs.extend(live_tombstones_by_sid[legacy_zero_id])
+                leg_hm = _merge_session_hmacs(legacy_zero_id, {}, live_hmacs_s)
+                for tc_l, hset_l in leg_hm.items():
+                    live_hmacs.setdefault(tc_l, set()).update(hset_l)
+                if legacy_zero_id in known_by_id:
+                    con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (legacy_zero_id,))
+                    con.execute("DELETE FROM messages WHERE session_fk = ?", (legacy_zero_id,))
+                    con.execute("DELETE FROM sessions WHERE id = ?", (legacy_zero_id,))
+                    known_by_id.pop(legacy_zero_id, None)
             before_cnt = len(kept)
             kept, filt_disc = _filter_incoming_messages_against_tombstones(
                 con,
@@ -3350,7 +3380,9 @@ def search_sessions(
         s_tombs = tombstones_by_sid.get(sid_t, [])
         if (s_tombs or sess_hm) and t_str:
             _sup_seqs, s_tups, s_sup_idx = _session_recon(sid_t)
-            if _title_is_tombstoned_in_session(t_str, s_tups, s_sup_idx, s_tombs, hmac_key, sess_hm):
+            if _title_is_tombstoned_in_session(
+                t_str, s_tups, s_sup_idx, s_tombs, hmac_key, sess_hm, harness=harness_t
+            ):
                 return safe_title_line(single_line(fallback_c), fallback=f"{harness_t} session")
         return t_str
 
@@ -3733,13 +3765,13 @@ def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int 
     ][:max_messages]
     item_d = dict(sess)
     raw_title = str(item_d.get("title") or "")
-    if _title_is_tombstoned_in_session(raw_title, tuples, sup_idx, s_tombs, hmac_key, sess_hm):
-        harness = str(item_d.get("harness") or "import")
+    harness_g = str(item_d.get("harness") or "import")
+    if _title_is_tombstoned_in_session(raw_title, tuples, sup_idx, s_tombs, hmac_key, sess_hm, harness=harness_g):
         if visible_msgs:
             fb_t = next((single_line(str(vm["content"] or "")) for vm in visible_msgs if str(vm["role"]) == "user"), single_line(str(visible_msgs[0]["content"] or "")))
-            item_d["title"] = safe_title_line(fb_t, fallback=f"{harness} session")
+            item_d["title"] = safe_title_line(fb_t, fallback=f"{harness_g} session")
         else:
-            item_d["title"] = f"{harness} session"
+            item_d["title"] = f"{harness_g} session"
     item_d["messages"] = visible_msgs
     return {
         "entity": "session",
@@ -4424,7 +4456,13 @@ def scrub_sessions_for_forget(
                     [str(mr["content"] or "") for mr in hit_msgs],
                     [str(mr["content"] or "") for mr in rem_msgs],
                 )
-            title_unbacked_on_scrub = bool(hit_msgs and title and not title_backed_by_survivor)
+            session_targeted_for_forget = bool(hit_msgs or s_key_meta or s_seqs or is_whole_link)
+            title_unbacked_on_scrub = bool(
+                session_targeted_for_forget
+                and title
+                and title != f"{harness} session"
+                and not title_backed_by_survivor
+            )
             should_scrub_title = (
                 title_unbacked_on_scrub
                 or title_whole_canary_hit
@@ -5381,8 +5419,9 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
                     (str(mr["msg_key"] or ""), str(mr["role"] or ""), str(mr["content"] or ""))
                 )
             seen_sids: set[str] = set()
-            for sr in con.execute("SELECT id, title FROM sessions").fetchall():
+            for sr in con.execute("SELECT id, harness, title FROM sessions").fetchall():
                 sid_s = str(sr["id"])
+                harness_s = str(sr["harness"] or "")
                 seen_sids.add(sid_s)
                 st = str(sr["title"] or "")
                 s_msgs = msgs_by_sid.get(sid_s, [])
@@ -5400,7 +5439,9 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
                         "sessions_query is blocked while forgotten turn purge is pending in restored archive; "
                         "run `brill-brain sessions sync` or re-import to finish purging"
                     )
-                if _title_is_tombstoned_in_session(st, s_msgs, sup_idx, s_tombs, hmac_key, s_hm):
+                if _title_is_tombstoned_in_session(
+                    st, s_msgs, sup_idx, s_tombs, hmac_key, s_hm, harness=harness_s
+                ):
                     raise RuntimeError(
                         "sessions_query is blocked while forgotten turn title purge is pending in restored archive; "
                         "run `brill-brain sessions sync` or re-import to finish purging"
