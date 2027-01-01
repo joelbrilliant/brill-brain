@@ -347,7 +347,7 @@ def _compile_bytes_canary_patterns(canaries: list[str]) -> list[re.Pattern[bytes
     patterns: list[re.Pattern[bytes]] = []
     seen: set[str] = set()
 
-    def _add_piece(piece: str) -> None:
+    def _add_piece(piece: str, *, allow_bounds: bool = True) -> None:
         parts = piece.split()
         if not parts:
             return
@@ -359,26 +359,40 @@ def _compile_bytes_canary_patterns(canaries: list[str]) -> list[re.Pattern[bytes
             return
         seen.add(k)
         body = rb"\s+".join(re.escape(p.encode("utf-8")) for p in parts)
-        use_bounds = len(parts) == 1 and len(collapsed) < 12
+        use_bounds = allow_bounds and not (len(parts) == 1 and len(collapsed) >= 12)
         if use_bounds and collapsed[0].isascii() and collapsed[0].isdigit():
-            pb = rb"(?<![A-Za-z0-9_+-])"
+            pb = (
+                rb"(?<![A-Za-z0-9_+-])"
+                rb"(?<!\xe2\x88\x92)"
+                rb"(?<![+-]\$)(?<![+-][A-Za-z]\$)(?<![+-][A-Za-z]{2}\$)(?<![+-][A-Za-z]{3}\$)"
+                rb"(?<!\xe2\x88\x92\$)"
+                rb"(?<![+-]\xe2\x82\xac)(?<![+-]\xc2\xa3)(?<![+-]\xc2\xa5)(?<![+-]\xe2\x82\xb9)"
+            )
         elif use_bounds and collapsed[0].isascii() and collapsed[0].isalnum():
             pb = rb"(?<![A-Za-z0-9_])"
         elif use_bounds and collapsed[0] in "$€£¥₹":
-            pb = rb"(?<![+-])"
+            pb = (
+                rb"(?<![+-])(?<!\xe2\x88\x92)"
+                rb"(?<![+-][A-Za-z])(?<![+-][A-Za-z]{2})(?<![+-][A-Za-z]{3})"
+            )
         else:
             pb = b""
-        sb = rb"(?![A-Za-z0-9_])(?!\+\+|#)" if (use_bounds and collapsed[-1].isascii() and collapsed[-1].isalnum()) else b""
+        if use_bounds and collapsed[-1].isascii() and collapsed[-1].isalnum():
+            sb = rb"(?![A-Za-z0-9_])(?!\+\+|#)"
+        elif use_bounds and collapsed[-1] == "+":
+            sb = rb"(?!\+)"
+        else:
+            sb = b""
         patterns.append(re.compile(rb"(?i)" + pb + body + sb))
 
     for c in canaries:
         if not c:
             continue
-        _add_piece(c)
+        _add_piece(c, allow_bounds=True)
         collapsed = " ".join(c.split())
         if len(collapsed) > 256:
-            _add_piece(collapsed[:120].strip())
-            _add_piece(collapsed[-120:].strip())
+            _add_piece(collapsed[:120].strip(), allow_bounds=False)
+            _add_piece(collapsed[-120:].strip(), allow_bounds=False)
     return patterns
 
 
