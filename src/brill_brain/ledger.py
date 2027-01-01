@@ -280,6 +280,26 @@ def _filter_erasure_canaries(raw_values: list[str] | tuple[str, ...]) -> list[st
     return out
 
 
+def _is_safe_digit_echo_canary(val: str) -> bool:
+    """Return True only for digit-bearing codes that phrase_tokens preserves without losing a sign or operator."""
+    from brill_brain.truth import phrase_tokens as _ptok
+
+    s = str(val or "").strip()
+    if len(s) < 4 or not any(ch.isdigit() for ch in s):
+        return False
+    if s[0] in "+-#$%<>=~" or s[-1] in "+#%<>=~":
+        return False
+    if re.search(r"(?:^|[\s(\[$€£¥])[+-]\d", s):
+        return False
+    low = s.lower()
+    if any(op in low for op in ("++", "--", "+=", "-=", "!=", "==", "<=", ">=", "c#", "f#")):
+        return False
+    toks = _ptok(s)
+    if not toks or sum(len(t) for t in toks) < 4:
+        return False
+    return True
+
+
 def _collect_source_links_and_canaries(
     con: sqlite3.Connection,
     source_ids: set[str],
@@ -806,17 +826,19 @@ def _upsert_session_turn_tombstone_in_tx(
     add_title_hashes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     add_erased_seqs: list[int] | tuple[int, ...] | set[int] | frozenset[int] = (),
     positional_key: bool = False,
+    primary_ts_h12: str = "",
     reason_code: str,
     actor: str,
     now: str,
     insert_if_missing: bool = True,
 ) -> None:
-    """Upsert ONE canonical content_tombstones row per (space, sid, orig_mk), merging hashes, |akh:, |sib:, |seq:, |pos, and |th: in place."""
+    """Upsert ONE canonical content_tombstones row per (space, sid, orig_mk), merging hashes, |akh:, |sib:, |seq:, |pos, |ts:, and |th: in place."""
     from brill_brain.sessions.store import (
         _parse_key_spec_erased_seqs as _parse_sess_erased_seqs,
         _parse_key_spec_meta as _parse_sess_meta,
         _parse_key_spec_positional as _parse_sess_positional,
         _parse_key_spec_title_hashes as _parse_sess_title_hashes,
+        _parse_key_spec_ts_h12 as _parse_sess_ts_h12,
         _split_tomb_hashes as _split_sess_hashes,
         format_turn_tombstone_target_id,
     )
@@ -846,6 +868,7 @@ def _upsert_session_turn_tombstone_in_tx(
         int(x) for x in add_erased_seqs if isinstance(x, int) and not isinstance(x, bool) and int(x) >= 1
     }
     merged_positional: bool = bool(positional_key)
+    merged_ts_h12: str = str(primary_ts_h12 or "").strip()
 
     for er in ex_rows:
         etid = str(er["target_id"] or "")
@@ -861,6 +884,9 @@ def _upsert_session_turn_tombstone_in_tx(
             merged_erased_seqs.update(_parse_sess_erased_seqs(ekey_part))
             if _parse_sess_positional(ekey_part):
                 merged_positional = True
+            ets = _parse_sess_ts_h12(ekey_part)
+            if ets and not merged_ts_h12:
+                merged_ts_h12 = ets
         for h_item in _split_sess_hashes(str(er["content_sha256"] or "")):
             if h_item not in merged_hashes:
                 merged_hashes.append(h_item)
@@ -880,6 +906,7 @@ def _upsert_session_turn_tombstone_in_tx(
         title_hashes=merged_title_hashes,
         erased_seqs=merged_erased_seqs,
         positional_key=merged_positional,
+        primary_ts_h12=merged_ts_h12,
     )
     new_ch = ",".join(merged_hashes)
 
@@ -963,6 +990,7 @@ def _mirror_linked_turn_tombstones_in_tx(
     from brill_brain.sessions.store import (
         _parse_key_spec_meta as _parse_sess_meta,
         _parse_key_spec_positional as _parse_sess_positional,
+        _parse_key_spec_ts_h12 as _parse_sess_ts_h12,
     )
 
     for ref in linked_refs:
@@ -984,6 +1012,7 @@ def _mirror_linked_turn_tombstones_in_tx(
             add_sib_h8s=sibs,
             add_from_h8s=froms,
             positional_key=_parse_sess_positional(key_part),
+            primary_ts_h12=_parse_sess_ts_h12(key_part),
             reason_code=reason_code,
             actor=actor,
             now=now,
@@ -1471,13 +1500,13 @@ def _finalize_forget_everywhere(
                     for lsid, dvals in digit_echo_canaries_by_sid.items():
                         filt_d = [
                             v for v in _filter_erasure_canaries(dvals)
-                            if len(v) >= 4 and any(ch.isdigit() for ch in v)
+                            if _is_safe_digit_echo_canary(v)
                             and not session_has_surviving_match(root, lsid, canaries=[v])
                         ]
                         if filt_d:
                             linked_echo_by_sid[lsid] = filt_d
                 elif raw_canaries:
-                    filt_d_all = [v for v in _filter_erasure_canaries(list(raw_canaries)) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                    filt_d_all = [v for v in _filter_erasure_canaries(list(raw_canaries)) if _is_safe_digit_echo_canary(v)]
                     if filt_d_all:
                         for lsid in _linked_session_ids(linked_refs):
                             safe_v = [v for v in filt_d_all if not session_has_surviving_match(root, lsid, canaries=[v])]
@@ -5155,7 +5184,7 @@ def forget(
                     digit_hmacs_by_sid_f: dict[str, list[list[object]]] = {}
                     if purge_mode == "linked":
                         for dsid, dcans in digit_by_sid_f.items():
-                            d_only = [v for v in _filter_erasure_canaries(dcans) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                            d_only = [v for v in _filter_erasure_canaries(dcans) if _is_safe_digit_echo_canary(v)]
                             if d_only:
                                 digit_hmacs_by_sid_f[dsid] = compute_canary_hmacs_in_tx(con, d_only)
                     pending_sess_gen = add_pending_session_scrub_in_tx(
@@ -5309,7 +5338,7 @@ def forget(
                     digit_hmacs_by_sid_r: dict[str, list[list[object]]] = {}
                     if purge_mode == "linked":
                         for dsid, dcans in digit_by_sid_r.items():
-                            d_only = [v for v in _filter_erasure_canaries(dcans) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                            d_only = [v for v in _filter_erasure_canaries(dcans) if _is_safe_digit_echo_canary(v)]
                             if d_only:
                                 digit_hmacs_by_sid_r[dsid] = compute_canary_hmacs_in_tx(con, d_only)
                     pending_sess_gen = add_pending_session_scrub_in_tx(
@@ -5980,7 +6009,7 @@ def forget_scoped(
                 pending_digit_by_sid_sc: dict[str, list[list[object]]] = {}
                 if eff_purge == "linked":
                     for dsid_s, dcans_s in scoped_digit_by_sid.items():
-                        d_only_s = [v for v in _filter_erasure_canaries(dcans_s) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                        d_only_s = [v for v in _filter_erasure_canaries(dcans_s) if _is_safe_digit_echo_canary(v)]
                         if dsid_s and d_only_s:
                             pending_digit_by_sid_sc[dsid_s] = compute_canary_hmacs_in_tx(con, d_only_s)
                 c_hmacs_sc = compute_canary_hmacs_in_tx(con, filt_scoped_canaries)
