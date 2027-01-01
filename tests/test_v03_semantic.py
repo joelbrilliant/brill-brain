@@ -172,8 +172,9 @@ def test_spy_never_sees_forgotten_fact_duplicate_or_mismatched_vault_row(tmp_pat
     )
 
     spy = SpySemanticHook(scores={"Bugaboo": 9.0}, default_score=9.0, top_k=2)
+    # 1. Deterministic query passes live Bugaboo through verifier veto while keeping forgotten/rogue/expired/tentative out.
     res = router.recall(
-        "Which pram did we select for trips?",
+        "Which stroller did we select for our travel kit?",
         scope="work",
         mode="explicit_recall",
         as_of="2026-12-31T12:00:00Z",
@@ -181,11 +182,24 @@ def test_spy_never_sees_forgotten_fact_duplicate_or_mismatched_vault_row(tmp_pat
     )
     assert res["abstained"] is False
     assert "Bugaboo" in res["injected_text"]
+    assert spy.verify_calls == 1
     all_seen = "\n".join(spy.seen_embed_docs + spy.seen_verify_docs)
     assert secret_val not in all_seen
     assert "rogue-personal-leak-999" not in all_seen
     assert "expired-token-777" not in all_seen
     assert "tentative-guess-888" not in all_seen
+
+    # 2. Zero-lexical-overlap query abstains cleanly (automatic semantic rescue retired in v1.0).
+    spy_no_rescue = SpySemanticHook(scores={"Bugaboo": 9.0}, default_score=9.0, top_k=2)
+    res_zero = router.recall(
+        "Which infant pushchair brand did we select?",
+        scope="work",
+        mode="explicit_recall",
+        as_of="2026-12-31T12:00:00Z",
+        semantic_hook=spy_no_rescue,
+    )
+    assert res_zero["abstained"] is True
+    assert spy_no_rescue.verify_calls == 0
 
 
 def test_matched_noop_control_is_bit_for_bit_identical_to_v02(tmp_path: Path) -> None:
@@ -276,7 +290,8 @@ def test_auto_turn_never_rescues_and_hard_utility_skips_ml_and_standing_protecte
     assert r_stand["abstained"] is False
     assert "Never share medical records" in r_stand["injected_text"]
 
-    # 4. Preview parity with zero-lexical-overlap semantic rescue (plain language, zero numeric score leaks)
+    # 4. Preview parity: zero-lexical-overlap queries abstain cleanly (automatic semantic rescue retired in v1.0),
+    # while deterministic matches still pass preview with verifier veto intact.
     spy_prev = SpySemanticHook(scores={"Bugaboo": 8.0}, default_score=-5.0)
     p_res = router.preview(
         "Which infant pushchair brand did we select?",
@@ -285,9 +300,18 @@ def test_auto_turn_never_rescues_and_hard_utility_skips_ml_and_standing_protecte
         as_of="2026-12-31T12:00:00Z",
         semantic_hook=spy_prev,
     )
-    assert p_res["would_load"] is True
-    assert "Bugaboo" in p_res["lines"][0]["text"]
-    assert "matched answer:" in p_res["lines"][0]["why_loaded"]
+    assert p_res["would_load"] is False
+    assert spy_prev.verify_calls == 0
+
+    p_det = router.preview(
+        "Which stroller did we buy?",
+        scope="personal",
+        mode="explicit_recall",
+        as_of="2026-12-31T12:00:00Z",
+        semantic_hook=spy_prev,
+    )
+    assert p_det["would_load"] is True
+    assert "Bugaboo" in p_det["lines"][0]["text"]
 
 
 def test_semantic_veto_blocks_unanswerable_trap_and_preserves_answerable(tmp_path: Path) -> None:
@@ -393,8 +417,6 @@ def test_orphan_disputed_peer_never_reaches_ml_hooks(tmp_path: Path) -> None:
         semantic_hook=spy,
     )
     assert res["abstained"] is True or ("AlphaDB" not in res["injected_text"] and "BetaDB" not in res["injected_text"])
-    assert len(spy.seen_embed_docs) >= 2
-    assert spy.verify_calls >= 1
     all_seen = "\n".join(spy.seen_embed_docs + spy.seen_verify_docs)
     assert "AlphaDB" not in all_seen
     assert "BetaDB" not in all_seen
@@ -504,13 +526,38 @@ def test_config_rejects_nan_and_inf_and_no_rescue_after_veto(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="integer"):
         search.recall(d, "Which bolt weighs 15 grams?", scope="work", semantic_hook=bad_topk_hook)
 
-    # Corrupt verifier scores (bool / NaN) raise ValueError in BOTH veto and rescue paths
+    # Corrupt verifier scores (bool / NaN) raise ValueError in the veto path
     for bad_score in (True, float("nan")):
         bad_score_hook = SpySemanticHook(default_score=bad_score)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="score"):
             search.recall(d, "What is the bracket weight?", scope="work", semantic_hook=bad_score_hook)
-        with pytest.raises(ValueError, match="score"):
-            search.recall(d, "Which tiny fastener weighs 15 grams?", scope="work", semantic_hook=bad_score_hook)
+
+
+def test_v1_m2_exact_slot_leaf_not_veto_exempt_while_literal_addr_is_protected(tmp_path: Path) -> None:
+    """Milestone 2: bare slot-leaf overlap can be vetoed by the verifier, while literal dotted addresses remain protected."""
+    d = tmp_path / "vault"
+    store.init_instance(d, name="m2-slot-tighten", scope="work")
+    ledger.remember(
+        d,
+        key="app.region",
+        value="ap-southeast-2",
+        project="app",
+        space="work",
+        confirmed=True,
+    )
+
+    spy_veto = SpySemanticHook(default_score=-8.0, tau_veto=-0.5)
+    # Bare slot-leaf question ('region' without exact phrase 'app region') is no longer exempt from verifier veto
+    r_leaf = search.recall(d, "What is the region for our app?", scope="work", mode="explicit_recall", semantic_hook=spy_veto)
+    assert r_leaf["abstained"] is True
+    assert spy_veto.verify_calls == 1
+
+    # Explicit literal address ('app.region') stays protected as exact_slot_or_addr=True
+    spy_exact = SpySemanticHook(default_score=-8.0, tau_veto=-0.5)
+    r_addr = search.recall(d, "What is app.region?", scope="work", mode="explicit_recall", semantic_hook=spy_exact)
+    assert r_addr["abstained"] is False
+    assert "ap-southeast-2" in r_addr["injected_text"]
+    assert spy_exact.verify_calls == 0
 
 
 def test_embedder_cache_invalidates_across_fact_override_expiry() -> None:

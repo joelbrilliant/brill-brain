@@ -2496,128 +2496,6 @@ def _require_finite_score(raw_score: Any) -> float:
     return val
 
 
-def _has_valid_reciprocal_peers(
-    cand: CandidateItem,
-    by_ref: dict[tuple[str, str, str], CandidateItem],
-) -> bool:
-    """True when a non-disputed item or a disputed item with ALL reciprocal peers live in by_ref."""
-    if cand.status != "disputed":
-        return True
-    if not cand.conflicts_with:
-        return False
-    for pid in cand.conflicts_with:
-        peer = by_ref.get(("record", cand.space, pid))
-        if peer is None or peer.status != "disputed" or cand.id not in peer.conflicts_with:
-            return False
-    return True
-
-
-def _discover_semantic_fallback_candidates(
-    con: sqlite3.Connection,
-    query: str,
-    stats: _VaultStats,
-    semantic_hook: Any,
-    *,
-    v2_space: str | None,
-    v1_proj_space: str | None,
-    now_ts: float,
-    include_tentative: bool,
-    max_scan: int = 2500,
-) -> tuple[list[CandidateItem], dict[tuple[str, str, str], CandidateItem]]:
-    """Truth-verified Stage-1.5 dense fallback: EVERY candidate passes _hydrate_and_evaluate_refs first."""
-    all_refs: dict[tuple[str, str, str], tuple[str, float]] = {}
-    try:
-        if stats.has_space_col:
-            if v2_space:
-                for r in con.execute(
-                    "SELECT id, space FROM records WHERE space = ? AND status IN ('active','open','waiting','disputed') AND epistemic = 'settled' ORDER BY updated_at DESC LIMIT ?",
-                    (v2_space, max_scan),
-                ).fetchall():
-                    all_refs[("record", str(r[1]), str(r[0]))] = ("expanded_or", 0.0)
-                for r in con.execute(
-                    "SELECT key, space FROM facts WHERE space = ? AND status IN ('current','disputed') AND epistemic = 'settled' ORDER BY updated_at DESC LIMIT ?",
-                    (v2_space, max_scan),
-                ).fetchall():
-                    all_refs[("fact", str(r[1]), str(r[0]))] = ("expanded_or", 0.0)
-            else:
-                for r in con.execute(
-                    "SELECT id, space FROM records WHERE status IN ('active','open','waiting','disputed') AND epistemic = 'settled' ORDER BY updated_at DESC LIMIT ?",
-                    (max_scan,),
-                ).fetchall():
-                    all_refs[("record", str(r[1]), str(r[0]))] = ("expanded_or", 0.0)
-                for r in con.execute(
-                    "SELECT key, space FROM facts WHERE status IN ('current','disputed') AND epistemic = 'settled' ORDER BY updated_at DESC LIMIT ?",
-                    (max_scan,),
-                ).fetchall():
-                    all_refs[("fact", str(r[1]), str(r[0]))] = ("expanded_or", 0.0)
-        elif v1_proj_space:
-            for r in con.execute(
-                "SELECT id FROM records WHERE project_id = ? AND status IN ('active','open','waiting','disputed') ORDER BY updated_at DESC LIMIT ?",
-                (v1_proj_space, max_scan),
-            ).fetchall():
-                all_refs[("record", "general", str(r[0]))] = ("expanded_or", 0.0)
-            for r in con.execute(
-                "SELECT key FROM facts WHERE project_id = ? AND status IN ('current','disputed') ORDER BY updated_at DESC LIMIT ?",
-                (v1_proj_space, max_scan),
-            ).fetchall():
-                all_refs[("fact", "general", str(r[0]))] = ("expanded_or", 0.0)
-        else:
-            for r in con.execute(
-                "SELECT id FROM records WHERE status IN ('active','open','waiting','disputed') ORDER BY updated_at DESC LIMIT ?",
-                (max_scan,),
-            ).fetchall():
-                all_refs[("record", "general", str(r[0]))] = ("expanded_or", 0.0)
-            for r in con.execute(
-                "SELECT key FROM facts WHERE status IN ('current','disputed') ORDER BY updated_at DESC LIMIT ?",
-                (max_scan,),
-            ).fetchall():
-                all_refs[("fact", "general", str(r[0]))] = ("expanded_or", 0.0)
-    except sqlite3.Error:
-        return [], {}
-
-    if not all_refs:
-        return [], {}
-
-    discard_counts: dict[str, int] = defaultdict(int)
-    truth_verified, by_ref = _hydrate_and_evaluate_refs(
-        con,
-        all_refs,
-        stats,
-        v2_space=v2_space,
-        v1_proj_space=v1_proj_space,
-        now_ts=now_ts,
-        include_tentative=include_tentative,
-        not_loaded=discard_counts,
-    )
-    if not truth_verified:
-        return [], {}
-
-    # Exclude orphaned disputed claims BEFORE they can ever reach embedders or verifiers!
-    truth_verified = [c for c in truth_verified if _has_valid_reciprocal_peers(c, by_ref)]
-    if not truth_verified:
-        return [], {}
-
-    _, _, top_k = _validate_semantic_hook_params(semantic_hook)
-    if semantic_hook.has_embedder() and len(truth_verified) > top_k:
-        ref_map: dict[str, CandidateItem] = {}
-        rank_input: list[tuple[str, str]] = []
-        for cand in truth_verified:
-            rkey = f"{cand.entity}:{cand.space}:{cand.id}"
-            ref_map[rkey] = cand
-            rank_input.append((rkey, _candidate_doc_text(cand)))
-        try:
-            seq_row = con.execute("SELECT coalesce(max(seq), 0) FROM write_log").fetchone()
-            write_seq = int(seq_row[0]) if seq_row else 0
-        except sqlite3.Error:
-            write_seq = 0
-        vault_key = f"{_db_identity(con)}:{v2_space or v1_proj_space or 'all'}"
-        top_keys = semantic_hook.rank_candidates(vault_key, write_seq, query, rank_input, top_k)
-        ranked = [ref_map[k] for k in top_keys if k in ref_map]
-        return ranked, by_ref
-
-    return truth_verified[:top_k], by_ref
-
-
 _PREF_QUERY_TERMS = frozenset({"preference", "preferences", "pref", "prefs"})
 _PREF_SCOPE_FILLER = frozenset({
     "personal", "general", "user", "default", "own", "current",
@@ -3587,7 +3465,6 @@ def _evaluate_candidate(
                 exact_slot_or_addr=bool(
                     literal_addr_hit is not None
                     or (exact_phrase_hit is not None and not contradicts_focus)
-                    or exact_slot_leaf_hit
                 ),
                 matched_pred_idf=raw_matched_pred_idf,
                 contradicts_focus=contradicts_focus,
@@ -4826,13 +4703,12 @@ def evaluate_vault_recall(
             if mode == "explicit_recall" and admitted:
                 admitted = _apply_unanchored_flood_guard(admitted, not_loaded)
 
-        # Optional opt-in local semantic hook (strictly downstream of truth.py, strictly upstream of packing!)
+        # Optional opt-in local semantic verifier veto (strictly downstream of truth.py, strictly upstream of packing).
+        # Automatic semantic rescue is retired in v1.0: deterministic recall abstains cleanly when no evidence meets the bar.
         hard_utility = q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue
         if active_hook is not None and active_hook.has_verifier() and not hard_utility and _is_specific_question(q):
             assert hook_params is not None
-            tau_veto, tau_rescue, hook_top_k = hook_params
-            had_deterministic_admitted = bool(admitted)
-            vetoed_refs: set[tuple[str, str, str]] = set()
+            tau_veto, _tau_rescue, _hook_top_k = hook_params
             if admitted:
                 protected = [a for a in admitted if a.is_standing or a.exact_slot_or_addr]
                 verifiable = [a for a in admitted if not (a.is_standing or a.exact_slot_or_addr)]
@@ -4844,94 +4720,9 @@ def evaluate_vault_recall(
                         if score_val < tau_veto:
                             not_loaded["below_gate"] = not_loaded.get("below_gate", 0) + 1
                             reject_reasons["below_gate"] += 1
-                            vetoed_refs.add((adm.candidate.entity, adm.candidate.space, adm.candidate.id))
                         else:
                             kept.append(adm)
                     admitted = protected + kept
-
-            # Empty-only explicit rescue (NEVER runs in auto_turn; NEVER runs after vetoing an existing deterministic answer!)
-            if mode == "explicit_recall" and not had_deterministic_admitted and not admitted:
-                rescue_cap = max(8, hook_top_k)
-                rescue_pool: list[CandidateItem] = []
-                rescue_seen: set[tuple[str, str, str]] = set(vetoed_refs)
-                rescue_by_ref: dict[tuple[str, str, str], CandidateItem] = dict(eligible_by_ref)
-
-                # Put dense-ranked truth-verified candidates FIRST so Stage-1 FTS5 distractors never crowd them out!
-                if active_hook.has_embedder() or not eligible:
-                    fb_items, fb_by_ref = _discover_semantic_fallback_candidates(
-                        con,
-                        q,
-                        stats,
-                        active_hook,
-                        v2_space=v2_space,
-                        v1_proj_space=v1_proj_space,
-                        now_ts=now_ts,
-                        include_tentative=include_tentative,
-                    )
-                    rescue_by_ref.update(fb_by_ref)
-                    for cand in fb_items:
-                        if not _has_valid_reciprocal_peers(cand, rescue_by_ref):
-                            continue
-                        rk = (cand.entity, cand.space, cand.id)
-                        if rk not in rescue_seen:
-                            rescue_seen.add(rk)
-                            rescue_pool.append(cand)
-
-                for cand in eligible:
-                    if not _has_valid_reciprocal_peers(cand, rescue_by_ref):
-                        continue
-                    rk = (cand.entity, cand.space, cand.id)
-                    if rk not in rescue_seen:
-                        rescue_seen.add(rk)
-                        rescue_pool.append(cand)
-
-                rescue_pool = rescue_pool[: max(12, rescue_cap + 4)]
-                if rescue_pool:
-                    r_scores = active_hook.verify_candidates(q, [_candidate_doc_text(c) for c in rescue_pool])
-                    rescued_scored: list[tuple[float, AdmittedItem]] = []
-                    for cand, sc in zip(rescue_pool, r_scores):
-                        score_val = _require_finite_score(sc.score)
-                        if score_val < tau_rescue:
-                            continue
-                        peers_tuple: tuple[CandidateItem, ...] = ()
-                        if cand.status == "disputed":
-                            if not cand.conflicts_with:
-                                continue
-                            p_list: list[CandidateItem] = []
-                            ok_peers = True
-                            for pid in cand.conflicts_with:
-                                peer = rescue_by_ref.get(("record", cand.space, pid))
-                                if peer is None or peer.status != "disputed" or cand.id not in peer.conflicts_with:
-                                    ok_peers = False
-                                    break
-                                p_list.append(peer)
-                            if not ok_peers or not p_list:
-                                continue
-                            peers_tuple = tuple(p_list)
-                        why_txt = f"matched answer: {sc.span}" if sc.span else "semantic answer match"
-                        rescued_scored.append(
-                            (
-                                float(sc.score),
-                                AdmittedItem(
-                                    candidate=cand,
-                                    score=float(sc.score) + 15.0,
-                                    path="semantic_rescue",
-                                    match_reason=why_txt,
-                                    reason_code="semantic_rescue",
-                                    focus_matched=True,
-                                    anchored=True,
-                                    is_standing=False,
-                                    is_override=cand.is_override,
-                                    is_disputed=(cand.status == "disputed"),
-                                    dispute_peers=peers_tuple,
-                                    explicit_anchored=True,
-                                ),
-                            )
-                        )
-                    if rescued_scored:
-                        rescued_scored.sort(key=lambda pair: pair[0], reverse=True)
-                        take = 3 if q_analysis.is_plural_list else 1
-                        admitted = [adm for _, adm in rescued_scored[:take]]
     finally:
         if own_con:
             con.close()
