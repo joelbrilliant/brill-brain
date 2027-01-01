@@ -467,7 +467,7 @@ def discover_claude(root: Path, known: Known = None) -> list[SessionDescriptor]:
         descriptors.append(
             SessionDescriptor(
                 harness="claude",
-                session_id=_extract_explicit_msg_id(found, "sessionId") or path.stem,
+                session_id=str(found.get("sessionId") or path.stem),
                 source_path=str(path),
                 fingerprint=fp,
                 title=title or path.stem,
@@ -526,7 +526,7 @@ def discover_codex(root: Path, known: Known = None) -> list[SessionDescriptor]:
         descriptors.append(
             SessionDescriptor(
                 harness="codex",
-                session_id=_extract_explicit_msg_id(meta, "id", "session_id") or path.stem,
+                session_id=str(meta.get("id") or meta.get("session_id") or path.stem),
                 source_path=str(path),
                 fingerprint=fp,
                 title=safe_title_line(path.stem, fallback="codex session"),
