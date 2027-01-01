@@ -182,10 +182,12 @@ _MAX_VALID_TS = 4102444800.0  # 2100-01-01T00:00:00Z
 def _normalize_epoch_seconds(val: float) -> float:
     if not (val == val) or val <= 0.0:
         return 0.0
-    if val > 1e14:
+    if val > 1e17:
         val = val / 1e9
+    elif val > 1e14:
+        val = val / 1e6
     elif val > 1e11:
-        val = val / 1000.0
+        val = val / 1e3
     if val <= 0.0 or val > _MAX_VALID_TS:
         return 0.0
     return float(val)

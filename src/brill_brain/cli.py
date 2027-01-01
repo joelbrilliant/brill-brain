@@ -147,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--purge-sessions",
         choices=["linked", "matching", "all"],
-        default="linked",
+        default=None,
         dest="purge_sessions",
         help="Session archive scrub scope: linked turns only (default), all matching turns, or all sessions in vault.",
     )
@@ -468,7 +468,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "forget":
-            eff_purge = "matching" if (getattr(ns, "everywhere", False) and ns.purge_sessions == "linked") else ns.purge_sessions
+            explicit_purge = ns.purge_sessions
+            if explicit_purge is None and getattr(ns, "everywhere", False):
+                explicit_purge = "matching"
             if ns.topic is not None or ns.all_in_space:
                 res = ledger.forget_scoped(
                     inst,
@@ -478,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
                     forget_all_in_space=ns.all_in_space,
                     reason=ns.reason,
                     actor=ns.agent,
-                    purge_sessions=("all" if ns.all_in_space and ns.purge_sessions == "linked" and not getattr(ns, "everywhere", False) else eff_purge),
+                    purge_sessions=explicit_purge,
                 )
             else:
                 if not ns.target:
@@ -490,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
                     project=ns.project,
                     reason=ns.reason,
                     agent=ns.agent,
-                    purge_sessions=eff_purge,
+                    purge_sessions=explicit_purge or "linked",
                 )
             _out(res, as_json=True)
             return 0

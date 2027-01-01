@@ -11,7 +11,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from brill_brain import truth, wording
 from brill_brain.config import load_config
@@ -158,6 +158,12 @@ def _ledger_session_guards(instance_dir: str | Path) -> tuple[set[str], dict[str
     Fails closed if brain.sqlite3 cannot be opened or queried.
     """
     try:
+        cfg = load_config(instance_dir)
+    except Exception:
+        cfg = None
+    is_shared_vault = (str(getattr(cfg, "scope", "shared") or "shared").strip().lower() == "shared")
+
+    try:
         lcon = connect_ledger_ro(instance_dir)
     except Exception as exc:
         raise StoreError(f"cannot verify session tombstones in brain.sqlite3: {exc}") from exc
@@ -174,14 +180,17 @@ def _ledger_session_guards(instance_dir: str | Path) -> tuple[set[str], dict[str
                 tid = str(tr["target_id"] or "")
                 if "#key:" in tid:
                     sid_part, key_part = tid.split("#key:", 1)
-                    if sid_part and key_part:
-                        fgt_turns.setdefault(sid_part, set()).add(key_part)
+                    decoded_key = unquote(key_part)
+                    if sid_part and decoded_key:
+                        fgt_turns.setdefault(sid_part, set()).add(decoded_key)
         except sqlite3.OperationalError:
             pass
 
         hmac_key = read_vault_hmac_key(lcon)
         hmacs_by_len: dict[int, set[str]] = {}
-        if hmac_key is not None:
+        # Shared 3-space ledgers share one unscoped session archive: never apply space-scoped ledger
+        # phrase tombstones globally across unrelated personal/work chats!
+        if hmac_key is not None and not is_shared_vault:
             try:
                 for er in lcon.execute("SELECT token_count, phrase_hmac FROM erased_phrase_tombstones").fetchall():
                     tc = int(er["token_count"])
@@ -191,7 +200,7 @@ def _ledger_session_guards(instance_dir: str | Path) -> tuple[set[str], dict[str
             except sqlite3.OperationalError:
                 pass
 
-        pending_scrubs = list_pending_session_scrubs(lcon)
+        pending_scrubs = [] if is_shared_vault else list_pending_session_scrubs(lcon)
         return fgt_sessions, fgt_turns, hmac_key, hmacs_by_len, pending_scrubs
     except sqlite3.Error as exc:
         raise StoreError(f"cannot read session tombstones from brain.sqlite3: {exc}") from exc
@@ -558,13 +567,20 @@ def sync_sessions(
             }
             if fgt_msg_keys or fgt_msg_hashes or live_hmacs:
                 before_cnt = len(kept)
+
+                def _msg_hash_blocked(raw_text: str) -> bool:
+                    if not fgt_msg_hashes or truth.is_trivial_scalar_value(raw_text):
+                        return False
+                    if truth.normalize_content_hash(raw_text) in fgt_msg_hashes:
+                        return True
+                    if live_hmac_key is not None and compute_content_hmac(live_hmac_key, raw_text) in fgt_msg_hashes:
+                        return True
+                    return False
+
                 kept = [
                     m for m in kept
                     if m.message_key not in fgt_msg_keys
-                    and (
-                        truth.is_trivial_scalar_value(m.content)
-                        or truth.normalize_content_hash(m.content) not in fgt_msg_hashes
-                    )
+                    and not _msg_hash_blocked(m.content)
                     and not _text_hits_erased_phrase(m.content, live_hmac_key, live_hmacs)
                 ]
                 if (len(kept) < before_cnt or fgt_msg_keys or _text_hits_erased_phrase(safe_title, live_hmac_key, live_hmacs)) and kept:
@@ -651,14 +667,25 @@ def _validate_session_id(raw: str) -> str:
     return s
 
 
-def _sanitize_msg_key(raw_key: object, *, role: str, content: str) -> str:
-    """Return a secret-free, stable message key (content-derived when ID-less so deletions never shift keys)."""
+def _sanitize_msg_key(
+    raw_key: object,
+    *,
+    role: str,
+    content: str,
+    idless_counts: dict[str, int] | None = None,
+) -> str:
+    """Return a secret-free, stable message key (occurrence-disambiguated content hash when ID-less)."""
     raw = str(raw_key or "").strip() if raw_key is not None else ""
     if raw:
         if contains_secret(raw):
             return "k:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
         return raw[:128]
-    return "h:" + hashlib.sha256(f"{role}:{content}".encode("utf-8")).hexdigest()[:16]
+    base = "h:" + hashlib.sha256(f"{role}:{content}".encode("utf-8")).hexdigest()[:16]
+    if idless_counts is not None:
+        occ = idless_counts.get(base, 0) + 1
+        idless_counts[base] = occ
+        return base if occ == 1 else f"{base}:{occ}"
+    return base
 
 
 def _extract_import_text(raw_content: object) -> str | None:
@@ -699,6 +726,7 @@ def _parse_jsonl_import_sessions(
                 "started_at": 0.0,
                 "updated_at": 0.0,
                 "messages": [],
+                "idless_counts": {},
             }
         return buckets[key]
 
@@ -763,7 +791,12 @@ def _parse_jsonl_import_sessions(
                     if not content:
                         continue
                     ts = parse_timestamp(m.get("timestamp") or m.get("created_at") or m.get("date")) or st
-                    mkey = _sanitize_msg_key(m.get("msg_key") or m.get("id"), role=role, content=content)
+                    mkey = _sanitize_msg_key(
+                        m.get("msg_key") or m.get("id"),
+                        role=role,
+                        content=content,
+                        idless_counts=bucket["idless_counts"],
+                    )
                     bucket["messages"].append((mkey, role, content, ts))
             else:
                 role = str(row.get("role") or "").strip().lower()
@@ -771,7 +804,12 @@ def _parse_jsonl_import_sessions(
                     content = _extract_import_text(row.get("content"))
                     if content:
                         ts = parse_timestamp(row.get("timestamp") or row.get("created_at") or row.get("date")) or st
-                        mkey = _sanitize_msg_key(row.get("msg_key") or row.get("id"), role=role, content=content)
+                        mkey = _sanitize_msg_key(
+                            row.get("msg_key") or row.get("id"),
+                            role=role,
+                            content=content,
+                            idless_counts=bucket["idless_counts"],
+                        )
                         bucket["messages"].append((mkey, role, content, ts))
 
     out: list[dict] = []
@@ -967,13 +1005,20 @@ def import_sessions_jsonl(
             }
             if fgt_msg_keys or fgt_msg_hashes or live_hmacs:
                 before_cnt = len(kept)
+
+                def _imp_msg_hash_blocked(raw_text: str) -> bool:
+                    if not fgt_msg_hashes or truth.is_trivial_scalar_value(raw_text):
+                        return False
+                    if truth.normalize_content_hash(raw_text) in fgt_msg_hashes:
+                        return True
+                    if live_hmac_key is not None and compute_content_hmac(live_hmac_key, raw_text) in fgt_msg_hashes:
+                        return True
+                    return False
+
                 kept = [
                     m for m in kept
                     if m.message_key not in fgt_msg_keys
-                    and (
-                        truth.is_trivial_scalar_value(m.content)
-                        or truth.normalize_content_hash(m.content) not in fgt_msg_hashes
-                    )
+                    and not _imp_msg_hash_blocked(m.content)
                     and not _text_hits_erased_phrase(m.content, live_hmac_key, live_hmacs)
                 ]
                 if not kept:
@@ -1192,8 +1237,8 @@ def search_sessions(
             passes: list[tuple[bool, bool]] = [(True, True), (True, False)]
             if len(groups) > 1:
                 passes.append((False, False))
-            # Decouple internal candidate pool from `limit` so limit=5 is a strict prefix of limit=10.
-            fetch_cap = max(limit * 8, 96)
+            # Decouple internal candidate pool from `limit` so ranking is prefix-invariant across limits.
+            fetch_cap = max(512, limit * 8)
             for req_all, lit_only in passes:
                 expr = _expr(req_all, literal_only=lit_only)
                 if not expr:
@@ -1339,7 +1384,7 @@ def search_sessions(
                     vkey = f"sessions:{Path(instance_dir).expanduser().resolve()}"
                     ts_tag = f":{int(max_timestamp)}" if max_timestamp is not None else ""
                     rev_tag = f"{fp_hasher.hexdigest()[:20]}:{len(items)}:{max_msg_id}{ts_tag}"
-                    dense_top_k = min(len(items), max(limit * 24, 240))
+                    dense_top_k = min(len(items), max(2000, limit * 24))
                     has_scored_api = hasattr(hook, "rank_candidates_scored")
                     scored: list[tuple[str, float | None]] = []
                     try:
@@ -1545,9 +1590,9 @@ def collect_session_canaries(
     instance_dir: str | Path,
     session_id: str,
     *,
-    max_canaries: int = 32,
+    max_canaries: int | None = None,
 ) -> list[str]:
-    """Collect non-trivial erased text values from a session BEFORE deletion for disk-byte erasure proof."""
+    """Collect ALL non-trivial erased text values from a session BEFORE deletion for complete verification."""
     sid = session_id.split("#", 1)[0].strip()
     con = _connect_ro(instance_dir)
     if con is None:
@@ -1558,18 +1603,24 @@ def collect_session_canaries(
         sess = con.execute("SELECT title FROM sessions WHERE id = ?", (sid,)).fetchone()
         if sess is not None:
             raw_t = str(sess["title"] or "").strip()
-            if len(raw_t) >= 4 and not truth.is_trivial_scalar_value(raw_t):
+            if len(raw_t) >= 2 and not truth.is_trivial_scalar_value(raw_t):
                 seen.add(raw_t.lower())
                 out.append(raw_t)
-        rows = con.execute(
-            "SELECT content FROM messages WHERE session_fk = ? ORDER BY seq LIMIT ?",
-            (sid, max_canaries * 2),
-        ).fetchall()
+        if max_canaries is not None:
+            rows = con.execute(
+                "SELECT content FROM messages WHERE session_fk = ? ORDER BY seq LIMIT ?",
+                (sid, max_canaries * 2),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT content FROM messages WHERE session_fk = ? ORDER BY seq",
+                (sid,),
+            ).fetchall()
         for r in rows:
-            if len(out) >= max_canaries:
+            if max_canaries is not None and len(out) >= max_canaries:
                 break
             txt = str(r["content"] or "").strip()
-            if len(txt) < 4 or truth.is_trivial_scalar_value(txt):
+            if len(txt) < 2 or truth.is_trivial_scalar_value(txt):
                 continue
             low = txt.lower()
             if low in seen:
@@ -1607,8 +1658,8 @@ def resolve_session_turn_ref(instance_dir: str | Path, raw_ref: str) -> str:
         ).fetchone()
         if row and row["msg_key"]:
             mk = str(row["msg_key"]).strip()
-            if mk and not contains_secret(mk) and "#" not in mk:
-                return f"{sid}#key:{mk}"
+            if mk and not contains_secret(mk):
+                return f"{sid}#key:{quote(mk, safe=':_-.')}"
     except sqlite3.Error:
         pass
     finally:
@@ -1696,6 +1747,7 @@ def scrub_sessions_for_forget(
     linked_refs: list[str] | tuple[str, ...] = (),
     canary_values: list[str] | tuple[str, ...] = (),
     purge_mode: str = "linked",
+    hmac_key: bytes | None = None,
     timeout: float = 5.0,
 ) -> dict:
     """Purge promoted session links (and optionally matching/all turns) from same-vault sessions.sqlite3.
@@ -1736,7 +1788,7 @@ def scrub_sessions_for_forget(
         if suffix is None:
             whole_targets.add(sid)
         elif suffix.startswith("key:"):
-            key_targets.setdefault(sid, set()).add(suffix[4:])
+            key_targets.setdefault(sid, set()).add(unquote(suffix[4:]))
         else:
             seq_targets.setdefault(sid, set()).add(int(suffix))
 
@@ -1862,13 +1914,28 @@ def scrub_sessions_for_forget(
                 turns_scrubbed += len(s_msgs)
             else:
                 hit_ids = {int(mr["id"]) for mr in hit_msgs}
+                eff_hmac_key = hmac_key
+                if eff_hmac_key is None:
+                    try:
+                        lcon_k = connect_ledger_ro(instance_dir)
+                        try:
+                            eff_hmac_key = read_vault_hmac_key(lcon_k)
+                        finally:
+                            lcon_k.close()
+                    except Exception:
+                        eff_hmac_key = None
                 for mr in hit_msgs:
                     raw_c = str(mr["content"] or "")
                     mkey = str(mr["msg_key"] or "")
                     scrubbed_turn_ids.append(f"{sid}#{mr['seq']}")
                     if raw_c:
                         scrubbed_texts.append(raw_c)
-                    chash = "" if truth.is_trivial_scalar_value(raw_c) else truth.normalize_content_hash(raw_c)
+                    if truth.is_trivial_scalar_value(raw_c):
+                        chash = ""
+                    elif eff_hmac_key is not None:
+                        chash = compute_content_hmac(eff_hmac_key, raw_c)
+                    else:
+                        chash = truth.normalize_content_hash(raw_c)
                     con.execute(
                         """
                         INSERT OR REPLACE INTO forgotten_messages (session_fk, msg_key, content_sha256, forgotten_at)
@@ -1921,7 +1988,7 @@ def scrub_sessions_for_forget(
         "purged_session_ids": sorted(purged_session_ids),
         "forgotten_turn_records": forgotten_turn_records,
         "unlinked_session_matches": unlinked_matches,
-        "scrubbed_texts": scrubbed_texts[:64],
+        "scrubbed_texts": scrubbed_texts,
         "remaining_messages": remaining_messages,
         "physical_scrub_complete": phys_ok,
         "physical_scrub_detail": detail,
@@ -2121,15 +2188,30 @@ def _check_ledger_lifecycle_suppression(
             for pr in con.execute(f"SELECT id FROM projects WHERE {sp_clause}", sp_params).fetchall():
                 proj_ids.add(str(pr[0]))
             cand_slots: set[str] = set(q_dotted)
-            # Construct candidate dotted slots from natural-language query terms (e.g. "sprint sponsorship" -> "sprint.sponsorship").
+            # Construct 2-, 3-, and 4-segment candidate dotted/underscored slots from query terms
+            # (e.g. "sprint sponsorship manager" -> "sprint.sponsorship.manager", "sprint.sponsorship_manager").
             toks_small = q_ordered_tokens[:8]
-            for i in range(len(toks_small)):
-                for j in range(len(toks_small)):
-                    if i != j:
-                        cand_slots.add(f"{toks_small[i]}.{toks_small[j]}")
+            n_toks = len(toks_small)
+            for i in range(n_toks):
                 if has_first_person:
                     for pref in _SELF_SLOT_PREFIXES:
                         cand_slots.add(f"{pref}.{toks_small[i]}")
+                for j in range(n_toks):
+                    if i == j:
+                        continue
+                    cand_slots.add(f"{toks_small[i]}.{toks_small[j]}")
+                    if has_first_person:
+                        for pref in _SELF_SLOT_PREFIXES:
+                            cand_slots.add(f"{pref}.{toks_small[i]}.{toks_small[j]}")
+                            cand_slots.add(f"{pref}.{toks_small[i]}_{toks_small[j]}")
+                    for k in range(n_toks):
+                        if k == i or k == j:
+                            continue
+                        cand_slots.add(f"{toks_small[i]}.{toks_small[j]}.{toks_small[k]}")
+                        cand_slots.add(f"{toks_small[i]}.{toks_small[j]}_{toks_small[k]}")
+                        cand_slots.add(f"{toks_small[i]}_{toks_small[j]}.{toks_small[k]}")
+            for start_i in range(max(0, n_toks - 3)):
+                cand_slots.add(".".join(toks_small[start_i : start_i + 4]))
             for dtok in cand_slots:
                 fsh = truth.fact_slot_tombstone_hash(dtok)
                 if fsh and fsh in tomb_subj_hashes:
@@ -2333,6 +2415,17 @@ def explicit_recall_session_fallback(
             break
         lines_out.append(line)
         used_tokens = cand_tokens
+        raw_hit_title = str(hit.get("title") or "")
+        safe_hit_title = raw_hit_title
+        if raw_hit_title:
+            title_tomb_hit = False
+            if tomb_hashes and not truth.is_trivial_scalar_value(raw_hit_title):
+                if truth.normalize_content_hash(raw_hit_title) in tomb_hashes:
+                    title_tomb_hit = True
+                elif hmac_key is not None and compute_content_hmac(hmac_key, raw_hit_title) in tomb_hashes:
+                    title_tomb_hit = True
+            if title_tomb_hit or _text_hits_erased_phrase(raw_hit_title, hmac_key, hmacs_by_len):
+                safe_hit_title = f"{str(hit.get('harness') or 'session')} session"
         items_out.append({
             "id": hit_id,
             "entity": "session",
@@ -2342,7 +2435,7 @@ def explicit_recall_session_fallback(
             "session_id": str(hit["session_id"]),
             "harness": str(hit.get("harness") or ""),
             "date": date,
-            "title": str(hit.get("title") or ""),
+            "title": safe_hit_title,
             "role": role,
             "text": clipped,
             "line": line,

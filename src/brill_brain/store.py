@@ -614,12 +614,17 @@ def init_instance(
     exist_ok: bool = False,
 ) -> dict:
     """Create (or update opt-in flags on) a brill-brain v2 instance with schema, starter projects, brain.toml, ROUTER.md, and OVERVIEW.md."""
-    root = Path(instance_dir).expanduser().resolve()
+    raw_root = Path(instance_dir).expanduser()
+    reject_vault_symlinks(raw_root, DB_FILENAME)
+    for cfg_name in ("brain.toml", "ROUTER.md", "OVERVIEW.md"):
+        if (raw_root / cfg_name).is_symlink():
+            raise StoreError(f"refusing symlinked vault file: {raw_root / cfg_name}")
+    root = raw_root.resolve()
     brain_name = sanitize_name(name or root.name or default_ledger_name(principal))
     tz = (timezone_name or local_timezone()).strip() or "UTC"
 
     root.mkdir(parents=True, exist_ok=True)
-    db = root / DB_FILENAME
+    db = reject_vault_symlinks(root, DB_FILENAME)
     toml_path = root / "brain.toml"
     router_path = root / "ROUTER.md"
 

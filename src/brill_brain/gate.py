@@ -702,11 +702,14 @@ class _VaultStats:
 
 _IDF_CACHE_LOCK = threading.Lock()
 _IDF_CACHE: OrderedDict[tuple, _VaultStats] = OrderedDict()
+_IDF_CACHE_EPOCH = 0
 
 
 def clear_idf_cache() -> None:
-    """Clear process-local vault IDF cache (primarily for tests)."""
+    """Clear process-local vault IDF cache and advance cache epoch so in-flight builds cannot repopulate stale stats."""
+    global _IDF_CACHE_EPOCH
     with _IDF_CACHE_LOCK:
+        _IDF_CACHE_EPOCH += 1
         _IDF_CACHE.clear()
 
 
@@ -828,6 +831,7 @@ def _get_vault_stats(
 
     cache_key = (db_id, scope, space_filter or "*", sig, bool(include_tentative))
     with _IDF_CACHE_LOCK:
+        build_epoch = _IDF_CACHE_EPOCH
         cached = _IDF_CACHE.get(cache_key)
         if cached is not None and cached.prev_transition_ts <= now_ts < cached.next_transition_ts:
             _IDF_CACHE.move_to_end(cache_key)
@@ -848,12 +852,13 @@ def _get_vault_stats(
         has_redacted_sources=sig[8] > 0,
     )
     with _IDF_CACHE_LOCK:
-        for old_k in [k for k in list(_IDF_CACHE.keys()) if k and k[0] == db_id and k != cache_key]:
-            _IDF_CACHE.pop(old_k, None)
-        _IDF_CACHE[cache_key] = stats
-        _IDF_CACHE.move_to_end(cache_key)
-        while len(_IDF_CACHE) > IDF_CACHE_MAX_ENTRIES:
-            _IDF_CACHE.popitem(last=False)
+        if build_epoch == _IDF_CACHE_EPOCH:
+            for old_k in [k for k in list(_IDF_CACHE.keys()) if k and k[0] == db_id and k != cache_key]:
+                _IDF_CACHE.pop(old_k, None)
+            _IDF_CACHE[cache_key] = stats
+            _IDF_CACHE.move_to_end(cache_key)
+            while len(_IDF_CACHE) > IDF_CACHE_MAX_ENTRIES:
+                _IDF_CACHE.popitem(last=False)
     return stats
 
 

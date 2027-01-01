@@ -577,11 +577,17 @@ class ConfiguredSemanticHook:
         top_k: int,
         *,
         cache_tag: str | None = None,
-    ) -> list[tuple[str, float]]:
-        return []
+    ) -> list[tuple[str, float | None]]:
+        if self._embedder is None:
+            return []
+        if hasattr(self._embedder, "rank_scored"):
+            return self._embedder.rank_scored(vault_key, write_seq, query, items, top_k, cache_tag=cache_tag)
+        ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
+        return [(cid, None) for cid in ranked_ids]
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
-        return None
+        if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):
+            self._embedder.clear_vault_cache(vault_key)
 
     def verify_candidates(
         self,

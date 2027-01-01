@@ -256,14 +256,14 @@ def fact_slot_tombstone_hash(fact_key: str | None) -> str | None:
     return normalize_content_hash(f"fact:{clean_key}")
 
 
-_PHRASE_TOK_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_PHRASE_TOK_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 def phrase_tokens(text: str | None) -> list[str]:
-    """Normalize text to lowercase alphanumeric tokens for keyed HMAC sliding-window tombstones."""
+    """Normalize text to lowercase Unicode word/digit tokens for keyed HMAC sliding-window tombstones."""
     if not text:
         return []
-    return _PHRASE_TOK_RE.findall(str(text).lower())
+    return _PHRASE_TOK_RE.findall(str(text).casefold())
 
 
 TRIVIAL_SCALAR_HASHES: frozenset[str] = frozenset(
