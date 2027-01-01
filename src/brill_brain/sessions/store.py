@@ -16,6 +16,7 @@ from brill_brain.config import load_config
 from brill_brain.sessions.adapters import (
     ADAPTER_VERSION,
     SECRET_PATTERNS as _SECRET_PATTERNS,
+    UNSAFE_CWD_SENTINEL,
     SessionDescriptor,
     SessionRoots,
     contains_secret,
@@ -267,10 +268,18 @@ def _cwd_allowed(
         raw_list: tuple[str, ...] = (cwd_or_cwds,) if cwd_or_cwds else ()
     else:
         raw_list = tuple(cwd_or_cwds)
-    paths = [p for p in (_normalize_cwd_path(x) for x in raw_list) if p is not None]
-    if not paths:
+    if not raw_list:
         # Fail closed whenever workspace boundaries are configured and the session has no recorded cwd.
         return False
+    paths: list[Path] = []
+    for raw in raw_list:
+        if raw == UNSAFE_CWD_SENTINEL:
+            # A secret-shaped cwd could not be retained safely -> fail closed under workspace boundaries!
+            return False
+        cand = _normalize_cwd_path(raw)
+        if cand is None:
+            return False
+        paths.append(cand)
     if exclude_prefixes and any(
         _path_under_prefix(cand, pref) for cand in paths for pref in exclude_prefixes
     ):
@@ -335,15 +344,17 @@ def sync_sessions(
         )
         purged_excluded = 0
         if include_prefixes or exclude_prefixes:
-            violating = [
-                str(r["id"])
-                for r in con.execute("SELECT id, cwd, cwds_json FROM sessions").fetchall()
-                if not _cwd_allowed(
-                    _extract_cwds(r["cwd"], _decode_cwds_json(r["cwds_json"])),
-                    include_prefixes=include_prefixes,
-                    exclude_prefixes=exclude_prefixes,
-                )
-            ]
+            violating: list[str] = []
+            for r in con.execute("SELECT id, cwd, cwds_json, adapter_version, source_path FROM sessions").fetchall():
+                cwds_all = _extract_cwds(r["cwd"], _decode_cwds_json(r["cwds_json"]))
+                if not _cwd_allowed(cwds_all, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
+                    violating.append(str(r["id"]))
+                elif int(r["adapter_version"] or 0) < ADAPTER_VERSION:
+                    # Legacy pre-v5 rows only captured the first cwd; if the source transcript is gone,
+                    # we cannot verify later cwds -> fail closed and purge.
+                    sp = str(r["source_path"] or "")
+                    if not sp or not Path(sp).is_file():
+                        violating.append(str(r["id"]))
             if violating:
                 con.execute("BEGIN IMMEDIATE")
                 for sid in violating:
@@ -422,8 +433,11 @@ def sync_sessions(
                 kept.append(m)
 
             safe_title = _safe_title(desc, kept)
-            safe_cwd = "" if contains_secret(desc.cwd or "") else (desc.cwd or "")
-            safe_cwds = [c for c in desc_cwds if not contains_secret(c)]
+            safe_cwd = "" if (desc.cwd == UNSAFE_CWD_SENTINEL or contains_secret(desc.cwd or "")) else (desc.cwd or "")
+            safe_cwds = [
+                UNSAFE_CWD_SENTINEL if (c == UNSAFE_CWD_SENTINEL or contains_secret(c)) else c
+                for c in desc_cwds
+            ]
 
             # Atomic re-check of tombstones inside BEGIN IMMEDIATE so an interleaved `forget` NEVER loses!
             con.execute("BEGIN IMMEDIATE")

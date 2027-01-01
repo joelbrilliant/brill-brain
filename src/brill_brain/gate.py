@@ -1091,19 +1091,8 @@ def _build_vault_stats(
             continue
         fkey = str(frow["key"])
         fval = str(frow["value"] or "")
-        if tomb_space_ids or tomb_space_hashes:
-            f_chash = (
-                str(frow["content_sha256"] or "")
-                if "content_sha256" in fact_cols
-                else ""
-            ) or truth.normalize_content_hash(fval)
-            f_val_hash = truth.normalize_content_hash(fval)
-            if (
-                (fspace, fkey.lower()) in tomb_space_ids
-                or (f_chash and (fspace, f_chash) in tomb_space_hashes)
-                or (f_val_hash and (fspace, f_val_hash) in tomb_space_hashes)
-            ):
-                continue
+        if tomb_space_ids and (fspace, fkey.lower()) in tomb_space_ids:
+            continue
         if "valid_from" in fact_cols:
             try:
                 vf = truth.parse_iso_utc(frow["valid_from"]) if frow["valid_from"] else None
@@ -2201,6 +2190,7 @@ def _hydrate_and_evaluate_refs(
             all_ids_lower = sorted({
                 *(rid.lower() for rid in rec_rows_by_id.keys()),
                 *(str(fr["key"]).lower() for fr in fact_rows),
+                *(str(ov["id"]).lower() for ovs in overrides_by_space_key.values() for ov in ovs),
             })
             all_hashes: set[str] = set()
             for r in rec_rows_by_id.values():
@@ -2288,18 +2278,13 @@ def _hydrate_and_evaluate_refs(
     eligible_candidates: list[CandidateItem] = []
     eligible_by_ref: dict[tuple[str, str, str], CandidateItem] = {}
 
-    # 6A. Evaluate facts
+    # 6A. Evaluate facts (key/override-ID tombstones only on read so forgetting one key never hides
+    # an unrelated surviving fact or override that happens to share the same value string).
     for frow in fact_rows:
         fkeys_set = set(frow.keys())
         fspace = str(frow["space"]) if "space" in fkeys_set else "general"
         fkey = str(frow["key"])
-        f_chash = (str(frow["content_sha256"] or "") if "content_sha256" in fkeys_set else "") or truth.normalize_content_hash(str(frow["value"] or ""))
-        f_val_hash = truth.normalize_content_hash(str(frow["value"] or ""))
-        if (
-            (fspace, fkey.lower()) in tomb_space_ids
-            or (f_chash and (fspace, f_chash) in tomb_space_hashes)
-            or (f_val_hash and (fspace, f_val_hash) in tomb_space_hashes)
-        ):
+        if (fspace, fkey.lower()) in tomb_space_ids:
             not_loaded["forgotten"] += 1
             continue
         fstatus = str(frow["status"])
@@ -2309,9 +2294,13 @@ def _hydrate_and_evaluate_refs(
         if "epistemic" in fkeys_set and str(frow["epistemic"]) == "tentative" and not include_tentative:
             not_loaded["tentative"] += 1
             continue
+        live_ovs = [
+            ov for ov in overrides_by_space_key.get((fspace, fkey), [])
+            if (fspace, str(ov["id"]).lower()) not in tomb_space_ids
+        ]
         fview = truth.evaluate_fact_truth(
             frow,
-            overrides_by_space_key.get((fspace, fkey), []),
+            live_ovs,
             now_ts=now_ts,
             include_tentative=include_tentative,
         )
@@ -2330,12 +2319,6 @@ def _hydrate_and_evaluate_refs(
             else:
                 not_loaded["below_gate"] += 1
             continue
-
-        if fview.is_override:
-            ov_val_hash = truth.normalize_content_hash(fview.value)
-            if ov_val_hash and (fspace, ov_val_hash) in tomb_space_hashes:
-                not_loaded["forgotten"] += 1
-                continue
 
         if fview.source_id in redacted_sources:
             not_loaded["redacted"] += 1

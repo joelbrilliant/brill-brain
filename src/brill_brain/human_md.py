@@ -739,18 +739,16 @@ def render_overview_md(instance_dir: str | Path, *, now_ts: float | None = None)
                     )
             per_space_snapshots.append((sp, sp_snapshot))
 
-        # Load fact overrides grouped by (space, fact_key.lower()), dropping tombstoned overrides within their own space.
+        # Load fact overrides grouped by (space, fact_key.lower()), dropping tombstoned overrides by ID/key only.
         overrides_by_fact: dict[tuple[str, str], list[sqlite3.Row]] = {}
         try:
             for ov in con.execute("SELECT * FROM fact_overrides WHERE status = 'active'").fetchall():
                 ov_space = str(ov["space"])
                 ov_id = str(ov["id"])
                 ov_key = str(ov["fact_key"])
-                ov_hash = normalize_content_hash(str(ov["value"] or ""))
                 if (
                     (ov_space, ov_id.lower()) in fact_tomb_keys
                     or (ov_space, ov_key.lower()) in fact_tomb_keys
-                    or (ov_hash and (ov_space, ov_hash) in tomb_space_hashes)
                 ):
                     continue
                 overrides_by_fact.setdefault((ov_space, ov_key.lower()), []).append(ov)
@@ -897,8 +895,6 @@ def render_overview_md(instance_dir: str | Path, *, now_ts: float | None = None)
         if (
             fstatus == "forgotten"
             or (fspace, fkey.lower()) in fact_tomb_keys
-            or (raw_fhash and (fspace, raw_fhash) in tomb_space_hashes)
-            or (val_fhash and (fspace, val_fhash) in tomb_space_hashes)
         ):
             if not large_facts_mode:
                 forgotten_count += 1
@@ -1426,8 +1422,6 @@ def export_markdown(
         if (
             fstatus in _INACTIVE_FACT_STATUSES
             or (fspace, fkey.lower()) in fact_tomb_keys
-            or (raw_fhash and (fspace, raw_fhash) in tomb_space_hashes)
-            or (val_fhash and (fspace, val_fhash) in tomb_space_hashes)
         ):
             continue
         if fstatus == "inbox":

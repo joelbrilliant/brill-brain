@@ -243,20 +243,38 @@ def test_v036_pass1_tombstone_hardening_upgraded_vault_edit_apply_and_overrides(
         with pytest.raises(ledger.LedgerError, match="ERR_TOMBSTONED_REPLAY"):
             ledger.override_fact(inst, "flag.toggle", val, expires_at="2028-01-01T00:00:00Z", space="personal")
 
-    # 4. Forgetting billing.region=Brisbane MUST NOT delete unrelated weather.region override='Brisbane'!
+    # 4. Opus 5.6 Pass 2 HIGH #1: Forgetting billing.region=Brisbane MUST preserve weather.region override='Brisbane'
+    # AND home.city='Brisbane' across DB, fact_get, recall, AND OVERVIEW.md (no value-hash read hiding!).
     ledger.remember(inst, key="billing.region", value="Brisbane", confirmed=True)
+    ledger.remember(inst, key="home.city", value="Brisbane", confirmed=True)
     ledger.remember(inst, key="weather.region", value="Sydney", confirmed=True)
     ledger.override_fact(inst, "weather.region", "Brisbane", expires_at="2028-01-01T00:00:00Z", space="personal")
     f_res = ledger.forget_scoped(inst, topic="billing", space="personal")
     assert f_res["removed_ids"] == ["billing.region"]
-    con_ro = store.connect_ro(inst)
+    assert search.fact_get(inst, "home.city")["facts"][0]["value"] == "Brisbane"
+    r_home = search.recall(inst, "What is my home city?", mode="explicit_recall")
+    assert r_home["abstained"] is False and "Brisbane" in r_home["injected_text"]
+    r_weather = search.recall(inst, "What is the weather region?", mode="explicit_recall")
+    assert r_weather["abstained"] is False and "Brisbane" in r_weather["injected_text"]
+    ov_md = human_md.render_overview_md(inst)
+    assert "home.city" in ov_md and "Brisbane" in ov_md
+    assert "`weather.region` = `Brisbane`" in ov_md
+
+    # 5. Opus 5.6 Pass 2 MEDIUM: settle_inbox works for 'true' even with a legacy 'true' record tombstone!
+    con_t = store.connect_rw(inst)
     try:
-        ov_row = con_ro.execute(
-            "SELECT status, value FROM fact_overrides WHERE space = 'personal' AND fact_key = 'weather.region'"
-        ).fetchone()
-        assert ov_row is not None and ov_row["status"] == "active" and ov_row["value"] == "Brisbane"
+        con_t.execute(
+            "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, reason_code, actor, forgotten_at) "
+            "VALUES ('personal', 'record', 'rec-legacy-true', ?, 'user_forget', 'alex', '2026-12-31T00:00:00Z')",
+            (truth.normalize_content_hash("true"),),
+        )
+        con_t.commit()
     finally:
-        con_ro.close()
+        con_t.close()
+    q_res = ledger.remember(inst, "true", kind="note", space="personal", source_type="assistant_inferred")
+    assert q_res["record_status"] == "inbox"
+    settled = ledger.settle_inbox(inst, q_res["id"], actor="alex")
+    assert settled["status"] == "applied"
 
 
 def test_v036_pass1_session_isolation_multicwd_changed_cwd_antigravity_and_crash_scrub(tmp_path: Path):
@@ -345,3 +363,97 @@ def test_v036_pass1_session_isolation_multicwd_changed_cwd_antigravity_and_crash
     s3 = sync_sessions(inst, roots=roots)
     assert s3["physical_scrub_complete"] is True
     assert b"OrphanedCrashToken55" not in (inst / "sessions.sqlite3").read_bytes()
+
+
+def test_v036_pass2_grok_info_cwd_and_secret_shaped_cwd_fail_closed(tmp_path: Path):
+    """Chad Pass 2 P0 + Opus 5.6 Pass 2 HIGH #2: real Grok summary['info']['cwd'] and secret-shaped multi-cwd fail closed."""
+    inst = tmp_path / "personal"
+    store.init_instance(inst, name="personal", scope="personal", principal="Alex", record_sessions=True)
+
+    mono_dir = tmp_path / "mono"
+    work_sub = mono_dir / "work"
+    pers_dir = tmp_path / "Projects" / "hobby"
+    secret_dir = work_sub / ("ghp_" + "A" * 36)
+    work_sub.mkdir(parents=True)
+    pers_dir.mkdir(parents=True)
+    secret_dir.mkdir(parents=True)
+
+    # 1. Real Grok layout: git_root_dir=mono, info.cwd=mono/work (MUST be excluded!)
+    grok_root = tmp_path / "grok_sessions"
+    g_work = grok_root / "grok-work-sub"
+    g_work.mkdir(parents=True)
+    (g_work / "summary.json").write_text(
+        json.dumps({"git_root_dir": str(mono_dir), "info": {"cwd": str(work_sub)}, "generated_title": "Work Sub"}),
+        encoding="utf-8",
+    )
+    (g_work / "chat_history.jsonl").write_text(
+        json.dumps({"type": "user", "content": "GrokWorkSubSecret11"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 2. Personal Grok without git_root_dir, only info.cwd=pers_dir (MUST be KEPT!)
+    g_pers = grok_root / "grok-pers-nogit"
+    g_pers.mkdir(parents=True)
+    (g_pers / "summary.json").write_text(
+        json.dumps({"info": {"cwd": str(pers_dir)}, "generated_title": "Personal NoGit"}),
+        encoding="utf-8",
+    )
+    (g_pers / "chat_history.jsonl").write_text(
+        json.dumps({"type": "user", "content": "GrokPersonalKeep22"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 3. Chad Pass 2 P0: Claude / Codex / Grok with personal cwd + secret-shaped second cwd MUST fail closed!
+    claude_root = tmp_path / "claude"
+    (claude_root / "p1").mkdir(parents=True)
+    (claude_root / "p1" / "sec-claude.jsonl").write_text(
+        json.dumps({"type": "user", "cwd": str(pers_dir), "message": {"role": "user", "content": "Personal turn"}}) + "\n"
+        + json.dumps({"type": "user", "cwd": str(secret_dir), "message": {"role": "user", "content": "ClaudeSecretPathLeak33"}}) + "\n",
+        encoding="utf-8",
+    )
+    codex_root = tmp_path / "codex"
+    codex_root.mkdir(parents=True)
+    (codex_root / "sec-codex.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "cx-sec", "cwd": str(pers_dir), "timestamp": "2027-01-01T00:00:00Z"}}) + "\n"
+        + json.dumps({"type": "turn_context", "payload": {"cwd": str(secret_dir)}}) + "\n"
+        + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "CodexSecretPathLeak44"}]}}) + "\n",
+        encoding="utf-8",
+    )
+    g_sec = grok_root / "grok-sec-path"
+    g_sec.mkdir(parents=True)
+    (g_sec / "summary.json").write_text(
+        json.dumps({"git_root_dir": str(pers_dir), "info": {"cwd": str(secret_dir)}, "generated_title": "Sec Path"}),
+        encoding="utf-8",
+    )
+    (g_sec / "chat_history.jsonl").write_text(
+        json.dumps({"type": "user", "content": "GrokSecretPathLeak55"}) + "\n",
+        encoding="utf-8",
+    )
+
+    roots = SessionRoots(
+        claude_root=claude_root,
+        codex_root=codex_root,
+        grok_root=grok_root,
+        hermes_db=tmp_path / "none.db",
+        antigravity_root=tmp_path / "none_ag",
+    )
+
+    # First sync WITHOUT boundaries: all 5 index, secret cwd itself is NEVER written to SQLite (replaced with sentinel)!
+    s0 = sync_sessions(inst, roots=roots)
+    assert s0["totals"]["sessions"] == 5
+    raw0 = (inst / "sessions.sqlite3").read_bytes()
+    assert ("ghp_" + "A" * 36).encode() not in raw0
+
+    # Now add exclude_cwd_prefixes = [work_sub] -> Grok work sub AND all 3 secret-cwd sessions purged retroactively!
+    toml_path = inst / "brain.toml"
+    toml_path.write_text(
+        toml_path.read_text(encoding="utf-8") + f'exclude_cwd_prefixes = ["{work_sub}"]\n',
+        encoding="utf-8",
+    )
+    s1 = sync_sessions(inst, roots=roots)
+    assert s1["purged_excluded"] == 4
+    assert sessions_status(inst)["sessions"] == 1
+    assert len(search_sessions(inst, "GrokPersonalKeep22")) == 1
+    for leak in ("GrokWorkSubSecret11", "ClaudeSecretPathLeak33", "CodexSecretPathLeak44", "GrokSecretPathLeak55"):
+        assert search_sessions(inst, leak) == []
+        assert leak.encode() not in (inst / "sessions.sqlite3").read_bytes()

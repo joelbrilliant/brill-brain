@@ -27,6 +27,7 @@ from brill_brain.truth import (
     MAX_STANDING_PER_VAULT,
     POLICY_KINDS,
     STORABLE_RECORD_KINDS,
+    TRIVIAL_SCALAR_HASHES,
     VALID_CONFLICT_RESOLUTIONS,
     VALID_SOURCE_TYPES,
     VALID_SPACES,
@@ -1990,7 +1991,11 @@ def settle_inbox(
             (rec.space,),
         ).fetchall()
         tomb_ids = {str(r["target_id"]) for r in t_rows if r["target_id"]}
-        tomb_hashes = {str(r["content_sha256"]) for r in t_rows if r["content_sha256"]}
+        tomb_hashes = {
+            str(r["content_sha256"])
+            for r in t_rows
+            if r["content_sha256"] and str(r["content_sha256"]) not in TRIVIAL_SCALAR_HASHES
+        }
 
         ev = MemoryEvent(
             event_id=rec.id,
