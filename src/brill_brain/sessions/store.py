@@ -339,7 +339,7 @@ def _msg_key_h16(msg_key: str) -> str:
 
 @dataclass(frozen=True)
 class TurnTombstone:
-    """One canonical durable identity record per forgotten physical session turn."""
+    """One canonical durable identity record per forgotten physical session turn (or title-only tombstone)."""
 
     session_fk: str
     tomb_key: str
@@ -350,6 +350,7 @@ class TurnTombstone:
     from_h8s: frozenset[str] = frozenset()
     allow_h12_fallback: bool = False
     title_hashes: frozenset[str] = frozenset()
+    title_only: bool = False
 
 
 def _turn_content_h12(role: str, content: str) -> str:
@@ -646,6 +647,7 @@ def _mirror_reconciled_updates_to_ledger(
     updates_by_sid: dict[tuple[str, str], tuple[set[str], set[str], set[str]]],
     legacy_folds: list[tuple[str, str, str]] = (),
     title_hashes_by_sid: dict[tuple[str, str], set[str]] | None = None,
+    missing_keys: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
     now: str | None = None,
 ) -> tuple[bool, str]:
     """Persist reconciled aliases, sibling guards, observed post-edit hashes, scrubbed title hashes, and legacy folds durably into brain.sqlite3.
@@ -653,17 +655,22 @@ def _mirror_reconciled_updates_to_ledger(
     Returns `(True, "")` on durable commit (or when nothing needs mirroring) and `(False, reason)` on lock/write error.
     """
     th_map = title_hashes_by_sid or {}
-    if not updates_by_sid and not legacy_folds and not th_map:
+    if not updates_by_sid and not legacy_folds and not th_map and not missing_keys:
         return True, ""
-    toml_path = Path(instance_dir) / "brain.toml"
+    toml_path = Path(instance_dir).expanduser() / "brain.toml"
+    cfg_scope = "personal"
     if toml_path.is_file():
         try:
             cfg = load_config(instance_dir)
         except Exception as exc:
             return False, str(exc)
-        if str(getattr(cfg, "scope", "shared") or "shared").strip().lower() not in ("personal", "work"):
+        cfg_scope = str(getattr(cfg, "scope", "shared") or "shared").strip().lower()
+        if cfg_scope not in ("personal", "work"):
             return True, ""
-    from brill_brain.ledger import _upsert_session_turn_tombstone_in_tx
+    from brill_brain.ledger import (
+        _upsert_session_title_tombstone_in_tx,
+        _upsert_session_turn_tombstone_in_tx,
+    )
 
     ts = now or utc_now()
     try:
@@ -710,11 +717,25 @@ def _mirror_reconciled_updates_to_ledger(
             if brow is not None:
                 lcon.execute("DELETE FROM content_tombstones WHERE id = ?", (int(brow[0]),))
 
-        all_mirror_keys = set(updates_by_sid.keys()) | set(th_map.keys())
+        all_mirror_keys = set(updates_by_sid.keys()) | set(th_map.keys()) | set(missing_keys)
         for u_sid, u_tk in sorted(all_mirror_keys):
+            if not u_sid:
+                continue
             u_al, u_sb, u_hs = updates_by_sid.get((u_sid, u_tk), (set(), set(), set()))
             u_th = th_map.get((u_sid, u_tk), set())
-            if not u_sid or not u_tk or (not u_al and not u_sb and not u_hs and not u_th):
+            if not u_tk:
+                if u_th:
+                    _upsert_session_title_tombstone_in_tx(
+                        lcon,
+                        space=cfg_scope,
+                        sid=u_sid,
+                        add_title_hashes=sorted(u_th),
+                        reason_code="turn_tombstone_reconcile",
+                        actor="system",
+                        now=ts,
+                    )
+                continue
+            if not u_al and not u_sb and not u_hs and not u_th and (u_sid, u_tk) not in missing_keys:
                 continue
             u_base = f"{u_sid}#key:{quote(u_tk, safe=':_-.')}"
             u_at = f"{u_base}@"
@@ -728,11 +749,10 @@ def _mirror_reconciled_updates_to_ledger(
                 """,
                 (u_base, u_at, u_at, u_pipe, u_pipe),
             ).fetchone()
-            if urow is None:
-                continue
+            target_space = str(urow["space"]) if urow is not None else cfg_scope
             _upsert_session_turn_tombstone_in_tx(
                 lcon,
-                space=str(urow["space"]),
+                space=target_space,
                 sid=u_sid,
                 orig_mk=u_tk,
                 h12=None,
@@ -743,7 +763,7 @@ def _mirror_reconciled_updates_to_ledger(
                 reason_code="turn_tombstone_reconcile",
                 actor="system",
                 now=ts,
-                insert_if_missing=False,
+                insert_if_missing=True,
             )
         lcon.commit()
         return True, ""
@@ -772,6 +792,7 @@ def _load_session_turn_tombstones_from_con(
     eff_hmac_key = hmac_key if hmac_key is not None else read_vault_hmac_key(lcon)
     acc_order: dict[str, list[str]] = {}
     acc: dict[str, dict[str, dict]] = {}
+    title_only_hashes_by_sid: dict[str, set[str]] = {}
 
     def _add_entry(
         sid: str,
@@ -841,6 +862,11 @@ def _load_session_turn_tombstones_from_con(
                 fgt_at,
                 title_hashes=th_k,
             )
+        elif "#title|" in tid:
+            sid_t, title_part = tid.split("#title|", 1)
+            th_t = frozenset() if is_shared_vault else _parse_key_spec_title_hashes(f"|{title_part}")
+            if sid_t and th_t:
+                title_only_hashes_by_sid.setdefault(sid_t, set()).update(th_t)
         else:
             sid_part = tid.split("#", 1)[0].strip() if "#" in tid else tid.strip()
             if sid_part and ch_list:
@@ -851,10 +877,11 @@ def _load_session_turn_tombstones_from_con(
     fm_rows: list[sqlite3.Row] = []
     fm_mkeys_by_sid: dict[str, set[str]] = {}
     fm_sib_kept_keys: set[tuple[str, str]] = set()
+    fm_fgt_at_by_key: dict[tuple[str, str], str] = {}
     if sessions_con is not None:
         try:
             fm_rows = sessions_con.execute(
-                "SELECT session_fk, msg_key, content_sha256 FROM forgotten_messages"
+                "SELECT session_fk, msg_key, content_sha256, forgotten_at FROM forgotten_messages"
             ).fetchall()
         except sqlite3.OperationalError:
             fm_rows = []
@@ -862,8 +889,11 @@ def _load_session_turn_tombstones_from_con(
             sfk_f = str(fr["session_fk"] or "")
             fmk_f = str(fr["msg_key"] or "")
             fch_f = str(fr["content_sha256"] or "").strip()
+            fat_f = str(fr["forgotten_at"] or "").strip()
             if sfk_f and fmk_f:
                 fm_mkeys_by_sid.setdefault(sfk_f, set()).add(fmk_f)
+                if fat_f:
+                    fm_fgt_at_by_key[(sfk_f, fmk_f)] = fat_f
                 if fch_f == "_sibling_kept_":
                     fm_sib_kept_keys.add((sfk_f, fmk_f))
 
@@ -981,16 +1011,47 @@ def _load_session_turn_tombstones_from_con(
                 covered_ent["hashes"].update(_split_tomb_hashes(fch))
         else:
             r_al, r_sb, r_hs = recon_map.get((sfk, fmk), (set(), set(), set()))
+            r_th = recon_th_map.get((sfk, fmk), set()) if not is_shared_vault else set()
             h_set = set() if (is_shared_vault or not fch or fch == "_sibling_kept_") else set(_split_tomb_hashes(fch))
             if not is_shared_vault:
                 h_set.update(r_hs)
-            _add_entry(sfk, fmk, (fmk, None), h_set, set(r_al), set(r_sb), set())
+            _add_entry(sfk, fmk, (fmk, None), h_set, set(r_al), set(r_sb), set(), title_hashes=r_th)
+            if not is_shared_vault and collect_migrations is not None:
+                collect_migrations.setdefault("missing_keys", set()).add((sfk, fmk))
+                if r_al or r_sb or h_set:
+                    upd_map = collect_migrations.setdefault("updates", {})
+                    slot = upd_map.setdefault((sfk, fmk), (set(), set(), set()))
+                    slot[0].update(r_al)
+                    slot[1].update(r_sb)
+                    slot[2].update(h_set)
+                if r_th:
+                    collect_migrations.setdefault("title_hashes", {}).setdefault((sfk, fmk), set()).update(r_th)
+    # Also promote reconciled_tombstones rows whose parent tombstone is missing from brain.sqlite3 (e.g. post-forget archive paired with pre-forget ledger)!
+    for (r_sid, r_tk), (r_al, r_sb, r_hs) in recon_map.items():
+        if not r_sid or not r_tk:
+            continue
+        s_map = acc.get(r_sid, {})
+        if r_tk not in s_map:
+            r_th = recon_th_map.get((r_sid, r_tk), set()) if not is_shared_vault else set()
+            h_use = set() if is_shared_vault else set(r_hs)
+            _add_entry(r_sid, r_tk, (r_tk, None), h_use, set(r_al), set(r_sb), set(), title_hashes=r_th)
+            if not is_shared_vault and collect_migrations is not None:
+                collect_migrations.setdefault("missing_keys", set()).add((r_sid, r_tk))
+                if r_al or r_sb or h_use:
+                    upd_map = collect_migrations.setdefault("updates", {})
+                    slot = upd_map.setdefault((r_sid, r_tk), (set(), set(), set()))
+                    slot[0].update(r_al)
+                    slot[1].update(r_sb)
+                    slot[2].update(h_use)
+                if r_th:
+                    collect_migrations.setdefault("title_hashes", {}).setdefault((r_sid, r_tk), set()).update(r_th)
 
     # 5. Legacy sibling hash recovery (`115e9d2`, `a2c8931`, `c728d56`): those builds cleared content_sha256 to ''
     #    when identical surviving sibling(s) remained in sessions.sqlite3.messages! Always require exact `@h12`
-    #    parity so edited siblings (`b:Y`) NEVER pollute `hashes`. On a genuine live post-forget legacy archive
-    #    (`_sibling_kept_` recorded in forgotten_messages and original key absent), protect ALL surviving `h12`
-    #    siblings (1, 2, or more!). On pre-forget restored archives, never fabricate new sibling guards.
+    #    parity so edited siblings (`b:Y`) NEVER pollute `hashes`. On an UNTOUCHED live post-forget legacy archive
+    #    (`_sibling_kept_` recorded, original key absent, and NOT re-imported after forget), protect surviving `h12`
+    #    siblings (1, 2, or more!). If the session WAS re-imported after forget (e.g. `[z:X]` imported on legacy build)
+    #    or is a pre-forget restored archive, never fabricate new sibling guards!
     if sessions_con is not None and not is_shared_vault and eff_hmac_key is not None:
         sids_needing_recovery: list[str] = []
         for sid, s_map in acc.items():
@@ -1006,14 +1067,52 @@ def _load_session_turn_tombstones_from_con(
                 sids_needing_recovery.append(sid)
         for sid in sids_needing_recovery:
             try:
+                srow_meta = sessions_con.execute(
+                    "SELECT harness, session_id, fingerprint, title, cwds_json, started_at, updated_at FROM sessions WHERE id = ?",
+                    (sid,),
+                ).fetchone()
                 surv_rows = sessions_con.execute(
-                    "SELECT msg_key, role, content FROM messages WHERE session_fk = ?",
+                    "SELECT seq, msg_key, role, content, timestamp FROM messages WHERE session_fk = ? ORDER BY seq ASC",
                     (sid,),
                 ).fetchall()
             except sqlite3.OperationalError:
                 continue
             if not surv_rows:
                 continue
+            # Detect whether this session row was freshly re-imported AFTER forget (as opposed to untouched since forget):
+            # for jsonl: imports, `scrub_sessions_for_forget` deletes turns without recomputing `sessions.fingerprint`,
+            # so `recomputed_fp == stored_fp` proves a post-forget re-import overwrote the session!
+            jsonl_reimported = False
+            if srow_meta is not None and str(srow_meta["fingerprint"] or "").startswith("jsonl:"):
+                try:
+                    cwds_l = json.loads(str(srow_meta["cwds_json"] or "[]"))
+                    if not isinstance(cwds_l, list):
+                        cwds_l = []
+                except ValueError:
+                    cwds_l = []
+                fp_check = {
+                    "harness": str(srow_meta["harness"] or ""),
+                    "session_id": str(srow_meta["session_id"] or ""),
+                    "title": str(srow_meta["title"] or ""),
+                    "cwds": cwds_l,
+                    "started_at": float(srow_meta["started_at"] or 0.0),
+                    "updated_at": float(srow_meta["updated_at"] or 0.0),
+                    "messages": [
+                        (
+                            str(r["msg_key"] or ""),
+                            str(r["role"] or ""),
+                            str(r["content"] or ""),
+                            float(r["timestamp"] or 0.0),
+                        )
+                        for r in surv_rows
+                    ],
+                }
+                recomp = "jsonl:" + hashlib.sha256(
+                    json.dumps(fp_check, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()[:24]
+                if recomp == str(srow_meta["fingerprint"]):
+                    jsonl_reimported = True
+
             s_map = acc[sid]
             for tk, ent in s_map.items():
                 sp = ent["spec"]
@@ -1022,14 +1121,16 @@ def _load_session_turn_tombstones_from_con(
                 if not h12_want:
                     continue
                 orig_mk_present = any(str(sr["msg_key"] or "") == orig_mk_want for sr in surv_rows)
-                is_live_legacy_post_forget = (
-                    not orig_mk_present
-                    and (
-                        (sid, orig_mk_want) in fm_sib_kept_keys
-                        or any(
-                            (sid, fm_k) in fm_sib_kept_keys and _msg_key_h16(fm_k) in ent["aliases"]
+                matched_fm_key = (
+                    orig_mk_want
+                    if (sid, orig_mk_want) in fm_sib_kept_keys
+                    else next(
+                        (
+                            fm_k
                             for fm_k in fm_mkeys_by_sid.get(sid, ())
-                        )
+                            if (sid, fm_k) in fm_sib_kept_keys and _msg_key_h16(fm_k) in ent["aliases"]
+                        ),
+                        None,
                     )
                 )
                 h12_matches: list[tuple[str, str]] = []
@@ -1043,9 +1144,28 @@ def _load_session_turn_tombstones_from_con(
                         h12_matches.append((_msg_key_h8(smk), scont))
                 if not h12_matches:
                     continue
+
+                non_jsonl_reimported = False
+                if not jsonl_reimported and srow_meta is not None and matched_fm_key is not None:
+                    fat_s = fm_fgt_at_by_key.get((sid, matched_fm_key), "")
+                    if fat_s:
+                        try:
+                            fat_ts = truth.parse_iso_utc(fat_s)
+                        except truth.TruthValidationError:
+                            fat_ts = None
+                        if fat_ts is not None and float(srow_meta["updated_at"] or 0.0) >= fat_ts + 1.0:
+                            non_jsonl_reimported = True
+                known_sib_absent = bool(ent["sibs"] and not any(smk_h8 in ent["sibs"] for smk_h8, _ in h12_matches))
+                is_untouched_legacy_post_forget = (
+                    not orig_mk_present
+                    and matched_fm_key is not None
+                    and not jsonl_reimported
+                    and not non_jsonl_reimported
+                    and not known_sib_absent
+                )
                 rec_hs: set[str] = set()
                 rec_sbs: set[str] = set()
-                if is_live_legacy_post_forget:
+                if is_untouched_legacy_post_forget:
                     for smk_h8, scont in h12_matches:
                         rh = compute_content_hmac(eff_hmac_key, scont)
                         if rh:
@@ -1074,9 +1194,13 @@ def _load_session_turn_tombstones_from_con(
                         slot[2].update(new_hs)
 
     result: dict[str, list[TurnTombstone]] = {}
-    for sid, order in acc_order.items():
-        s_map = acc[sid]
-        result[sid] = [
+    all_sids = list(acc_order.keys())
+    for sid_to in title_only_hashes_by_sid:
+        if sid_to not in acc_order:
+            all_sids.append(sid_to)
+    for sid in all_sids:
+        s_map = acc.get(sid, {})
+        tlist = [
             TurnTombstone(
                 session_fk=sid,
                 tomb_key=tk,
@@ -1091,10 +1215,22 @@ def _load_session_turn_tombstones_from_con(
                     and s_map[tk]["spec"][1]
                 ),
                 title_hashes=frozenset(s_map[tk]["title_hashes"]),
+                title_only=False,
             )
-            for tk in order
+            for tk in acc_order.get(sid, ())
             if tk in s_map
         ]
+        if sid in title_only_hashes_by_sid:
+            tlist.append(
+                TurnTombstone(
+                    session_fk=sid,
+                    tomb_key="",
+                    primary_spec=None,
+                    title_hashes=frozenset(title_only_hashes_by_sid[sid]),
+                    title_only=True,
+                )
+            )
+        result[sid] = tlist
     return result
 
 
@@ -1116,7 +1252,7 @@ def reconcile_turn_tombstones(
     if not tombstones or not messages:
         return suppressed_indices, discovered_updates, suppressed_by_tomb_key, satisfied_tkeys
 
-    body_tombs = [t for t in tombstones if t.tomb_key != "__scrubbed_title__"]
+    body_tombs = [t for t in tombstones if not t.title_only]
     if not body_tombs:
         return suppressed_indices, discovered_updates, suppressed_by_tomb_key, satisfied_tkeys
 
@@ -1210,8 +1346,8 @@ def reconcile_turn_tombstones(
 
 def _title_backed_by_turn(title: str, turn_content: str) -> bool:
     """True ONLY when the entire title (minus trailing '...') actually appears in turn_content (never substring reverse!)."""
-    t_norm = " ".join(str(title or "").strip().lower().split())
-    c_norm = " ".join(str(turn_content or "").strip().lower().split())
+    t_norm = " ".join(wording.fold(str(title or "")).split())
+    c_norm = " ".join(wording.fold(str(turn_content or "")).split())
     if not t_norm or not c_norm:
         return False
     t_core = t_norm[:-3].rstrip() if t_norm.endswith("...") else t_norm
@@ -1223,7 +1359,7 @@ def _title_has_scrubbed_only_token(
     hit_texts: list[str],
     rem_texts: list[str],
 ) -> bool:
-    """True if any non-trivial token in title appears in scrubbed turns and NOT in surviving turns."""
+    """True if any non-trivial token in title appears in scrubbed turns and NOT in surviving turns (accent-folded parity)."""
     if not title or not hit_texts:
         return False
     t_toks = {
@@ -1232,8 +1368,8 @@ def _title_has_scrubbed_only_token(
     }
     if not t_toks:
         return False
-    hit_blob = " ".join(hit_texts).lower()
-    rem_blob = " ".join(rem_texts).lower()
+    hit_blob = wording.fold(" ".join(hit_texts))
+    rem_blob = wording.fold(" ".join(rem_texts))
     return any(tok in hit_blob and tok not in rem_blob for tok in t_toks)
 
 
@@ -1277,7 +1413,7 @@ def _load_session_guard_config(
     instance_dir: str | Path,
 ) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
     """Return `(is_shared_vault, include_prefix_keys, exclude_prefix_keys)`, failing closed on invalid brain.toml."""
-    toml_path = Path(instance_dir) / "brain.toml"
+    toml_path = Path(instance_dir).expanduser() / "brain.toml"
     if not toml_path.is_file():
         return False, (), ()
     cfg = load_config(instance_dir)
@@ -1641,7 +1777,9 @@ def _purge_unpurged_session_turns_in_archive(
             if title_bad and title:
                 th24 = _title_hmac24(title, hmac_key)
                 if th24:
-                    th_tk = next(iter(sup_by_tk.values()), None) or (s_tombs[0].tomb_key if s_tombs else None)
+                    th_tk = next(iter(sup_by_tk.values()), None) or next(
+                        (t.tomb_key for t in s_tombs if not t.title_only and t.tomb_key), None
+                    )
                     if th_tk is not None:
                         t_th_obj = tomb_by_tk.get(th_tk)
                         if t_th_obj is None or th24 not in t_th_obj.title_hashes:
@@ -2191,6 +2329,7 @@ def sync_sessions(
             slot[1].update(u_sb)
             slot[2].update(u_hs)
         pending_ledger_th: dict[tuple[str, str], set[str]] = {}
+        pending_missing_keys: set[tuple[str, str]] = set(migrations_init.get("missing_keys") or ())
         for (th_sid, th_tk), th_set in (migrations_init.get("title_hashes") or {}).items():
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
         for (th_sid, th_tk), th_set in unsynced_th.items():
@@ -2201,12 +2340,13 @@ def sync_sessions(
         con.close()
     ledger_sync_ok = True
     ledger_sync_warning = ""
-    if pending_ledger_updates or pending_ledger_folds or pending_ledger_th:
+    if pending_ledger_updates or pending_ledger_folds or pending_ledger_th or pending_missing_keys:
         ledger_sync_ok, ledger_sync_warning = _mirror_reconciled_updates_to_ledger(
             instance_dir,
             updates_by_sid=pending_ledger_updates,
             legacy_folds=pending_ledger_folds,
             title_hashes_by_sid=pending_ledger_th,
+            missing_keys=pending_missing_keys,
             now=now,
         )
         if ledger_sync_ok and unsynced_ts:
@@ -2722,6 +2862,7 @@ def import_sessions_jsonl(
             slot[1].update(u_sb)
             slot[2].update(u_hs)
         pending_ledger_th: dict[tuple[str, str], set[str]] = {}
+        pending_missing_keys: set[tuple[str, str]] = set(migrations_init.get("missing_keys") or ())
         for (th_sid, th_tk), th_set in (migrations_init.get("title_hashes") or {}).items():
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
         for (th_sid, th_tk), th_set in unsynced_th.items():
@@ -2732,12 +2873,13 @@ def import_sessions_jsonl(
         con.close()
     ledger_sync_ok = True
     ledger_sync_warning = ""
-    if pending_ledger_updates or pending_ledger_folds or pending_ledger_th:
+    if pending_ledger_updates or pending_ledger_folds or pending_ledger_th or pending_missing_keys:
         ledger_sync_ok, ledger_sync_warning = _mirror_reconciled_updates_to_ledger(
             instance_dir,
             updates_by_sid=pending_ledger_updates,
             legacy_folds=pending_ledger_folds,
             title_hashes_by_sid=pending_ledger_th,
+            missing_keys=pending_missing_keys,
             now=now,
         )
         if ledger_sync_ok and unsynced_ts:
@@ -3615,8 +3757,8 @@ def scan_sessions_decoded_for_canaries(
 
 def _title_reflects_turn(title: str, turn_content: str) -> bool:
     """True if a session title was clearly derived from or contains a significant span of the scrubbed turn."""
-    t_norm = " ".join(str(title or "").strip().lower().split())
-    c_norm = " ".join(str(turn_content or "").strip().lower().split())
+    t_norm = " ".join(wording.fold(str(title or "")).split())
+    c_norm = " ".join(wording.fold(str(turn_content or "")).split())
     if not t_norm or not c_norm:
         return False
     t_core = t_norm[:-3].rstrip() if t_norm.endswith("...") else t_norm
@@ -4099,8 +4241,9 @@ def scrub_sessions_for_forget(
                 )
                 turns_scrubbed += 1
 
-            # Persist dedicated scrubbed-title HMAC (`|th:`) so restored archives missing the linked turn
-            # still detect and scrub the custom title cleanly without ever touching turn bodies!
+            # Persist dedicated scrubbed-title HMAC (`|th:` on turn row, or `#title|th:` when no turn was hit)
+            # so restored archives missing the linked turn still detect and scrub the custom title cleanly
+            # without ever reserving any user msg_key string!
             if (
                 not is_shared_l
                 and should_scrub_title
@@ -4109,10 +4252,12 @@ def scrub_sessions_for_forget(
             ):
                 th24_s = _title_hmac24(title, eff_hmac_key)
                 if th24_s:
-                    target_tks_for_th = scrubbed_tks_for_sid if scrubbed_tks_for_sid else ["__scrubbed_title__"]
-                    for th_tk in target_tks_for_th:
-                        recon_th_for_sid.setdefault(th_tk, set()).add(th24_s)
-                        scrubbed_title_updates.append((sid, th_tk, th24_s))
+                    if scrubbed_tks_for_sid:
+                        for th_tk in scrubbed_tks_for_sid:
+                            recon_th_for_sid.setdefault(th_tk, set()).add(th24_s)
+                            scrubbed_title_updates.append((sid, th_tk, th24_s))
+                    else:
+                        scrubbed_title_updates.append((sid, "", th24_s))
 
             if recon_updates_for_sid or recon_th_for_sid:
                 _save_reconciled_tombstones_in_tx(

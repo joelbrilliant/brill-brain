@@ -183,7 +183,7 @@ def render_workspace_toml(
 
 def render_router_md(name: str, instance_dir: Path) -> str:
     """Short, pull-only orientation file for any agent reading this brain (no mandatory startup dumps)."""
-    inst = str(Path(instance_dir).resolve())
+    inst = str(Path(instance_dir).expanduser().resolve())
     return f"""# {name} (brill-brain)
 
 Local zero-model SQLite memory ledger and cross-harness session archive at `{inst}`.
@@ -289,7 +289,7 @@ def _require_bool(mapping: dict, key: str, default: bool, path: Path) -> bool:
 
 
 def load_config(instance_dir: str | Path) -> BrainConfig:
-    path = Path(instance_dir) / "brain.toml"
+    path = Path(instance_dir).expanduser() / "brain.toml"
     if not path.is_file():
         raise ConfigError(f"missing configuration file: {path}")
     try:

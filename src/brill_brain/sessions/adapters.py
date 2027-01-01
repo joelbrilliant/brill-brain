@@ -54,14 +54,33 @@ def _record_cwd(raw_val, observed: list[str], seen: set[str]) -> None:
         raw_s = raw_val.strip()
         if not raw_s:
             return
-        if raw_s.rstrip("/") == "":
+        if raw_s.lower().startswith("file:"):
+            if not _is_valid_workspace_uri_or_path(raw_s):
+                val = UNSAFE_CWD_SENTINEL
+            else:
+                decoded = _decode_workspace_uri(raw_s)
+                if not decoded:
+                    val = UNSAFE_CWD_SENTINEL
+                elif decoded.rstrip("/") == "":
+                    rc = "/"
+                    val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
+                elif len(decoded) >= 3 and decoded[0].isalpha() and decoded[1] == ":" and decoded[2] in ("/", "\\"):
+                    trimmed_w = decoded.rstrip("/\\")
+                    rc = f"{decoded[:2]}/" if len(trimmed_w) == 2 else trimmed_w
+                    val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
+                else:
+                    rc = decoded.rstrip("/")
+                    val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
+        elif raw_s.rstrip("/") == "":
             rc = "/"
+            val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
         elif len(raw_s) >= 3 and raw_s[0].isalpha() and raw_s[1] == ":" and raw_s[2] in ("/", "\\"):
             trimmed_w = raw_s.rstrip("/\\")
             rc = f"{raw_s[:2]}/" if len(trimmed_w) == 2 else trimmed_w
+            val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
         else:
             rc = raw_s.rstrip("/")
-        val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
+            val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
     if val not in seen:
         seen.add(val)
         observed.append(val)

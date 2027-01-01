@@ -753,6 +753,54 @@ def _upsert_session_turn_tombstone_in_tx(
         )
 
 
+def _upsert_session_title_tombstone_in_tx(
+    con: sqlite3.Connection,
+    *,
+    space: str,
+    sid: str,
+    add_title_hashes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
+    reason_code: str,
+    actor: str,
+    now: str,
+) -> None:
+    """Upsert ONE canonical `#title|th:` title-only tombstone per (space, sid), completely outside `#key:` user msg_key space."""
+    from brill_brain.sessions.store import _parse_key_spec_title_hashes as _parse_sess_title_hashes
+
+    if not sid:
+        return
+    merged_th: set[str] = {str(x).strip() for x in add_title_hashes if str(x).strip()}
+    if not merged_th:
+        return
+    pref = f"{sid}#title|"
+    ex_rows = con.execute(
+        """
+        SELECT id, target_id FROM content_tombstones
+        WHERE space = ? AND target_type = 'session' AND substr(target_id, 1, length(?)) = ?
+        ORDER BY id ASC
+        """,
+        (space, pref, pref),
+    ).fetchall()
+    for er in ex_rows:
+        etid = str(er["target_id"] or "")
+        if "#title|" in etid:
+            merged_th.update(_parse_sess_title_hashes("|" + etid.split("#title|", 1)[1]))
+    new_tid = f"{sid}#title|th:{','.join(sorted(merged_th))}"
+    if ex_rows:
+        keep_id = int(ex_rows[0][0])
+        con.execute("UPDATE content_tombstones SET target_id = ? WHERE id = ?", (new_tid, keep_id))
+        for dup_r in ex_rows[1:]:
+            con.execute("DELETE FROM content_tombstones WHERE id = ?", (int(dup_r[0]),))
+    else:
+        con.execute(
+            """
+            INSERT INTO content_tombstones (
+                space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
+            ) VALUES (?, 'session', ?, '', NULL, ?, ?, ?)
+            """,
+            (space, new_tid, reason_code, actor, now),
+        )
+
+
 def _mirror_linked_turn_tombstones_in_tx(
     con: sqlite3.Connection,
     *,
@@ -1310,18 +1358,29 @@ def _finalize_forget_everywhere(
                         insert_if_missing=True,
                     )
                 for th_sid, th_tk, th_val in scrubbed_title_updates:
-                    _upsert_session_turn_tombstone_in_tx(
-                        rcon,
-                        space=space,
-                        sid=th_sid,
-                        orig_mk=th_tk,
-                        h12=None,
-                        add_title_hashes=[th_val],
-                        reason_code=reason_code,
-                        actor=actor,
-                        now=now,
-                        insert_if_missing=(th_tk == "__scrubbed_title__"),
-                    )
+                    if not th_tk:
+                        _upsert_session_title_tombstone_in_tx(
+                            rcon,
+                            space=space,
+                            sid=th_sid,
+                            add_title_hashes=[th_val],
+                            reason_code=reason_code,
+                            actor=actor,
+                            now=now,
+                        )
+                    else:
+                        _upsert_session_turn_tombstone_in_tx(
+                            rcon,
+                            space=space,
+                            sid=th_sid,
+                            orig_mk=th_tk,
+                            h12=None,
+                            add_title_hashes=[th_val],
+                            reason_code=reason_code,
+                            actor=actor,
+                            now=now,
+                            insert_if_missing=False,
+                        )
                 for m_sid, m_tk, m_hashes, m_aliases, m_sibs in recon_mirror_updates:
                     _upsert_session_turn_tombstone_in_tx(
                         rcon,
