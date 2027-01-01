@@ -146,6 +146,31 @@ def _resolve_local_model_dir(model_spec: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _load_hf_tokenizer(
+    tok_json: Path,
+    *,
+    max_length: int | None = None,
+    pad_token: str | None = None,
+) -> Any:
+    """Load a HuggingFace tokenizer.json cleanly across both tokenizers 0.x and 1.x (CompiledTokenizer)."""
+    import tokenizers
+
+    tok = tokenizers.Tokenizer.from_file(str(tok_json))
+    if max_length is not None:
+        if hasattr(tok, "enable_truncation"):
+            tok.enable_truncation(max_length=max_length)
+        elif hasattr(tokenizers, "Truncation"):
+            tok.truncation = tokenizers.Truncation(max_length=max_length)
+    if pad_token is not None:
+        if hasattr(tok, "enable_padding"):
+            tok.enable_padding(pad_id=0, pad_token=pad_token)
+        elif hasattr(tokenizers, "Padding"):
+            tok.padding = tokenizers.Padding(pad_id=0, pad_token=pad_token)
+    if hasattr(tok, "compile") and not hasattr(tok, "encode_batch"):
+        tok = tok.compile()
+    return tok
+
+
 class OnnxSquad2Verifier:
     """Zero-PyTorch, pure CPU ONNX Runtime SQuAD 2.0 answerability verifier (~34 MB INT8)."""
 
@@ -180,9 +205,7 @@ class OnnxSquad2Verifier:
             raise SemanticPluginError(f"missing tokenizer.json alongside ONNX model in {tok_dir}")
 
         self._np = np
-        self._tok = Tokenizer.from_file(str(tok_json))
-        self._tok.enable_truncation(max_length=256)
-        self._tok.enable_padding(pad_id=0, pad_token="[PAD]")
+        self._tok = _load_hf_tokenizer(tok_json, max_length=256, pad_token="[PAD]")
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, int(intra_op_threads))
@@ -333,7 +356,7 @@ class PotionEmbedder:
 
         root = _resolve_local_model_dir(model_spec or "minishlab/potion-base-8M")
         self._np = np
-        self._tok = Tokenizer.from_file(str(root / "tokenizer.json"))
+        self._tok = _load_hf_tokenizer(root / "tokenizer.json")
         with safe_open(str(root / "model.safetensors"), framework="numpy") as fh:
             self._emb = fh.get_tensor("embeddings").astype(np.float32)
         self._dim = int(self._emb.shape[1])

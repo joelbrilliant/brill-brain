@@ -22,7 +22,7 @@ graph LR
 Copy this prompt into Claude Code, Codex, Antigravity, Cursor, Hermes, Grok CLI, or Gemini CLI:
 
 ```text
-Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v1.0.0/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
+Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v1.0.1/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
 ```
 
 Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, previews planned changes, asks once for your consent, creates a local `personal` SQLite vault, connects detected harnesses via read-only MCP, prints a short `AGENTS.md`/`CLAUDE.md` snippet, and runs `brill-brain doctor --smoke`.
@@ -30,17 +30,17 @@ Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, p
 ### Option B: Direct Shell Install (macOS & Linux, Python 3.11+)
 
 ```sh
-mkdir -p ~/Downloads/brill-brain-v1.0.0 && cd ~/Downloads/brill-brain-v1.0.0
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.0.0/install-brill-brain-1.0.0.sh
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.0.0/SHA256SUMS
+mkdir -p ~/Downloads/brill-brain-v1.0.1 && cd ~/Downloads/brill-brain-v1.0.1
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.0.1/install-brill-brain-1.0.1.sh
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.0.1/SHA256SUMS
 shasum -a 256 -c SHA256SUMS    # Linux: sha256sum -c SHA256SUMS
-sh install-brill-brain-1.0.0.sh --yes --principal "Alex Rivera"
+sh install-brill-brain-1.0.1.sh --yes --principal "Alex Rivera"
 ```
 
 Or install from GitHub with `pip` / `uv`:
 
 ```sh
-python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v1.0.0"
+python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v1.0.1"
 ```
 
 ## Why Silence-First SQLite
@@ -104,7 +104,7 @@ brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 Core `brill-brain` uses zero ML models and zero runtime dependencies. If you want hybrid dense + FTS5 session search over large chat archives (using a ~30 MB local `potion-base-8M` model on CPU) or an optional verifier veto, install the `[semantic]` extra and enable `[semantic]` in your vault's `brain.toml`:
 
 ```sh
-python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.0.0"
+python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.0.1"
 # Or from a local checkout:
 python3 -m pip install ".[semantic]"
 ```
