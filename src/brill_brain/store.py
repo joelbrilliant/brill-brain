@@ -421,7 +421,14 @@ def save_unlinked_forget_hint(
                 hints = parsed
         except ValueError:
             pass
-    hints[str(hint_key)] = clean_pairs
+    merged_pairs: set[tuple[int, str]] = {
+        (int(p[0]), str(p[1]))
+        for p in (hints.get(str(hint_key)) or ())
+        if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")
+    }
+    for p in clean_pairs:
+        merged_pairs.add((int(p[0]), str(p[1])))
+    hints[str(hint_key)] = [[tc, mac] for tc, mac in sorted(merged_pairs)]
     con.execute(
         "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('unlinked_forget_hints', ?, ?)",
         (json.dumps(hints, sort_keys=True), utc_now()),
@@ -567,7 +574,9 @@ def add_pending_session_scrub_in_tx(
     target_session_id: str | None = None,
     hint_entries: dict[str, list[list[object]]] | None = None,
     whole_link_hmacs_by_sid: dict[str, list[list[object]]] | None = None,
+    legacy_seq_hmacs_by_ref: dict[str, list[list[object]]] | None = None,
     digit_echo_hmacs_by_sid: dict[str, list[list[object]]] | None = None,
+    has_unverifiable_trivial: bool = False,
 ) -> str:
     """Record durable content-free pending session scrub intent INSIDE the ledger forget transaction."""
     ensure_maintenance_table(con)
@@ -588,6 +597,13 @@ def add_pending_session_scrub_in_tx(
             # Preserve empty [] entries too so trivial whole-session links NEVER inherit another session's matchers!
             cpw = [[int(p[0]), str(p[1])] for p in (wpairs or ()) if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")]
             clean_whole_hmacs[str(wsid)] = cpw
+    clean_legacy_seq_hmacs: dict[str, list[list[object]]] = {}
+    if legacy_seq_hmacs_by_ref is not None:
+        for lref, lpairs in legacy_seq_hmacs_by_ref.items():
+            if not lref:
+                continue
+            cpl = [[int(p[0]), str(p[1])] for p in (lpairs or ()) if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")]
+            clean_legacy_seq_hmacs[str(lref)] = cpl
     clean_digit_by_sid: dict[str, list[list[object]]] = {}
     for dsid, dpairs in (digit_echo_hmacs_by_sid or {}).items():
         if not dsid:
@@ -605,10 +621,14 @@ def add_pending_session_scrub_in_tx(
         "target_session_id": str(target_session_id or "").strip(),
         "created_at": utc_now(),
     }
+    if has_unverifiable_trivial:
+        entry["has_unverifiable_trivial"] = True
     if clean_hints:
         entry["hint_entries"] = clean_hints
     if clean_whole_hmacs:
         entry["whole_link_hmacs_by_sid"] = clean_whole_hmacs
+    if clean_legacy_seq_hmacs:
+        entry["legacy_seq_hmacs_by_ref"] = clean_legacy_seq_hmacs
     if clean_digit_by_sid:
         entry["digit_echo_hmacs_by_sid"] = clean_digit_by_sid
     items.append(entry)

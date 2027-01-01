@@ -2760,6 +2760,7 @@ def commit_edit_apply(
     forget_canaries: list[str] = []
     forget_canaries_by_hint: dict[str, list[str]] = {}
     forget_whole_link_canaries_by_sid: dict[str, list[str]] = {}
+    forget_legacy_seq_by_ref: dict[str, list[str]] = {}
     forget_digit_by_sid: dict[str, list[str]] = {}
     forget_any_trivial = False
     forget_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
@@ -3468,6 +3469,7 @@ def commit_edit_apply(
                     all_sources,
                     values_by_source_id=md_vals_by_src_f,
                     out_whole_by_sid=forget_whole_link_canaries_by_sid,
+                    out_legacy_seq_by_ref=forget_legacy_seq_by_ref,
                     out_digit_by_sid=forget_digit_by_sid,
                 )
                 forget_links.extend(f_links)
@@ -3631,6 +3633,7 @@ def commit_edit_apply(
                     all_sources,
                     values_by_source_id=md_vals_by_src_r,
                     out_whole_by_sid=forget_whole_link_canaries_by_sid,
+                    out_legacy_seq_by_ref=forget_legacy_seq_by_ref,
                     out_digit_by_sid=forget_digit_by_sid,
                 )
                 forget_links.extend(r_links)
@@ -3723,6 +3726,11 @@ def commit_edit_apply(
                         for wsid_m, wcans_m in forget_whole_link_canaries_by_sid.items()
                         if wsid_m
                     }
+                    md_legacy_seq_hmacs: dict[str, list[list[object]]] = {
+                        lref_m: compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(lcans_m))
+                        for lref_m, lcans_m in forget_legacy_seq_by_ref.items()
+                        if lref_m
+                    }
                     filt_md_cans = _filter_erasure_canaries(forget_canaries)
                     md_digit_by_sid: dict[str, list[list[object]]] = {}
                     if purge_mode == "linked":
@@ -3738,7 +3746,9 @@ def commit_edit_apply(
                         canary_hmacs=compute_canary_hmacs_in_tx(con, filt_md_cans),
                         hint_entries=md_pending_hints or None,
                         whole_link_hmacs_by_sid=md_whole_hmacs or None,
+                        legacy_seq_hmacs_by_ref=md_legacy_seq_hmacs or None,
                         digit_echo_hmacs_by_sid=md_digit_by_sid or None,
+                        has_unverifiable_trivial=forget_any_trivial,
                     )
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
@@ -3773,6 +3783,7 @@ def commit_edit_apply(
             has_unverifiable_trivial=forget_any_trivial,
             hint_canaries_by_key=forget_canaries_by_hint if purge_mode == "linked" else None,
             whole_link_canaries_by_sid=forget_whole_link_canaries_by_sid or None,
+            legacy_seq_canaries_by_ref=forget_legacy_seq_by_ref or None,
             digit_echo_canaries_by_sid=forget_digit_by_sid or None,
         )
         overview_path = root / "OVERVIEW.md"

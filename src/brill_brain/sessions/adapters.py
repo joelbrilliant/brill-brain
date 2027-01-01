@@ -170,6 +170,7 @@ class SessionDescriptor:
     native_session_id: str = ""
     adapter_version: int = ADAPTER_VERSION
     cwds: tuple[str, ...] = ()
+    skip_reindex: bool = False
 
 
 # Map from (source_path, native_or_full_session_id) OR source_path (for single-session files) -> descriptor.
@@ -605,8 +606,10 @@ def _decode_workspace_uri(raw: str) -> str:
 
 def _parse_workspace_uris(raw_val: object) -> tuple[str, ...]:
     """Parse Antigravity conversation_summaries.workspace_uris cleanly and fail-closed on malformed/secret data."""
-    if not isinstance(raw_val, str):
+    if raw_val is None:
         return ()
+    if not isinstance(raw_val, str):
+        return (UNSAFE_CWD_SENTINEL,)
     s = raw_val.strip()
     if not s or s == "[]":
         return ()
@@ -625,7 +628,13 @@ def _parse_workspace_uris(raw_val: object) -> tuple[str, ...]:
                 return (UNSAFE_CWD_SENTINEL,)
             decoded = _decode_workspace_uri(item)
             _record_cwd(decoded, observed, seen)
+    elif s.startswith("{"):
+        # Fail closed on JSON object metadata (e.g. {"uri": "file:///Work/secret"}).
+        return (UNSAFE_CWD_SENTINEL,)
     else:
+        # Bare non-JSON string must be an explicit file: URI or absolute/home path; otherwise fail closed!
+        if not (s.lower().startswith("file:") or s.startswith("/") or s.startswith("~") or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"))):
+            return (UNSAFE_CWD_SENTINEL,)
         _record_cwd(_decode_workspace_uri(s), observed, seen)
     return tuple(observed)
 
@@ -679,9 +688,24 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
         if summaries is None:
             prev = known.get(str(path)) if known else None
             # Workspace URI extraction became canonical in ADAPTER_VERSION 6; preserve previously verified
-            # Antigravity sessions across version upgrades when conversation_summaries.db is temporarily absent.
+            # Antigravity sessions WITHOUT re-reading unverified disk edits while conversation_summaries.db is absent.
             if prev is not None and prev.adapter_version >= 6:
-                descriptors.append(prev)
+                descriptors.append(
+                    SessionDescriptor(
+                        harness=prev.harness,
+                        session_id=prev.session_id,
+                        source_path=prev.source_path,
+                        fingerprint=prev.fingerprint,
+                        title=prev.title,
+                        cwd=prev.cwd,
+                        started_at=prev.started_at,
+                        updated_at=prev.updated_at,
+                        native_session_id=prev.native_session_id,
+                        adapter_version=prev.adapter_version,
+                        cwds=prev.cwds,
+                        skip_reindex=True,
+                    )
+                )
                 continue
             summary_title, observed_cwds = "", ()
         else:
