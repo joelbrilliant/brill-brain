@@ -11,7 +11,7 @@ from pathlib import Path
 from brill_brain import __version__, doctor, ledger, mcp_server, migrations, search, setup_cmd
 from brill_brain.config import ConfigError, default_ledger_name, render_agent_snippet, resolve_instance, sanitize_name
 from brill_brain.connect import HARNESSES, ConnectError, connect_all
-from brill_brain.sessions.store import search_sessions, sessions_status, sync_sessions
+from brill_brain.sessions.store import import_sessions_jsonl, search_sessions, sessions_status, sync_sessions
 from brill_brain.store import StoreError, backup_instance, init_instance, utc_now
 from brill_brain.truth import MemoryEvent, TruthValidationError
 
@@ -282,6 +282,14 @@ def build_parser() -> argparse.ArgumentParser:
     ssp.add_argument("query")
     ssp.add_argument("--instance")
     ssp.add_argument("--limit", type=int, default=5)
+    ssp.add_argument("--json", action="store_true", dest="as_json")
+    ssp = ssub.add_parser("import", help="Import generic JSONL conversation transcripts into the session archive.")
+    ssp.add_argument("file", help="Path to JSONL file (session-per-line or message-per-line).")
+    ssp.add_argument("--format", dest="fmt", default="jsonl", choices=["jsonl"])
+    ssp.add_argument("--harness", default="import", help="Harness label for imported sessions (default: import).")
+    ssp.add_argument("--cwd", default=None, help="Default workspace path when JSONL entries omit cwd.")
+    ssp.add_argument("--session-id", dest="session_id", default=None, help="Default session ID when JSONL omits session_id.")
+    ssp.add_argument("--instance")
     ssp.add_argument("--json", action="store_true", dest="as_json")
     ssp = ssub.add_parser("forget")
     ssp.add_argument("session_id")
@@ -641,6 +649,15 @@ def main(argv: list[str] | None = None) -> int:
                 res = sessions_status(inst)
             elif ns.sessions_cmd == "search":
                 res = {"query": ns.query, "sessions": search_sessions(inst, ns.query, limit=ns.limit)}
+            elif ns.sessions_cmd == "import":
+                res = import_sessions_jsonl(
+                    inst,
+                    ns.file,
+                    fmt=ns.fmt,
+                    default_harness=ns.harness,
+                    default_cwd=ns.cwd,
+                    default_session_id=ns.session_id,
+                )
             else:
                 res = ledger.forget(inst, ns.session_id, reason=ns.reason, agent=ns.agent)
             _out(res, as_json=True)
@@ -667,7 +684,7 @@ def main(argv: list[str] | None = None) -> int:
             _out(res, as_json=True)
             return 0
 
-    except (ConfigError, StoreError, ledger.LedgerError, migrations.MigrationError, ConnectError, TruthValidationError, ValueError) as exc:
+    except (ConfigError, StoreError, ledger.LedgerError, migrations.MigrationError, ConnectError, TruthValidationError, ValueError, FileNotFoundError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
     except Exception as exc:

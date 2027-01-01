@@ -3,6 +3,7 @@ and ledger-synced tombstoning for past sessions.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,13 +16,21 @@ from brill_brain import wording
 from brill_brain.config import load_config
 from brill_brain.sessions.adapters import (
     ADAPTER_VERSION,
+    DIALOGUE_ROLES,
+    MAX_LINE_BYTES,
     SECRET_PATTERNS as _SECRET_PATTERNS,
     UNSAFE_CWD_SENTINEL,
+    RawMessage,
     SessionDescriptor,
     SessionRoots,
+    _primary_cwd,
+    _record_cwd,
+    clean_message_content,
     contains_secret,
     discover_sources,
     load_messages,
+    parse_timestamp,
+    safe_title_line,
     single_line,
 )
 from brill_brain.store import (
@@ -349,7 +358,7 @@ def sync_sessions(
                 cwds_all = _extract_cwds(r["cwd"], _decode_cwds_json(r["cwds_json"]))
                 if not _cwd_allowed(cwds_all, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
                     violating.append(str(r["id"]))
-                elif int(r["adapter_version"] or 0) < ADAPTER_VERSION:
+                elif int(r["adapter_version"] or 0) < 5:
                     # Legacy pre-v5 rows only captured the first cwd; if the source transcript is gone,
                     # we cannot verify later cwds -> fail closed and purge.
                     sp = str(r["source_path"] or "")
@@ -498,6 +507,349 @@ def sync_sessions(
         **({"physical_scrub_warning": physical_scrub_warning} if physical_scrub_warning else {}),
         "totals": totals,
         "root_errors": errors,
+    }
+
+
+_HARNESS_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _validate_harness_slug(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if not _HARNESS_SLUG_RE.fullmatch(s):
+        raise ValueError(f"invalid harness slug {raw!r}; expected lowercase [a-z0-9][a-z0-9_-]{{0,31}}")
+    return s
+
+
+def _validate_session_id(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s or len(s) > 200 or "#" in s or _CONTROL_CHAR_RE.search(s):
+        raise ValueError(f"invalid session_id {raw!r}")
+    if contains_secret(s):
+        raise ValueError("session_id appears to contain a secret and was rejected")
+    return s
+
+
+def _parse_jsonl_import_sessions(
+    jsonl_path: Path,
+    *,
+    default_harness: str,
+    default_cwd: str | None,
+    default_session_id: str | None,
+) -> list[dict]:
+    """Parse generic session-per-line or message-per-line JSONL into normalized session payloads."""
+    if not jsonl_path.is_file():
+        raise FileNotFoundError(f"import file not found: {jsonl_path}")
+
+    order: list[tuple[str, str]] = []
+    buckets: dict[tuple[str, str], dict] = {}
+    fallback_sid = default_session_id or jsonl_path.stem or "imported-session"
+
+    def _ensure_bucket(harness: str, sid: str) -> dict:
+        key = (harness, sid)
+        if key not in buckets:
+            order.append(key)
+            buckets[key] = {
+                "harness": harness,
+                "session_id": sid,
+                "title": "",
+                "observed_cwds": [],
+                "seen_cwds": set(),
+                "started_at": 0.0,
+                "updated_at": 0.0,
+                "messages": [],
+            }
+        return buckets[key]
+
+    def _ingest_cwds(bucket: dict, row: dict) -> None:
+        raw_c = row.get("cwd")
+        if raw_c:
+            _record_cwd(raw_c, bucket["observed_cwds"], bucket["seen_cwds"])
+        raw_list = row.get("cwds")
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if item:
+                    _record_cwd(item, bucket["observed_cwds"], bucket["seen_cwds"])
+
+    with jsonl_path.open("rb") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            if len(raw_line) > MAX_LINE_BYTES:
+                raise ValueError(f"line {line_no} exceeds maximum size of {MAX_LINE_BYTES} bytes")
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                row = json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"invalid JSON on line {line_no}: {exc}") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"line {line_no} must be a JSON object")
+
+            harness = _validate_harness_slug(row.get("harness") or default_harness)
+            sid = _validate_session_id(row.get("session_id") or row.get("id") or fallback_sid)
+            bucket = _ensure_bucket(harness, sid)
+            _ingest_cwds(bucket, row)
+
+            raw_title = row.get("title")
+            if isinstance(raw_title, str) and raw_title.strip() and not bucket["title"]:
+                bucket["title"] = raw_title.strip()
+
+            st = parse_timestamp(row.get("started_at"))
+            ut = parse_timestamp(row.get("updated_at"))
+            if st and (not bucket["started_at"] or st < bucket["started_at"]):
+                bucket["started_at"] = st
+            if ut and ut > bucket["updated_at"]:
+                bucket["updated_at"] = ut
+
+            if isinstance(row.get("messages"), list):
+                for idx, m in enumerate(row["messages"], start=1):
+                    if not isinstance(m, dict):
+                        raise ValueError(f"line {line_no} message #{idx} must be a JSON object")
+                    role = str(m.get("role") or "").strip().lower()
+                    if role not in DIALOGUE_ROLES:
+                        continue
+                    content = m.get("content")
+                    if not isinstance(content, str):
+                        continue
+                    ts = parse_timestamp(m.get("timestamp") or m.get("created_at") or m.get("date"))
+                    mkey = str(m.get("msg_key") or m.get("id") or f"{line_no}:{idx}")
+                    bucket["messages"].append((mkey, role, content, ts))
+            elif "role" in row and "content" in row:
+                role = str(row.get("role") or "").strip().lower()
+                if role in DIALOGUE_ROLES and isinstance(row.get("content"), str):
+                    ts = parse_timestamp(row.get("timestamp") or row.get("created_at") or row.get("date"))
+                    mkey = str(row.get("msg_key") or row.get("id") or str(line_no))
+                    bucket["messages"].append((mkey, role, row["content"], ts))
+            else:
+                raise ValueError(
+                    f"line {line_no} must contain either 'messages' (session-per-line) or 'role'+'content' (message-per-line)"
+                )
+
+    out: list[dict] = []
+    for key in order:
+        b = buckets[key]
+        if default_cwd and not b["observed_cwds"]:
+            _record_cwd(default_cwd, b["observed_cwds"], b["seen_cwds"])
+        out.append(b)
+    return out
+
+
+def import_sessions_jsonl(
+    instance_dir: str | Path,
+    jsonl_path: str | Path,
+    *,
+    fmt: str = "jsonl",
+    default_harness: str = "import",
+    default_cwd: str | None = None,
+    default_session_id: str | None = None,
+) -> dict:
+    """Public generic transcript importer with full workspace isolation, secret scrubbing, tombstones, and idempotency."""
+    if str(fmt or "").strip().lower() != "jsonl":
+        raise ValueError(f"unsupported import format {fmt!r}; supported formats: 'jsonl'")
+    harness_default = _validate_harness_slug(default_harness)
+    if default_session_id is not None:
+        default_session_id = _validate_session_id(default_session_id)
+
+    cfg = load_config(instance_dir)
+    include_prefixes = tuple(
+        p for p in (_normalize_cwd_path(x) for x in cfg.sessions.include_cwd_prefixes) if p is not None
+    )
+    exclude_prefixes = tuple(
+        p for p in (_normalize_cwd_path(x) for x in cfg.sessions.exclude_cwd_prefixes) if p is not None
+    )
+
+    path_obj = Path(jsonl_path).expanduser().resolve()
+    parsed_sessions = _parse_jsonl_import_sessions(
+        path_obj,
+        default_harness=harness_default,
+        default_cwd=default_cwd,
+        default_session_id=default_session_id,
+    )
+    source_tag = f"import:{path_obj.name}"
+
+    con = _connect_rw(instance_dir)
+    try:
+        # Mirror durable session tombstones from brain.sqlite3 first (fails closed if unreadable).
+        ledger_fgt = _ledger_forgotten_sessions(instance_dir)
+        physical_scrub_ok = True
+        physical_scrub_warning = ""
+        purged_any = False
+        if ledger_fgt:
+            now = utc_now()
+            for fsid in ledger_fgt:
+                had_rows = (
+                    con.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (fsid,)).fetchone() is not None
+                    or con.execute("SELECT 1 FROM messages WHERE session_fk = ? LIMIT 1", (fsid,)).fetchone() is not None
+                    or con.execute("SELECT 1 FROM messages_fts WHERE session_fk = ? LIMIT 1", (fsid,)).fetchone() is not None
+                )
+                con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (fsid, now))
+                con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (fsid,))
+                con.execute("DELETE FROM messages WHERE session_fk = ?", (fsid,))
+                con.execute("DELETE FROM sessions WHERE id = ?", (fsid,))
+                if had_rows:
+                    purged_any = True
+            if purged_any:
+                physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
+                if not physical_scrub_ok:
+                    physical_scrub_warning = detail
+            else:
+                con.commit()
+
+        existing: dict[str, tuple[str, int]] = {
+            str(r["id"]): (str(r["fingerprint"]), int(r["adapter_version"]))
+            for r in con.execute("SELECT id, fingerprint, adapter_version FROM sessions").fetchall()
+        }
+
+        sessions_imported = 0
+        sessions_unchanged = 0
+        messages_imported = 0
+        skipped_secrets = 0
+        skipped_excluded = 0
+        skipped_forgotten = 0
+        skipped_empty = 0
+        purged_excluded = 0
+        purged_during_loop = False
+        imported_ids: list[str] = []
+
+        for b in parsed_sessions:
+            harness = b["harness"]
+            sid = b["session_id"]
+            full_id = f"{harness}:{sid}"
+            observed_cwds = tuple(b["observed_cwds"])
+
+            if not _cwd_allowed(observed_cwds, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
+                skipped_excluded += 1
+                if full_id in existing:
+                    con.execute("BEGIN IMMEDIATE")
+                    con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
+                    con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
+                    con.execute("DELETE FROM sessions WHERE id = ?", (full_id,))
+                    purged_excluded += 1
+                    purged_during_loop = True
+                    mark_pending_physical_scrub_in_tx(con, f"purged newly excluded imported session {full_id}")
+                    con.commit()
+                    existing.pop(full_id, None)
+                continue
+
+            kept: list[RawMessage] = []
+            started_at = float(b["started_at"] or 0.0)
+            updated_at = float(b["updated_at"] or 0.0)
+            for idx, (mkey, role, raw_content, ts) in enumerate(b["messages"], start=1):
+                cleaned = clean_message_content(role, raw_content)
+                if not cleaned:
+                    continue
+                if contains_secret(cleaned):
+                    skipped_secrets += 1
+                    continue
+                eff_ts = ts or (started_at + idx / 1000.0 if started_at else float(idx))
+                if eff_ts and (not started_at or (ts and ts < started_at)):
+                    started_at = eff_ts
+                if eff_ts > updated_at:
+                    updated_at = eff_ts
+                kept.append(RawMessage(mkey, role, cleaned, eff_ts))
+
+            if not kept:
+                skipped_empty += 1
+                continue
+
+            raw_title = safe_title_line(b["title"], fallback="")
+            if not raw_title:
+                for m in kept:
+                    if m.role == "user":
+                        raw_title = single_line(m.content)
+                        break
+            if not raw_title:
+                raw_title = single_line(kept[0].content)
+            safe_title = safe_title_line(raw_title, fallback=f"{harness} session")
+
+            primary_cwd = _primary_cwd(list(observed_cwds))
+            safe_cwd = "" if (primary_cwd == UNSAFE_CWD_SENTINEL or contains_secret(primary_cwd)) else primary_cwd
+            safe_cwds = [
+                UNSAFE_CWD_SENTINEL if (c == UNSAFE_CWD_SENTINEL or contains_secret(c)) else c
+                for c in observed_cwds
+            ]
+
+            fp_payload = {
+                "harness": harness,
+                "session_id": sid,
+                "title": safe_title,
+                "cwds": safe_cwds,
+                "started_at": started_at,
+                "updated_at": updated_at,
+                "messages": [(m.message_key, m.role, m.content, m.timestamp) for m in kept],
+            }
+            fp = "jsonl:" + hashlib.sha256(
+                json.dumps(fp_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:24]
+
+            prev = existing.get(full_id)
+            if prev is not None and prev[0] == fp and prev[1] >= ADAPTER_VERSION:
+                sessions_unchanged += 1
+                continue
+
+            con.execute("BEGIN IMMEDIATE")
+            is_fgt = con.execute("SELECT 1 FROM forgotten_sessions WHERE id = ?", (full_id,)).fetchone() is not None
+            if not is_fgt and full_id in _ledger_forgotten_sessions(instance_dir):
+                con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (full_id, utc_now()))
+                is_fgt = True
+            if is_fgt:
+                con.commit()
+                skipped_forgotten += 1
+                continue
+
+            con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
+            con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
+            con.execute(
+                """
+                INSERT OR REPLACE INTO sessions (
+                    id, harness, session_id, native_session_id, source_path, fingerprint,
+                    title, cwd, cwds_json, started_at, updated_at, message_count, adapter_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    full_id, harness, sid, sid, source_tag, fp, safe_title, safe_cwd,
+                    json.dumps(safe_cwds), started_at, updated_at, len(kept), ADAPTER_VERSION,
+                ),
+            )
+            for idx, m in enumerate(kept, start=1):
+                con.execute(
+                    "INSERT INTO messages (session_fk, seq, msg_key, role, content, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                    (full_id, idx, m.message_key, m.role, m.content, m.timestamp),
+                )
+                con.execute(
+                    "INSERT INTO messages_fts (session_fk, seq, role, content) VALUES (?, ?, ?, ?)",
+                    (full_id, idx, m.role, m.content),
+                )
+            con.commit()
+            existing[full_id] = (fp, ADAPTER_VERSION)
+            sessions_imported += 1
+            messages_imported += len(kept)
+            imported_ids.append(full_id)
+
+        if purged_during_loop or has_pending_physical_scrub(con) is not None:
+            physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
+            if not physical_scrub_ok:
+                physical_scrub_warning = detail
+
+        totals = sessions_status(instance_dir)
+    finally:
+        con.close()
+
+    return {
+        "status": "imported",
+        "format": "jsonl",
+        "sessions_imported": sessions_imported,
+        "sessions_unchanged": sessions_unchanged,
+        "messages_imported": messages_imported,
+        "skipped_secrets": skipped_secrets,
+        "skipped_excluded": skipped_excluded,
+        "skipped_forgotten": skipped_forgotten,
+        "skipped_empty": skipped_empty,
+        "purged_excluded": purged_excluded,
+        "imported_ids": imported_ids,
+        "physical_scrub_complete": physical_scrub_ok,
+        **({"physical_scrub_warning": physical_scrub_warning} if physical_scrub_warning else {}),
+        "totals": totals,
     }
 
 

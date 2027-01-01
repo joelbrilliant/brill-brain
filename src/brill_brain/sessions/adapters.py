@@ -5,6 +5,7 @@ such as T3 Code ACP). Extracts only user/assistant dialogue with harness boilerp
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -13,11 +14,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from brill_brain.truth import _SECRET_RES as SECRET_PATTERNS, contains_secret as _truth_contains_secret
 
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
-ADAPTER_VERSION = 5  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
+ADAPTER_VERSION = 6  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
 UNSAFE_CWD_SENTINEL = "<redacted-cwd>"
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
@@ -529,9 +531,73 @@ def load_grok(descriptor: SessionDescriptor) -> list[RawMessage]:
 
 # -- Antigravity (+ T3 Code ACP profiles) -------------------------------------
 
+def _decode_workspace_uri(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("file://"):
+        parsed = urlparse(s)
+        return unquote(parsed.path or "").strip()
+    return s
+
+
+def _parse_workspace_uris(raw_val: object) -> tuple[str, ...]:
+    """Parse Antigravity conversation_summaries.workspace_uris cleanly and fail-closed on malformed/secret data."""
+    if not isinstance(raw_val, str):
+        return ()
+    s = raw_val.strip()
+    if not s or s == "[]":
+        return ()
+    observed: list[str] = []
+    seen: set[str] = set()
+    if s.startswith("["):
+        try:
+            loaded = json.loads(s)
+        except ValueError:
+            return (UNSAFE_CWD_SENTINEL,)
+        if not isinstance(loaded, list):
+            return (UNSAFE_CWD_SENTINEL,)
+        for item in loaded:
+            if not isinstance(item, str):
+                continue
+            decoded = _decode_workspace_uri(item)
+            _record_cwd(decoded, observed, seen)
+    else:
+        _record_cwd(_decode_workspace_uri(s), observed, seen)
+    return tuple(observed)
+
+
+def _load_antigravity_summaries(brain_root: Path) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Load conversation_id -> (title, cwds) from sibling conversation_summaries.db in read-only mode."""
+    db_path = brain_root.parent / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        con.execute("PRAGMA query_only = ON")
+        con.execute("PRAGMA busy_timeout = 2000")
+        rows = con.execute("SELECT conversation_id, title, workspace_uris FROM conversation_summaries").fetchall()
+    except (OSError, sqlite3.Error):
+        return {}
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    out: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for cid, title, ws_raw in rows:
+        if not isinstance(cid, str) or not cid:
+            continue
+        out[cid] = (str(title or ""), _parse_workspace_uris(ws_raw))
+    return out
+
+
 def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescriptor]:
     if not root.is_dir():
         raise FileNotFoundError(root)
+    summaries = _load_antigravity_summaries(root)
     descriptors: list[SessionDescriptor] = []
     for folder in sorted(root.iterdir()):
         if not folder.is_dir():
@@ -542,12 +608,14 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
             path = logs_dir / "transcript.jsonl"
         if not path.is_file():
             continue
-        fp = file_fingerprint(path)
+        session_id = folder.name
+        summary_title, observed_cwds = summaries.get(session_id, ("", ()))
+        ws_tag = hashlib.sha256(json.dumps(list(observed_cwds)).encode("utf-8")).hexdigest()[:12]
+        fp = f"{file_fingerprint(path)}:{ws_tag}"
         same = _unchanged(known, str(path), path, fp)
         if same is not None:
             descriptors.append(same)
             continue
-        session_id = folder.name
         title = ""
         started_at = 0.0
         updated_at = 0.0
@@ -561,11 +629,14 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
                 cleaned = clean_message_content("user", extract_antigravity_user_text(row["content"]))
                 if cleaned:
                     title = safe_title_line(cleaned)
+        if not title and summary_title:
+            title = safe_title_line(summary_title, fallback=session_id)
         if not updated_at:
             try:
                 updated_at = path.stat().st_mtime
             except OSError:
                 updated_at = 0.0
+        primary_cwd = _primary_cwd(list(observed_cwds))
         descriptors.append(
             SessionDescriptor(
                 harness="antigravity",
@@ -573,10 +644,11 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
                 source_path=str(path),
                 fingerprint=fp,
                 title=title or session_id,
-                cwd="",
+                cwd=primary_cwd,
                 started_at=started_at or updated_at,
                 updated_at=updated_at,
                 adapter_version=ADAPTER_VERSION,
+                cwds=observed_cwds,
             )
         )
     return descriptors
