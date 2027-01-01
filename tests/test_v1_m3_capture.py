@@ -330,6 +330,28 @@ def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
     assert reuse_settled["reason"] == "change_id_conflict"
     assert settled_note["id"] not in reuse_settled["receipt_text"]
 
+    # Concurrent distinct claims sharing one explicit change_id -> strictly one succeeds and the loser returns change_id_conflict!
+    import threading
+
+    barrier = threading.Barrier(2)
+    conc_results: list[dict] = []
+
+    def _run_conc(txt: str) -> None:
+        barrier.wait()
+        conc_results.append(capture.capture_turn(d, txt, space="personal", change_id="conc-cid-77"))
+
+    t1 = threading.Thread(target=_run_conc, args=("Remember that our staging host is alpha-01.",))
+    t2 = threading.Thread(target=_run_conc, args=("Remember that our staging host is beta-02.",))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    winners = [r for r in conc_results if r["captured"] is True]
+    losers = [r for r in conc_results if r["captured"] is False]
+    assert len(winners) == 1 and len(losers) == 1
+    assert losers[0]["reason"] == "change_id_conflict"
+    assert losers[0]["receipt_text"] == ""
+
     # P0-2: Forget with --everywhere, then append erased sentence after a fresh cue -> erased text MUST NOT be stored!
     c_er = capture.capture_turn(d, "Remember that our secret cabin road is Wattlebridge.", space="personal")
     assert c_er["captured"] is True

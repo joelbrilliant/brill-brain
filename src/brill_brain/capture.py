@@ -506,7 +506,11 @@ def capture_turn(
             "reason": "tombstoned_replay",
             "receipt_text": "",
         }
-    if str(live_r["status"] or "") != "inbox" or str(live_r["epistemic"] or "") != "tentative":
+    if (
+        str(live_r["status"] or "") != "inbox"
+        or str(live_r["epistemic"] or "") != "tentative"
+        or str(live_r["body"] or "") != cand.claim
+    ):
         return {
             "captured": False,
             "reason": "change_id_conflict",
