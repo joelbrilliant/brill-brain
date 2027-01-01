@@ -276,11 +276,96 @@ def slot_bag_tombstone_hash(slot: str | None) -> str | None:
 
 _PHRASE_TOK_RE = re.compile(
     r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]"
-    r"|(?<![^\W_])(?:[a-z]{0,3}[$€£¥₹])?[+\-\u2212](?:[a-z]{0,3}[$€£¥₹])?\d+"
-    r"|\d+"
+    r"|(?<![^\W_])(?:[a-z]{0,3}[$€£¥₹])?[+\-\u2212](?:[a-z]{0,3}[$€£¥₹])?\d+(?:[.,]\d+)*"
+    r"|\d+(?:[.,]\d+)*"
     r"|[^\W_\d\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]+(?:\+\+|#)?",
     re.UNICODE,
 )
+
+_LEAD_SIGN_NUM_RE = re.compile(
+    r"(?:(?<![^\W_])-|(?<![^\W_])[+\u2212]|[+\u2212]|(?:[A-Za-z]{0,3}[$€£¥₹])?[+\-\u2212][A-Za-z]{0,3}[$€£¥₹]|[A-Za-z]{0,3}[$€£¥₹][+\-\u2212]|\d[.,])$",
+    re.UNICODE,
+)
+_LEAD_SIGN_CURR_RE = re.compile(
+    r"(?:(?<![^\W_])-|[+\u2212]|[+\-\u2212][A-Za-z]{1,3})$",
+    re.UNICODE,
+)
+
+
+def canary_boundary_ok(prefix: str, suffix: str, collapsed: str) -> bool:
+    """Single source of truth for numeric, currency, sign, decimal, and operator canary boundaries (str & bytes)."""
+    if not collapsed:
+        return True
+    c0 = collapsed[0]
+    if prefix:
+        p_last = prefix[-1]
+        if c0.isascii() and c0.isdigit():
+            if (p_last.isascii() and (p_last.isalnum() or p_last == "_")) or _LEAD_SIGN_NUM_RE.search(prefix):
+                return False
+        elif c0 in "$€£¥₹":
+            if _LEAD_SIGN_CURR_RE.search(prefix):
+                return False
+        elif c0.isascii() and c0.isalnum():
+            if p_last.isascii() and (p_last.isalnum() or p_last == "_"):
+                return False
+    c_end = collapsed[-1]
+    if suffix:
+        s0 = suffix[0]
+        if c_end.isascii() and c_end.isdigit():
+            if (s0.isascii() and (s0.isalnum() or s0 == "_")) or (
+                len(suffix) >= 2 and s0 in ".," and suffix[1].isdigit()
+            ):
+                return False
+        elif c_end.isascii() and c_end.isalnum():
+            if (s0.isascii() and (s0.isalnum() or s0 == "_")) or suffix.startswith("++") or s0 == "#":
+                return False
+        elif c_end == "+":
+            if s0 == "+":
+                return False
+    return True
+
+
+class CanaryMatcher:
+    """Compiled Unicode canary matcher enforcing `canary_boundary_ok` when `use_bounds=True`."""
+
+    __slots__ = ("_rx", "_collapsed", "_use_bounds")
+
+    def __init__(self, rx: re.Pattern[str], collapsed: str, use_bounds: bool) -> None:
+        self._rx = rx
+        self._collapsed = collapsed
+        self._use_bounds = use_bounds
+
+    def search(self, text: str) -> re.Match[str] | None:
+        if not self._use_bounds:
+            return self._rx.search(text)
+        for m in self._rx.finditer(text):
+            pref = text[max(0, m.start() - 16) : m.start()]
+            suff = text[m.end() : m.end() + 4]
+            if canary_boundary_ok(pref, suff, self._collapsed):
+                return m
+        return None
+
+
+class BytesCanaryMatcher:
+    """Compiled UTF-8 raw-bytes canary matcher sharing exact `canary_boundary_ok` parity with `CanaryMatcher`."""
+
+    __slots__ = ("_rx", "_collapsed", "_use_bounds")
+
+    def __init__(self, rx: re.Pattern[bytes], collapsed: str, use_bounds: bool) -> None:
+        self._rx = rx
+        self._collapsed = collapsed
+        self._use_bounds = use_bounds
+
+    def findall(self, data: bytes) -> list[bytes]:
+        if not self._use_bounds:
+            return self._rx.findall(data)
+        hits: list[bytes] = []
+        for m in self._rx.finditer(data):
+            pref = data[max(0, m.start() - 20) : m.start()].decode("utf-8", errors="ignore")
+            suff = data[m.end() : m.end() + 8].decode("utf-8", errors="ignore")
+            if canary_boundary_ok(pref, suff, self._collapsed):
+                hits.append(m.group(0))
+        return hits
 
 
 def phrase_tokens(text: str | None) -> list[str]:

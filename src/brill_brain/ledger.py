@@ -343,8 +343,10 @@ def _collect_source_links_and_canaries(
     return links, canaries
 
 
-def _compile_bytes_canary_patterns(canaries: list[str]) -> list[re.Pattern[bytes]]:
-    patterns: list[re.Pattern[bytes]] = []
+def _compile_bytes_canary_patterns(canaries: list[str]) -> list[object]:
+    from brill_brain.truth import BytesCanaryMatcher
+
+    patterns: list[object] = []
     seen: set[str] = set()
 
     def _add_piece(piece: str, *, allow_bounds: bool = True) -> None:
@@ -360,30 +362,7 @@ def _compile_bytes_canary_patterns(canaries: list[str]) -> list[re.Pattern[bytes
         seen.add(k)
         body = rb"\s+".join(re.escape(p.encode("utf-8")) for p in parts)
         use_bounds = allow_bounds and not (len(parts) == 1 and len(collapsed) >= 12)
-        if use_bounds and collapsed[0].isascii() and collapsed[0].isdigit():
-            pb = (
-                rb"(?<![A-Za-z0-9_+-])"
-                rb"(?<!\xe2\x88\x92)"
-                rb"(?<![+-]\$)(?<![+-][A-Za-z]\$)(?<![+-][A-Za-z]{2}\$)(?<![+-][A-Za-z]{3}\$)"
-                rb"(?<!\xe2\x88\x92\$)"
-                rb"(?<![+-]\xe2\x82\xac)(?<![+-]\xc2\xa3)(?<![+-]\xc2\xa5)(?<![+-]\xe2\x82\xb9)"
-            )
-        elif use_bounds and collapsed[0].isascii() and collapsed[0].isalnum():
-            pb = rb"(?<![A-Za-z0-9_])"
-        elif use_bounds and collapsed[0] in "$€£¥₹":
-            pb = (
-                rb"(?<![+-])(?<!\xe2\x88\x92)"
-                rb"(?<![+-][A-Za-z])(?<![+-][A-Za-z]{2})(?<![+-][A-Za-z]{3})"
-            )
-        else:
-            pb = b""
-        if use_bounds and collapsed[-1].isascii() and collapsed[-1].isalnum():
-            sb = rb"(?![A-Za-z0-9_])(?!\+\+|#)"
-        elif use_bounds and collapsed[-1] == "+":
-            sb = rb"(?!\+)"
-        else:
-            sb = b""
-        patterns.append(re.compile(rb"(?i)" + pb + body + sb))
+        patterns.append(BytesCanaryMatcher(re.compile(rb"(?i)" + body), collapsed, use_bounds))
 
     for c in canaries:
         if not c:
