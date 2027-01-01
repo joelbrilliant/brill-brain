@@ -277,32 +277,26 @@ def slot_bag_tombstone_hash(slot: str | None) -> str | None:
 
 _CURRENCY_CHARS: str = "".join(
     chr(cp)
-    for rng in (
-        range(0x0024, 0x00A6),
-        range(0x058F, 0x0BFA),
-        (0x17DB,),
-        range(0x20A0, 0x20D0),
-        (0xA838, 0xFDFC, 0xFE69),
-        range(0xFF04, 0xFFE7),
-        range(0x11FDD, 0x1E300),
-    )
+    for rng in (range(0x10000), range(0x11000, 0x1F000))
     for cp in rng
     if unicodedata.category(chr(cp)) == "Sc"
 )
 _CURR_RE_CLS: str = "[" + re.escape(_CURRENCY_CHARS) + "]"
-_WORD_NON_CJK_CLS: str = r"[^\W_\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]"
+_CJK_THAI_CLS: str = r"\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f"
+_WORD_NON_CJK_CLS: str = rf"[^\W_{_CJK_THAI_CLS}]"
+_NUM_UNIT_TAIL: str = rf"(?:[\u00b0\u2030\u2031%\u2103\u2109]|{_CURR_RE_CLS}|[^\W_])*"
 
 _PHRASE_TOK_RE = re.compile(
-    r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]"
-    + rf"|(?<![^\W_])(?:[a-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212](?:[a-z]{{0,3}}{_CURR_RE_CLS})?\d+(?:[.,]\d+)*{_WORD_NON_CJK_CLS}*(?:{_CURR_RE_CLS}|%)?"
-    + rf"|(?<![^\W_])(?:[a-z]{{0,3}}{_CURR_RE_CLS})\d+(?:[.,]\d+)*{_WORD_NON_CJK_CLS}*(?:{_CURR_RE_CLS}|%)?"
-    + rf"|(?<![^\W_])\d+(?:[.,]\d+)*{_WORD_NON_CJK_CLS}*(?:{_CURR_RE_CLS}|%)?"
+    rf"(?<![^\W_+\-\u2212])(?:[a-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212]+(?:[a-z]{{0,3}}{_CURR_RE_CLS})?\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
+    + rf"|(?<![^\W_])(?:[a-z]{{0,3}}{_CURR_RE_CLS})\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
+    + rf"|(?<![^\W_])\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
+    + rf"|[{_CJK_THAI_CLS}]"
     + rf"|{_WORD_NON_CJK_CLS}+(?:\+\+|#)?",
     re.UNICODE,
 )
 
 _LEAD_SIGN_NUM_RE = re.compile(
-    rf"(?:(?<![^\W_])-|(?<![^\W_])[+\u2212]|[+\u2212]|(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212][A-Za-z]{{0,3}}{_CURR_RE_CLS}|[A-Za-z]{{0,3}}{_CURR_RE_CLS}[+\-\u2212]|{_CURR_RE_CLS}|\d[.,])$",
+    rf"(?:(?<![^\W_])-|(?<![^\W_])[+\u2212]|[+\u2212]|(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212]+(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})|[A-Za-z]{{0,3}}{_CURR_RE_CLS}[+\-\u2212]+|{_CURR_RE_CLS}|\d[.,])$",
     re.UNICODE,
 )
 _LEAD_SIGN_CURR_RE = re.compile(
@@ -352,8 +346,7 @@ def canary_boundary_ok(prefix: str, suffix: str, collapsed: str) -> bool:
         if c_end.isascii() and c_end.isdigit():
             if (
                 s0.isalnum()
-                or s0 == "_"
-                or s0 == "%"
+                or s0 in "_%\u00b0\u2030\u2031\u2103\u2109"
                 or unicodedata.category(s0) == "Sc"
                 or (len(suffix) >= 2 and s0 in ".," and suffix[1].isdigit())
             ):

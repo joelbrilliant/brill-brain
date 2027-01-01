@@ -377,6 +377,67 @@ def _compile_bytes_canary_patterns(canaries: list[str]) -> list[object]:
     return patterns
 
 
+_FTS5_UNICODE61_TOK_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _sqlite_surviving_fts_state(fpath: Path) -> tuple[set[str], list[bytes]]:
+    """Return `(surviving_unicode61_tokens, fts_data_blocks)` for a DB already proven 0-hit on decoded scan.
+
+    Accounts strictly for FTS5 `unicode61`-split index terms legitimately produced by surviving non-matching rows
+    (e.g. `100,000km`, `100.5GB`, `฿100`, `100°C`, `We use C++`), without excusing un-vacuumed freelist pages or
+    orphaned FTS rows whose tokens do not belong to any surviving live row.
+    """
+    if fpath.name not in ("brain.sqlite3", "sessions.sqlite3") or not fpath.is_file() or fpath.is_symlink():
+        return set(), []
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"{fpath.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        con.execute("PRAGMA query_only = ON")
+        toks: set[str] = set()
+        blocks: list[bytes] = []
+        if fpath.name == "sessions.sqlite3":
+            try:
+                for (txt,) in con.execute("SELECT content FROM messages WHERE content IS NOT NULL").fetchall():
+                    toks.update(_FTS5_UNICODE61_TOK_RE.findall(str(txt).casefold()))
+                for (txt,) in con.execute("SELECT title FROM sessions WHERE title IS NOT NULL").fetchall():
+                    toks.update(_FTS5_UNICODE61_TOK_RE.findall(str(txt).casefold()))
+            except sqlite3.OperationalError:
+                pass
+            try:
+                for (blk,) in con.execute("SELECT block FROM messages_fts_data WHERE block IS NOT NULL").fetchall():
+                    if isinstance(blk, (bytes, bytearray, memoryview)):
+                        blocks.append(bytes(blk))
+            except sqlite3.OperationalError:
+                pass
+        else:
+            for q in (
+                "SELECT key, value, quote FROM facts WHERE status != 'forgotten'",
+                "SELECT title, body, subject FROM records WHERE status != 'forgotten'",
+            ):
+                try:
+                    for row in con.execute(q).fetchall():
+                        for v in row:
+                            if v:
+                                toks.update(_FTS5_UNICODE61_TOK_RE.findall(str(v).casefold()))
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                for (blk,) in con.execute("SELECT block FROM search_fts_data WHERE block IS NOT NULL").fetchall():
+                    if isinstance(blk, (bytes, bytearray, memoryview)):
+                        blocks.append(bytes(blk))
+            except sqlite3.OperationalError:
+                pass
+        return toks, blocks
+    except sqlite3.Error:
+        return set(), []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
 def _sqlite_ddl_bytes(fpath: Path) -> bytes:
     if fpath.name not in ("brain.sqlite3", "sessions.sqlite3") or not fpath.is_file() or fpath.is_symlink():
         return b""
@@ -644,6 +705,11 @@ def _scan_live_vault_files(
         if not patterns:
             continue
         ddl_bytes = _sqlite_ddl_bytes(fpath) if fname not in eff_decoded_set else b""
+        fts_toks, fts_blocks = (
+            _sqlite_surviving_fts_state(fpath)
+            if (fname in ("brain.sqlite3", "sessions.sqlite3") and fname not in eff_decoded_set)
+            else (set(), [])
+        )
         file_hits = 0
         for rx in patterns:
             raw_count = len(rx.findall(data))
@@ -652,6 +718,11 @@ def _scan_live_vault_files(
             if ddl_bytes:
                 ddl_count = len(rx.findall(ddl_bytes))
                 raw_count = max(0, raw_count - ddl_count)
+            if raw_count > 0 and fts_blocks and getattr(rx, "_use_bounds", False):
+                c_cf = str(getattr(rx, "_collapsed", "")).casefold()
+                if c_cf and (" " not in c_cf) and c_cf in fts_toks:
+                    fts_count = sum(len(rx.findall(blk)) for blk in fts_blocks)
+                    raw_count = max(0, raw_count - fts_count)
             file_hits += raw_count
         if file_hits > 0:
             residual_hits += file_hits

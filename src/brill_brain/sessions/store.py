@@ -2121,7 +2121,6 @@ def reconcile_turn_tombstones(
     # Step 1: Direct primary_spec / alias / from_h8 / orig_legacy_h8 match WITH exact content hash (or exact h12).
     same_ts_family_satisfied: set[str] = set()
     primary_ts_suppressed: set[str] = set()
-    matched_ts_by_tkey: dict[str, set[tuple[str, float]]] = {}
 
     for idx, (mk, role, content) in enumerate(messages):
         mk_h16 = _msg_key_h16(mk)
@@ -2159,8 +2158,6 @@ def reconcile_turn_tombstones(
                 continue
             suppressed_indices.add(idx)
             satisfied_tkeys.add(t.tomb_key)
-            if ts_i > 0.0:
-                matched_ts_by_tkey.setdefault(t.tomb_key, set()).add((role, ts_i))
             if _at_primary_ts(t, role, ts_i):
                 primary_ts_suppressed.add(t.tomb_key)
             if _same_ts_key_family(t, mk):
@@ -2187,8 +2184,6 @@ def reconcile_turn_tombstones(
                 if _text_matches_turn_hashes(content, hmac_key, t_hashes):
                     suppressed_indices.add(idx)
                     satisfied_tkeys.add(t.tomb_key)
-                    if norm_ts[idx] > 0.0:
-                        matched_ts_by_tkey.setdefault(t.tomb_key, set()).add((role, norm_ts[idx]))
                     if _at_primary_ts(t, role, norm_ts[idx]):
                         primary_ts_suppressed.add(t.tomb_key)
                     if _same_ts_key_family(t, mk):
@@ -2216,8 +2211,6 @@ def reconcile_turn_tombstones(
                 if any(_turn_content_h12(r_try, content) == h12_want for r_try in (role, "user", "assistant")):
                     suppressed_indices.add(idx)
                     satisfied_tkeys.add(t.tomb_key)
-                    if norm_ts[idx] > 0.0:
-                        matched_ts_by_tkey.setdefault(t.tomb_key, set()).add((role, norm_ts[idx]))
                     if _at_primary_ts(t, role, norm_ts[idx]):
                         primary_ts_suppressed.add(t.tomb_key)
                     if _same_ts_key_family(t, mk):
@@ -2249,8 +2242,6 @@ def reconcile_turn_tombstones(
             if _text_matches_trim_hashes(content, hmac_key, t.trim_hashes):
                 suppressed_indices.add(idx)
                 satisfied_tkeys.add(t.tomb_key)
-                if norm_ts[idx] > 0.0:
-                    matched_ts_by_tkey.setdefault(t.tomb_key, set()).add((role, norm_ts[idx]))
                 if _at_primary_ts(t, role, norm_ts[idx]):
                     primary_ts_suppressed.add(t.tomb_key)
                 same_ts_family_satisfied.add(t.tomb_key)
@@ -2265,8 +2256,8 @@ def reconcile_turn_tombstones(
                 break
 
     # Step 3: Key-only direct edit suppression for non-positional explicit IDs, timestamp-anchored `ht:` keys,
-    # offline pre-v7 falsy-0/numeric restores matching exact `(role, ts)`, and learned aliases.
-    # Runs even when `t` was already satisfied in Step 1/2 so `[a:X., c:X, k]` and `[c:X, a:X., k]` suppress both!
+    # unified idempotent timestamp-family trailing-punctuation edits, offline pre-v7 restores, and learned aliases.
+    # Runs even when `t` was already satisfied in Step 1/2 so `[a:X., c:X, k]` and `[X@t1, X.@t2]` clear on first pass!
     for idx, (mk, role, content) in enumerate(messages):
         if idx in suppressed_indices:
             continue
@@ -2290,23 +2281,30 @@ def reconcile_turn_tombstones(
                     )
                 )
             )
-            same_ts_family_trim_match = bool(
-                reassigned_primary_slot
+            # Unified idempotent timestamp-family trailing-punctuation rule:
+            # - NEVER overrides real protected siblings (`only_slot_guard=False`), protecting `[X@t1, X.@t1] -> [X.@t1, X@t2]`,
+            #   exact twins, and `[user:X@t1, assistant:X.@t2]`.
+            # - Suppresses any non-protected non-exact trailing-punct copy in `_same_ts_key_family` (including `[X@t1, X.@t2]`,
+            #   `[X@t1, Y@t1, X.@t1, X!@t1]`, `[Y@t1, X.@t2, X@t2]`, `[X.@t1, Y@t2, X@t3]`) on the first pass!
+            can_trim_on_slot = (not is_prot_sib) or (
+                only_slot_guard
+                and reassigned_primary_slot
                 and t.tomb_key not in primary_ts_suppressed
+            )
+            ts_family_trim_match = bool(
+                can_trim_on_slot
                 and t.trim_hashes
                 and (
-                    t.tomb_key in same_ts_family_satisfied
-                    or (
-                        is_prot_sib
-                        and only_slot_guard
-                        and t.primary_spec is not None
-                        and (bool(t.alias_h16s) or slot_k != t.primary_spec[0])
-                        and t.tomb_key not in satisfied_tkeys
-                    )
+                    t.tomb_key not in satisfied_tkeys
+                    or not _text_matches_turn_hashes(content, hmac_key, set(t.hashes))
+                )
+                and (
+                    _same_ts_key_family(t, mk, allow_same_key=True)
+                    or reassigned_primary_slot
                 )
                 and _text_matches_trim_hashes(content, hmac_key, t.trim_hashes)
             )
-            if is_prot_sib and not same_ts_family_trim_match:
+            if is_prot_sib and not ts_family_trim_match:
                 continue
             key_match = bool(
                 not is_prot_sib
@@ -2329,24 +2327,6 @@ def reconcile_turn_tombstones(
                 and t.primary_spec is not None
                 and t.primary_spec[0].startswith("ht:")
                 and mk == t.primary_spec[0]
-            )
-            # Consolidated same-timestamp collision edit check: covers BOTH `t`'s original timestamp `t1`
-            # (including `[X@t1, Y@t1] -> [X.@t1, Y@t1]`, `[X@t1, Y@t1, X.@t1]`, `[X.@t1, Y@t2, K@t1]`,
-            # `[X.@t1, Y@t2, X@t1]`) AND any swapped timestamp `t2` where Step 1/2 just matched `X`
-            # (`[Y@t1, X.@t2, X@t2]`), while leaving innocent colliding turns `K`/`Y` and protected/exact siblings untouched!
-            at_target_ts = _at_primary_ts(t, role, ts_i) or (
-                ts_i > 0.0 and (role, ts_i) in matched_ts_by_tkey.get(t.tomb_key, ())
-            )
-            ts_collision_trim_match = bool(
-                not is_prot_sib
-                and at_target_ts
-                and (
-                    t.tomb_key not in primary_ts_suppressed
-                    or not _text_matches_turn_hashes(content, hmac_key, set(t.hashes))
-                )
-                and t.trim_hashes
-                and _same_ts_key_family(t, mk, allow_same_key=True)
-                and _text_matches_trim_hashes(content, hmac_key, t.trim_hashes)
             )
             offline_ts_numeric_match = bool(
                 not is_prot_sib
@@ -2387,9 +2367,8 @@ def reconcile_turn_tombstones(
             )
             if not (
                 key_match
-                or same_ts_family_trim_match
+                or ts_family_trim_match
                 or ht_exact_match
-                or ts_collision_trim_match
                 or offline_ts_numeric_match
                 or offline_legacy_key_trim_match
                 or alias_match
@@ -2402,7 +2381,7 @@ def reconcile_turn_tombstones(
             if idx not in suppressed_by_tomb_key:
                 suppressed_by_tomb_key[idx] = t.tomb_key
             if (
-                (offline_ts_numeric_match or offline_legacy_key_trim_match or ts_collision_trim_match)
+                (offline_ts_numeric_match or offline_legacy_key_trim_match or ts_family_trim_match)
                 and not legacy_archive
                 and mk_h16 not in t.alias_h16s
                 and (t.primary_spec is None or mk != t.primary_spec[0])
