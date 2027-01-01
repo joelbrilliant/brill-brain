@@ -369,7 +369,7 @@ class PotionEmbedder:
         """Load optional vault-local `potion_adapter.npy` strictly for this vault (never cross-vault)."""
         if not vault_key or not vault_key.startswith("sessions:"):
             return None
-        vault_dir_raw = vault_key[len("sessions:") :].strip()
+        vault_dir_raw = vault_key[len("sessions:") :]
         if not vault_dir_raw:
             return None
         adapter_cache = getattr(self, "_adapter_cache", None)
@@ -392,11 +392,16 @@ class PotionEmbedder:
         np = self._np
         try:
             mat = np.load(str(adapter_file), allow_pickle=False)
-            if not isinstance(mat, np.ndarray) or mat.ndim != 2 or mat.shape != (self._dim, self._dim):
+            if (
+                not isinstance(mat, np.ndarray)
+                or mat.dtype != np.float32
+                or mat.ndim != 2
+                or mat.shape != (self._dim, self._dim)
+            ):
                 return None
-            mat_f32 = mat.astype(np.float32, copy=False)
-            if not bool(np.isfinite(mat_f32).all()):
+            if not bool(np.isfinite(mat).all()):
                 return None
+            mat_f32 = mat
         except Exception:
             return None
         if adapter_cache is not None:
@@ -489,7 +494,7 @@ class PotionEmbedder:
                     self._cache.pop(k, None)
                 if adapter_cache is not None:
                     if vault_key.startswith("sessions:"):
-                        adapter_cache.pop(vault_key[len("sessions:") :].strip(), None)
+                        adapter_cache.pop(vault_key[len("sessions:") :], None)
                     else:
                         adapter_cache.pop(vault_key, None)
 
@@ -601,7 +606,7 @@ class OllamaEmbedder:
                     self._cache.pop(k, None)
                 if adapter_cache is not None:
                     if vault_key.startswith("sessions:"):
-                        adapter_cache.pop(vault_key[len("sessions:") :].strip(), None)
+                        adapter_cache.pop(vault_key[len("sessions:") :], None)
                     else:
                         adapter_cache.pop(vault_key, None)
 

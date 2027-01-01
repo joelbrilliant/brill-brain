@@ -56,12 +56,28 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def _validate_auth_path_no_symlink(raw_auth_file: str | Path) -> Path:
+    """Reject symlinked auth files BEFORE calling `.resolve()` so targets are never read or overwritten."""
+    raw = Path(raw_auth_file).expanduser()
+    if raw.is_symlink():
+        raise HttpServerError(f"refusing symlinked auth file: {raw}")
+    parent = raw.parent
+    # Walk ancestors relative to unresolved path only for the filename and immediate non-system parent dirs.
+    cur = parent
+    while True:
+        if cur.is_symlink() and str(cur) not in ("/tmp", "/var", "/etc"):
+            raise HttpServerError(f"refusing auth file inside symlinked directory: {cur}")
+        nxt = cur.parent
+        if nxt == cur:
+            break
+        cur = nxt
+    resolved_parent = parent.resolve()
+    return resolved_parent / raw.name
+
+
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".auth-", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -84,7 +100,7 @@ def init_client_token(auth_file: str | Path, client_name: str) -> dict[str, Any]
         raise HttpServerError(
             f"invalid client name {client_name!r} (use lowercase letters, digits, hyphens, underscores)"
         )
-    path = Path(auth_file).expanduser().resolve()
+    path = _validate_auth_path_no_symlink(auth_file)
     if path.is_symlink():
         raise HttpServerError(f"refusing symlinked auth file: {path}")
 
@@ -120,8 +136,9 @@ def init_client_token(auth_file: str | Path, client_name: str) -> dict[str, Any]
 class _TokenStore:
     """Reloadable, constant-time SHA-256 bearer token verifier."""
 
-    def __init__(self, auth_file: Path) -> None:
-        self._path = auth_file
+    def __init__(self, raw_auth_file: str | Path) -> None:
+        self._raw_path = Path(raw_auth_file).expanduser()
+        self._path = _validate_auth_path_no_symlink(self._raw_path)
         self._lock = threading.Lock()
         self._mtime_ns: int = -1
         self._size: int = -1
@@ -129,6 +146,17 @@ class _TokenStore:
         self.reload(strict=True)
 
     def reload(self, *, strict: bool = False) -> None:
+        try:
+            validated = _validate_auth_path_no_symlink(self._raw_path)
+        except HttpServerError:
+            with self._lock:
+                self._clients = {}
+                self._mtime_ns = -1
+                self._size = -1
+            if strict:
+                raise
+            return
+        self._path = validated
         if self._path.is_symlink():
             with self._lock:
                 self._clients = {}
@@ -476,7 +504,7 @@ def create_http_server(
 
     token_store: _TokenStore | None
     if auth_file is not None and str(auth_file).strip():
-        token_store = _TokenStore(Path(auth_file).expanduser().resolve())
+        token_store = _TokenStore(auth_file)
     elif no_auth_loopback_only:
         if not loopback:
             raise HttpServerError("--no-auth-loopback-only is strictly forbidden on non-loopback interfaces")

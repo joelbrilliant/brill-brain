@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS maintenance_state (
 CREATE TABLE IF NOT EXISTS session_feedback (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     query_text TEXT NOT NULL,
-    session_fk TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    session_fk TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -175,6 +175,27 @@ def _connect_rw(instance_dir: str | Path, *, timeout: float = 5.0) -> sqlite3.Co
         con.execute("ALTER TABLE reconciled_tombstones ADD COLUMN title_hashes_json TEXT NOT NULL DEFAULT '[]'")
     if rt_cols and "ledger_synced" not in rt_cols:
         con.execute("ALTER TABLE reconciled_tombstones ADD COLUMN ledger_synced INTEGER NOT NULL DEFAULT 0")
+    # Migrate session_feedback off ON DELETE CASCADE so INSERT OR REPLACE on sessions preserves feedback.
+    fb_fks = con.execute("PRAGMA foreign_key_list(session_feedback)").fetchall()
+    if fb_fks:
+        con.execute(
+            """
+            CREATE TABLE session_feedback_new (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                query_text TEXT NOT NULL,
+                session_fk TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO session_feedback_new (id, query_text, session_fk, created_at) "
+            "SELECT id, query_text, session_fk, created_at FROM session_feedback"
+        )
+        con.execute("DROP TABLE session_feedback")
+        con.execute("ALTER TABLE session_feedback_new RENAME TO session_feedback")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_session_feedback_session ON session_feedback(session_fk)")
+        con.commit()
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -885,18 +906,31 @@ def _primary_ts_slot_key(t_obj: TurnTombstone) -> str:
     return ""
 
 
-def _has_exact_same_ts_twin(t: TurnTombstone) -> bool:
-    """True iff `t.sib_h8s` records an exact-content twin at `t`'s own collided timestamp (`~2`..`~n` or base of `~<n>`)."""
+def _exact_same_ts_twin_key(t: TurnTombstone) -> str:
+    """Return the protected surviving exact-twin key in `t.sib_h8s` (`~2`..`~5` or base of `~<n>`), or ''."""
     if not t.sib_h8s or t.primary_spec is None:
-        return False
+        return ""
     pmk = t.primary_spec[0]
     m_occ = re.search(r"~(\d+)$", pmk)
     if m_occ is not None:
         base_occ = pmk[: m_occ.start()]
         if _msg_key_h8(base_occ) in t.sib_h8s:
-            return True
-        return any(_msg_key_h8(f"{base_occ}~{k}") in t.sib_h8s for k in range(2, 6) if f"{base_occ}~{k}" != pmk)
-    return any(_msg_key_h8(f"{pmk}~{k}") in t.sib_h8s for k in range(2, 6))
+            return base_occ
+        for k in range(2, 6):
+            cand = f"{base_occ}~{k}"
+            if cand != pmk and _msg_key_h8(cand) in t.sib_h8s:
+                return cand
+        return ""
+    for k in range(2, 6):
+        cand = f"{pmk}~{k}"
+        if _msg_key_h8(cand) in t.sib_h8s:
+            return cand
+    return ""
+
+
+def _has_exact_same_ts_twin(t: TurnTombstone) -> bool:
+    """True iff `t.sib_h8s` records an exact-content twin at `t`'s own collided timestamp (`~2`..`~n` or base of `~<n>`)."""
+    return bool(_exact_same_ts_twin_key(t))
 
 
 def _is_protected_sibling(
@@ -2358,7 +2392,6 @@ def reconcile_turn_tombstones(
             ) or (
                 has_real_sib
                 and (not is_prot_sib)
-                and (t.tomb_key not in satisfied_tkeys)
                 and _at_primary_ts(t, role, ts_i)
                 and (not is_orig_exact_twin)
             )
@@ -2468,14 +2501,23 @@ def reconcile_turn_tombstones(
         )
         if not t_hashes and not h12_want:
             continue
+        primary_h8_excl = (
+            _msg_key_h8(t.primary_spec[0])
+            if (t.primary_spec is not None and _has_exact_same_ts_twin(t))
+            else ""
+        )
         for idx, (mk, role, content) in enumerate(messages):
             if idx in suppressed_indices:
+                continue
+            if twin_slot_protected.get(t.tomb_key) == idx:
                 continue
             hit_sib = bool(t_hashes and _text_matches_turn_hashes(content, hmac_key, t_hashes))
             if not hit_sib and h12_want and content and not truth.is_trivial_scalar_value(content):
                 hit_sib = any(_turn_content_h12(r_try, content) == h12_want for r_try in (role, "user", "assistant"))
             if hit_sib:
                 for sh8 in _sibling_h8_keys(mk):
+                    if primary_h8_excl and sh8 == primary_h8_excl:
+                        continue
                     if sh8 not in t.sib_h8s:
                         upd = discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))
                         upd[1].add(sh8)
@@ -2813,6 +2855,7 @@ def _purge_excluded_sessions_in_archive(
         con.execute("BEGIN IMMEDIATE")
     for sid in violating:
         con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
+        con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (sid,))
         con.execute("DELETE FROM messages WHERE session_fk = ?", (sid,))
         con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
     mark_pending_physical_scrub_in_tx(con, f"purged {len(violating)} excluded session(s)")
@@ -2922,11 +2965,46 @@ def _filter_incoming_messages_against_tombstones(
                 recovered_updates.setdefault(t.tomb_key, (set(), set(), set()))[2].update(rec_hs)
         eff_tombstones.append(t)
 
-    tuples = [(m.message_key, m.role, m.content) for m in msgs]
+    msgs = list(msgs)
     exp_ts_in = [
         _normalize_epoch_seconds(float(m.timestamp or 0.0)) if m.has_explicit_timestamp else 0.0
         for m in msgs
     ]
+    # Preserve the surviving exact twin's canonical `~2` key when `#1` is edited in place (`[X., X]`):
+    # without this, `#2` inherits `#1`'s unsuffixed key during dedupe, hiding `#2` on reads or polluting `sib_h8s`.
+    for t in eff_tombstones:
+        if t.title_only or not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1]):
+            continue
+        twin_mk = _exact_same_ts_twin_key(t)
+        if not twin_mk:
+            continue
+        exact_at_t1: list[int] = []
+        edited_at_t1: list[int] = []
+        for i_chk, m_chk in enumerate(msgs):
+            if not _at_primary_ts(t, m_chk.role, exp_ts_in[i_chk]):
+                continue
+            if not _same_ts_key_family(t, m_chk.message_key, allow_same_key=True):
+                continue
+            if _turn_content_h12(m_chk.role, m_chk.content) == t.primary_spec[1]:
+                exact_at_t1.append(i_chk)
+            elif (
+                not _is_protected_sibling(m_chk.message_key, m_chk.role, exp_ts_in[i_chk], t, exact_content_phase=False)
+                and _text_matches_trim_hashes(m_chk.content, live_hmac_key, t.trim_hashes)
+            ):
+                edited_at_t1.append(i_chk)
+        if len(exact_at_t1) == 1 and len(edited_at_t1) >= 1:
+            e_idx = exact_at_t1[0]
+            em = msgs[e_idx]
+            if em.message_key == t.primary_spec[0]:
+                msgs[e_idx] = RawMessage(
+                    message_key=twin_mk,
+                    role=em.role,
+                    content=em.content,
+                    timestamp=em.timestamp,
+                    has_explicit_timestamp=em.has_explicit_timestamp,
+                )
+
+    tuples = [(m.message_key, m.role, m.content) for m in msgs]
     sup_idx, discovered_updates, sup_by_tk, sat_tkeys = reconcile_turn_tombstones(
         tuples, eff_tombstones, live_hmac_key, explicit_timestamps=exp_ts_in
     )
@@ -3028,6 +3106,7 @@ def _filter_incoming_messages_against_tombstones(
                 for rm_orig_idx, rm in remaining_with_orig_idx:
                     occ_reassigned = (
                         ms.message_key != tk
+                        and not (t_obj is not None and _has_exact_same_ts_twin(t_obj) and rm.message_key == tk)
                         and (
                             rm.message_key == tk
                             or (slot_k and rm.message_key == slot_k)
@@ -3559,6 +3638,7 @@ def sync_sessions(
                 )
                 con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (fsid, now))
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (fsid,))
+                con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (fsid,))
                 con.execute("DELETE FROM messages WHERE session_fk = ?", (fsid,))
                 con.execute("DELETE FROM sessions WHERE id = ?", (fsid,))
                 if had_rows:
@@ -3642,6 +3722,7 @@ def sync_sessions(
                 if full_id in known_by_id:
                     con.execute("BEGIN IMMEDIATE")
                     con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
+                    con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (full_id,))
                     con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
                     con.execute("DELETE FROM sessions WHERE id = ?", (full_id,))
                     purged_excluded += 1
@@ -3730,6 +3811,7 @@ def sync_sessions(
             con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
             con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
             if not stable_indexed and had_guards:
+                con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (full_id,))
                 con.execute("DELETE FROM sessions WHERE id = ?", (full_id,))
                 con.commit()
                 continue
@@ -3810,6 +3892,8 @@ def sync_sessions(
         )
         if ledger_sync_ok and unsynced_ts:
             _mark_reconciled_tombstones_synced(instance_dir, unsynced_ts)
+    if purged_any or purged_excluded or purged_during_loop:
+        _remove_vault_adapter_if_present(instance_dir)
     if purged_any or purged_excluded or purged_during_loop or indexed_sessions:
         _invalidate_session_semantic_cache(instance_dir)
 
@@ -4146,6 +4230,7 @@ def import_sessions_jsonl(
                 )
                 con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (fsid, now))
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (fsid,))
+                con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (fsid,))
                 con.execute("DELETE FROM messages WHERE session_fk = ?", (fsid,))
                 con.execute("DELETE FROM sessions WHERE id = ?", (fsid,))
                 if had_rows:
@@ -4210,6 +4295,7 @@ def import_sessions_jsonl(
                 if full_id in existing:
                     con.execute("BEGIN IMMEDIATE")
                     con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
+                    con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (full_id,))
                     con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
                     con.execute("DELETE FROM sessions WHERE id = ?", (full_id,))
                     purged_excluded += 1
@@ -4317,6 +4403,7 @@ def import_sessions_jsonl(
             if had_imp_guards:
                 if not kept_msgs:
                     con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
+                    con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (full_id,))
                     con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
                     con.execute("DELETE FROM sessions WHERE id = ?", (full_id,))
                     con.commit()
@@ -4411,6 +4498,8 @@ def import_sessions_jsonl(
         )
         if ledger_sync_ok and unsynced_ts:
             _mark_reconciled_tombstones_synced(instance_dir, unsynced_ts)
+    if purged_any or purged_excluded or purged_during_loop:
+        _remove_vault_adapter_if_present(instance_dir)
     if purged_any or purged_excluded or purged_during_loop or sessions_imported:
         _invalidate_session_semantic_cache(instance_dir)
 
@@ -4505,6 +4594,17 @@ def _resolve_session_semantic_hook(instance_dir: str | Path, semantic_hook):
 
     hook = load_semantic_hook(cfg.semantic)
     return hook if (hook is not None and hook.has_embedder()) else None
+
+
+def _remove_vault_adapter_if_present(instance_dir: str | Path) -> None:
+    """Remove `<vault>/potion_adapter.npy` safely (never following symlinks) after session purges."""
+    root = Path(instance_dir).expanduser().resolve()
+    ap = root / "potion_adapter.npy"
+    try:
+        if not ap.is_symlink() and ap.is_file():
+            ap.unlink()
+    except OSError:
+        pass
 
 
 def _invalidate_session_semantic_cache(instance_dir: str | Path) -> None:
@@ -5061,8 +5161,16 @@ def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int 
     }
 
 
-def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float = 5.0) -> dict:
-    """Remove a session, tombstone it, and physically rebuild FTS5 + VACUUM + checkpoint, reporting honestly if a reader blocks compaction."""
+def forget_session(
+    instance_dir: str | Path,
+    session_id: str,
+    *,
+    extra_canaries: list[str] | tuple[str, ...] = (),
+    hmac_key: bytes | None = None,
+    target_hmacs: dict[int, set[str]] | None = None,
+    timeout: float = 5.0,
+) -> dict:
+    """Remove a session, tombstone it, scrub matching session_feedback rows, and physically rebuild FTS5 + VACUUM + checkpoint."""
     sid = session_id.split("#", 1)[0].strip()
     scrubbed_texts: list[str] = []
     con = _connect_rw(instance_dir, timeout=timeout)
@@ -5074,8 +5182,24 @@ def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float 
         for mr_f in con.execute("SELECT content FROM messages WHERE session_fk = ? ORDER BY seq", (sid,)).fetchall():
             if mr_f["content"]:
                 scrubbed_texts.append(str(mr_f["content"]))
+        fb_canaries = [t for t in (*scrubbed_texts, *extra_canaries) if t and not truth.is_trivial_scalar_value(t)]
+        fb_matchers = _compile_canary_matchers(fb_canaries)
+        fb_tok_seqs = _compile_canary_phrase_tokens(fb_canaries)
+        has_fb_hmacs = bool(hmac_key is not None and target_hmacs)
+
         con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
         con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (sid,))
+        if fb_matchers or fb_tok_seqs or has_fb_hmacs:
+            for fb_row in con.execute("SELECT id, query_text FROM session_feedback").fetchall():
+                fb_q = str(fb_row["query_text"] or "")
+                if not fb_q:
+                    continue
+                if (
+                    (fb_matchers and any(rx.search(fb_q) for rx in fb_matchers))
+                    or (fb_tok_seqs and _text_matches_canary_tokens(fb_q, fb_tok_seqs))
+                    or (has_fb_hmacs and _text_hits_erased_phrase(fb_q, hmac_key, target_hmacs or {}))
+                ):
+                    con.execute("DELETE FROM session_feedback WHERE id = ?", (int(fb_row["id"]),))
         cur_m = con.execute("DELETE FROM messages WHERE session_fk = ?", (sid,))
         turns_removed = max(0, int(cur_m.rowcount or 0))
         cur_s = con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
@@ -5087,6 +5211,7 @@ def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float 
         physical_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
     finally:
         con.close()
+    _remove_vault_adapter_if_present(instance_dir)
     _invalidate_session_semantic_cache(instance_dir)
     return {
         "status": "forgotten",
@@ -6139,7 +6264,7 @@ def scrub_sessions_for_forget(
                 if l_seqs and l_sid not in present_sids:
                     legacy_positional_unverified = True
 
-        # Purge any session_feedback pairs referencing scrubbed sessions OR mentioning erased canaries/HMACs
+        # Purge any session_feedback pairs referencing scrubbed sessions OR mentioning erased canaries/HMACs/scrubbed turns
         # so erased phrasing never survives in SQLite or leaks into future per-user potion adapter training.
         feedback_scrubbed = False
         if mode == "all":
@@ -6147,6 +6272,9 @@ def scrub_sessions_for_forget(
             if int(cur_fb.rowcount or 0) > 0:
                 feedback_scrubbed = True
         else:
+            fb_scrub_cands = [t for t in scrubbed_texts if t and not truth.is_trivial_scalar_value(t)]
+            fb_scrub_matchers = _compile_canary_matchers(fb_scrub_cands)
+            fb_scrub_tok_seqs = _compile_canary_phrase_tokens(fb_scrub_cands)
             for fb_row in con.execute("SELECT id, session_fk, query_text FROM session_feedback").fetchall():
                 fb_id = int(fb_row["id"])
                 fb_sid = str(fb_row["session_fk"] or "")
@@ -6156,6 +6284,8 @@ def scrub_sessions_for_forget(
                     if (
                         (matchers and any(rx.search(fb_q) for rx in matchers))
                         or (canary_tok_seqs and _text_matches_canary_tokens(fb_q, canary_tok_seqs))
+                        or (fb_scrub_matchers and any(rx.search(fb_q) for rx in fb_scrub_matchers))
+                        or (fb_scrub_tok_seqs and _text_matches_canary_tokens(fb_q, fb_scrub_tok_seqs))
                         or (has_target_hmacs and _text_hits_erased_phrase(fb_q, eff_hmac_key, target_hmacs or {}))
                     ):
                         hit_fb = True

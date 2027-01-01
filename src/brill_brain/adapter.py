@@ -6,15 +6,19 @@ Design invariants:
 - Frozen base model: `potion-base-8M` weights are never modified. Only a tiny vault-local
   `dim x dim` float32 query matrix (`potion_adapter.npy`, 262,272 bytes for dim=256) is fitted
   with InfoNCE + identity L2 regularisation (`l2 * (W - I)`).
-- Vault-isolated and erasure-safe: `<vault>/potion_adapter.npy` lives strictly inside one vault
-  (never shared across personal/work vaults), is trained solely from live non-suppressed sessions
-  and live feedback pairs, and is physically deleted whenever `forget()` runs so erased memories
-  cannot survive in learned weights.
+- Vault-isolated, workspace-bounded, and race-safe on erasure:
+  * Strictly respects configured `include_cwd_prefixes` / `exclude_cwd_prefixes` workspace
+    boundaries (excluded sessions never enter feedback or training).
+  * Serialises feedback inserts and adapter publication against concurrent `forget()` calls
+    via `brain.sqlite3` + `sessions.sqlite3` `BEGIN IMMEDIATE` epoch verification, aborting
+    cleanly if any erasure or workspace change occurred mid-run.
+  * Physically deleted whenever `forget()` or excluded-workspace purge runs.
 """
 from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -32,11 +36,20 @@ from brill_brain.sessions.store import (
     _connect_ro,
     _connect_rw,
     _ledger_session_guards,
+    _load_session_guard_config,
     _merge_session_hmacs,
+    _session_row_workspace_allowed,
+    _sessions_table_cols,
     _text_hits_erased_phrase,
     reconcile_turn_tombstones,
 )
-from brill_brain.store import StoreError, reject_vault_symlinks, utc_now
+from brill_brain.store import (
+    StoreError,
+    connect_rw as connect_ledger_rw,
+    db_path as ledger_db_path,
+    reject_vault_symlinks,
+    utc_now,
+)
 
 ADAPTER_FILENAME = "potion_adapter.npy"
 MAX_FEEDBACK_QUERY_CHARS = 2000
@@ -60,8 +73,132 @@ def remove_vault_potion_adapter(instance_dir: str | Path) -> bool:
     return removed
 
 
+def _vault_erase_epoch(
+    root: Path,
+    lcon: sqlite3.Connection | None,
+    scon: sqlite3.Connection | None,
+) -> tuple[Any, ...]:
+    """Read an atomic fingerprint of erasure, tombstone, and workspace-boundary state."""
+    cfg = load_config(root)
+    ws_sig = (
+        str(getattr(cfg, "scope", "shared") or "shared"),
+        tuple(cfg.sessions.include_cwd_prefixes or ()),
+        tuple(cfg.sessions.exclude_cwd_prefixes or ()),
+    )
+    max_seq = 0
+    red_cnt = 0
+    ct_cnt = 0
+    ept_cnt = 0
+    pend_cnt = 0
+    if lcon is not None:
+        max_seq = int(lcon.execute("SELECT COALESCE(MAX(seq), 0) FROM write_log").fetchone()[0])
+        red_cnt = int(lcon.execute("SELECT COUNT(*) FROM redactions").fetchone()[0])
+        ct_cnt = int(lcon.execute("SELECT COUNT(*) FROM content_tombstones").fetchone()[0])
+        try:
+            ept_cnt = int(lcon.execute("SELECT COUNT(*) FROM erased_phrase_tombstones").fetchone()[0])
+        except sqlite3.OperationalError:
+            ept_cnt = 0
+        try:
+            row = lcon.execute(
+                "SELECT value FROM maintenance_state WHERE key = 'pending_session_scrubs'"
+            ).fetchone()
+            if row is not None and str(row[0] or "").strip() not in ("", "[]"):
+                pend_cnt = len(json.loads(str(row[0])))
+        except (sqlite3.OperationalError, ValueError):
+            pend_cnt = 0
+    fgt_s_cnt = 0
+    sess_cnt = 0
+    msg_cnt = 0
+    msg_max_id = 0
+    fb_cnt = 0
+    fb_max_id = 0
+    if scon is not None:
+        fgt_s_cnt = int(scon.execute("SELECT COUNT(*) FROM forgotten_sessions").fetchone()[0])
+        sess_cnt = int(scon.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
+        msg_cnt = int(scon.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+        msg_max_id = int(scon.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0])
+        has_fb = scon.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_feedback'"
+        ).fetchone()
+        if has_fb is not None:
+            fb_cnt = int(scon.execute("SELECT COUNT(*) FROM session_feedback").fetchone()[0])
+            fb_max_id = int(scon.execute("SELECT COALESCE(MAX(id), 0) FROM session_feedback").fetchone()[0])
+    return (ws_sig, max_seq, red_cnt, ct_cnt, ept_cnt, pend_cnt, fgt_s_cnt, sess_cnt, msg_cnt, msg_max_id, fb_cnt, fb_max_id)
+
+
+def _live_session_texts_from_con(
+    root: Path,
+    scon: sqlite3.Connection,
+    *,
+    fgt_sessions: set[str],
+    turn_tombs_by_sid: dict[str, list[Any]],
+    hmac_key: bytes | None,
+    hmacs_global: dict[int, set[str]],
+    hmacs_by_session: dict[str, dict[int, set[str]]],
+) -> dict[str, str]:
+    """Load strictly live, workspace-allowed, non-suppressed session text using an open connection."""
+    _is_shared, include_prefixes, exclude_prefixes = _load_session_guard_config(root)
+
+    scols = _sessions_table_cols(scon)
+    has_wver = "workspace_version" in scols
+    has_aver = "adapter_version" in scols
+    has_cwds = "cwds_json" in scols
+    w_expr = "workspace_version" if has_wver else "0 AS workspace_version"
+    a_expr = "adapter_version" if has_aver else "1 AS adapter_version"
+    c_expr = "cwds_json" if has_cwds else "'[]' AS cwds_json"
+
+    sess_rows = scon.execute(
+        f"SELECT id, harness, cwd, {c_expr}, {a_expr}, {w_expr}, source_path FROM sessions"
+    ).fetchall()
+    fgt_local = {str(r[0]) for r in scon.execute("SELECT id FROM forgotten_sessions").fetchall()}
+    suppressed_sids = fgt_sessions | fgt_local
+    live: dict[str, str] = {}
+    for sr in sess_rows:
+        sid = str(sr["id"])
+        if sid in suppressed_sids:
+            continue
+        if not _session_row_workspace_allowed(
+            sr,
+            include_prefixes=include_prefixes,
+            exclude_prefixes=exclude_prefixes,
+            has_wver_col=has_wver,
+            has_aver_col=has_aver,
+            has_cwds_col=has_cwds,
+        ):
+            continue
+        mrows = scon.execute(
+            "SELECT seq, msg_key, role, content, timestamp FROM messages WHERE session_fk = ? ORDER BY seq ASC",
+            (sid,),
+        ).fetchall()
+        if not mrows:
+            continue
+        tombs = turn_tombs_by_sid.get(sid) or []
+        sup_idx: set[int] = set()
+        if tombs:
+            tups = [(str(r["msg_key"] or ""), str(r["role"] or ""), str(r["content"] or "")) for r in mrows]
+            tss = [float(r["timestamp"] or 0.0) for r in mrows]
+            sup_idx, _upd, _by_tk, _sat = reconcile_turn_tombstones(
+                tups,
+                tombs,
+                hmac_key,
+                legacy_archive=(int(sr["adapter_version"] or 1) < 7),
+                explicit_timestamps=tss,
+            )
+        sess_hm = _merge_session_hmacs(sid, hmacs_global, hmacs_by_session)
+        parts: list[str] = []
+        for idx, r in enumerate(mrows):
+            if idx in sup_idx:
+                continue
+            txt = str(r["content"] or "").strip()
+            if not txt or _text_hits_erased_phrase(txt, hmac_key, sess_hm):
+                continue
+            parts.append(txt)
+        if parts:
+            live[sid] = "\n".join(parts)
+    return live
+
+
 def _live_session_texts(instance_dir: str | Path) -> dict[str, str]:
-    """Load strictly live, non-suppressed session text per session_id using the exact erasure guards."""
     root = Path(instance_dir).expanduser().resolve()
     fgt_sessions, turn_tombs_by_sid, hmac_key, hmacs_global, hmacs_by_session, _pending = (
         _ledger_session_guards(root)
@@ -69,47 +206,18 @@ def _live_session_texts(instance_dir: str | Path) -> dict[str, str]:
     con = _connect_ro(root)
     if con is None:
         return {}
-    live: dict[str, str] = {}
     try:
-        sess_rows = con.execute("SELECT id, adapter_version FROM sessions").fetchall()
-        fgt_local = {str(r[0]) for r in con.execute("SELECT id FROM forgotten_sessions").fetchall()}
-        suppressed_sids = fgt_sessions | fgt_local
-        for sr in sess_rows:
-            sid = str(sr["id"])
-            if sid in suppressed_sids:
-                continue
-            mrows = con.execute(
-                "SELECT seq, msg_key, role, content, timestamp FROM messages WHERE session_fk = ? ORDER BY seq ASC",
-                (sid,),
-            ).fetchall()
-            if not mrows:
-                continue
-            tombs = turn_tombs_by_sid.get(sid) or []
-            sup_idx: set[int] = set()
-            if tombs:
-                tups = [(str(r["msg_key"] or ""), str(r["role"] or ""), str(r["content"] or "")) for r in mrows]
-                tss = [float(r["timestamp"] or 0.0) for r in mrows]
-                sup_idx, _upd, _by_tk, _sat = reconcile_turn_tombstones(
-                    tups,
-                    tombs,
-                    hmac_key,
-                    legacy_archive=(int(sr["adapter_version"] or 1) < 7),
-                    explicit_timestamps=tss,
-                )
-            sess_hm = _merge_session_hmacs(sid, hmacs_global, hmacs_by_session)
-            parts: list[str] = []
-            for idx, r in enumerate(mrows):
-                if idx in sup_idx:
-                    continue
-                txt = str(r["content"] or "").strip()
-                if not txt or _text_hits_erased_phrase(txt, hmac_key, sess_hm):
-                    continue
-                parts.append(txt)
-            if parts:
-                live[sid] = "\n".join(parts)
+        return _live_session_texts_from_con(
+            root,
+            con,
+            fgt_sessions=fgt_sessions,
+            turn_tombs_by_sid=turn_tombs_by_sid,
+            hmac_key=hmac_key,
+            hmacs_global=hmacs_global,
+            hmacs_by_session=hmacs_by_session,
+        )
     finally:
         con.close()
-    return live
 
 
 def record_session_feedback(
@@ -117,7 +225,7 @@ def record_session_feedback(
     query: str,
     session_id: str,
 ) -> dict[str, Any]:
-    """Record one live `(query, session_id)` feedback pair for per-user `potion` adaptation."""
+    """Record one live `(query, session_id)` feedback pair atomically under ledger + session write locks."""
     root = Path(instance_dir).expanduser().resolve()
     clean_q = " ".join(str(query or "").split()).strip()
     clean_sid = str(session_id or "").strip()
@@ -130,28 +238,44 @@ def record_session_feedback(
     if not clean_sid:
         raise ValueError("feedback session_id must not be empty")
 
-    fgt_sessions, _tombs, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(root)
-    if pending_scrubs:
-        raise StoreError("cannot record session feedback while pending session erasure scrubs remain")
-    if clean_sid in fgt_sessions:
-        raise ValueError(f"session {clean_sid!r} is forgotten")
-    sess_hm = _merge_session_hmacs(clean_sid, hmacs_global, hmacs_by_session)
-    if _text_hits_erased_phrase(clean_q, hmac_key, sess_hm):
-        raise ValueError("feedback query matches an erased phrase tombstone")
-
-    live_sessions = _live_session_texts(root)
-    if clean_sid not in live_sessions:
-        raise ValueError(f"live session {clean_sid!r} not found in archive")
-
-    now = utc_now()
-    con = _connect_rw(root)
+    # Canonical lock order (brain.sqlite3 -> sessions.sqlite3) prevents concurrent forget() races and deadlocks.
+    lcon = connect_ledger_rw(root) if ledger_db_path(root).is_file() else None
+    scon = _connect_rw(root)
     try:
-        existing = con.execute(
+        if lcon is not None:
+            lcon.execute("BEGIN IMMEDIATE")
+        scon.execute("BEGIN IMMEDIATE")
+        fgt_sessions, turn_tombs_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = (
+            _ledger_session_guards(root, sessions_con=scon)
+        )
+        if pending_scrubs:
+            raise StoreError("cannot record session feedback while pending session erasure scrubs remain")
+        if clean_sid in fgt_sessions:
+            raise ValueError(f"session {clean_sid!r} is forgotten")
+        sess_hm = _merge_session_hmacs(clean_sid, hmacs_global, hmacs_by_session)
+        if _text_hits_erased_phrase(clean_q, hmac_key, sess_hm):
+            raise ValueError("feedback query matches an erased phrase tombstone")
+
+        live_sessions = _live_session_texts_from_con(
+            root,
+            scon,
+            fgt_sessions=fgt_sessions,
+            turn_tombs_by_sid=turn_tombs_by_sid,
+            hmac_key=hmac_key,
+            hmacs_global=hmacs_global,
+            hmacs_by_session=hmacs_by_session,
+        )
+        if clean_sid not in live_sessions:
+            raise ValueError(f"live session {clean_sid!r} not found in archive or excluded by workspace rules")
+
+        now = utc_now()
+        existing = scon.execute(
             "SELECT id FROM session_feedback WHERE query_text = ? AND session_fk = ? LIMIT 1",
             (clean_q, clean_sid),
         ).fetchone()
         if existing is not None:
-            total = int(con.execute("SELECT count(*) FROM session_feedback").fetchone()[0])
+            total = int(scon.execute("SELECT count(*) FROM session_feedback").fetchone()[0])
+            scon.rollback()
             return {
                 "recorded": False,
                 "duplicate": True,
@@ -159,12 +283,12 @@ def record_session_feedback(
                 "session_id": clean_sid,
                 "total_pairs": total,
             }
-        cur = con.execute(
+        cur = scon.execute(
             "INSERT INTO session_feedback(query_text, session_fk, created_at) VALUES (?, ?, ?)",
             (clean_q, clean_sid, now),
         )
-        con.commit()
-        total = int(con.execute("SELECT count(*) FROM session_feedback").fetchone()[0])
+        scon.commit()
+        total = int(scon.execute("SELECT count(*) FROM session_feedback").fetchone()[0])
         return {
             "recorded": True,
             "duplicate": False,
@@ -173,7 +297,19 @@ def record_session_feedback(
             "total_pairs": total,
         }
     finally:
-        con.close()
+        try:
+            if scon.in_transaction:
+                scon.rollback()
+        except Exception:
+            pass
+        scon.close()
+        if lcon is not None:
+            try:
+                if lcon.in_transaction:
+                    lcon.rollback()
+            except Exception:
+                pass
+            lcon.close()
 
 
 def _load_pairs_file(pairs_file: str | Path) -> list[tuple[str, str]]:
@@ -210,7 +346,7 @@ def train_vault_potion_adapter(
     temperature: float = 0.10,
     seed: int = 2027,
 ) -> dict[str, Any]:
-    """Train `<vault>/potion_adapter.npy` (`W = I + delta_W`) from live non-forgotten session pairs."""
+    """Train `<vault>/potion_adapter.npy` (`W = I + delta_W`) from live, workspace-allowed pairs with atomic erasure-epoch validation."""
     try:
         import numpy as np
         from safetensors import safe_open
@@ -230,32 +366,59 @@ def train_vault_potion_adapter(
     eff_model = str(model_spec or cfg.semantic.embedder_model or "minishlab/potion-base-8M").strip()
     model_dir = _resolve_local_model_dir(eff_model)
 
-    live_sessions = _live_session_texts(root)
+    external_pairs: list[tuple[str, str]] = []
+    if pairs_file is not None:
+        external_pairs.extend(_load_pairs_file(pairs_file))
+    if pairs:
+        external_pairs.extend(pairs)
+
+    # Phase 1: Snapshot live non-erased, workspace-allowed sessions + feedback + erasure epoch under locks.
+    lcon = connect_ledger_rw(root) if ledger_db_path(root).is_file() else None
+    scon = _connect_ro(root)
+    if scon is None:
+        if lcon is not None:
+            lcon.close()
+        raise ValueError("need at least 2 live archived sessions to adapt (found 0)")
+    try:
+        if lcon is not None:
+            lcon.execute("BEGIN IMMEDIATE")
+        scon.execute("BEGIN")
+        fgt_sessions, turn_tombs_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = (
+            _ledger_session_guards(root, sessions_con=scon)
+        )
+        if pending_scrubs:
+            raise StoreError("cannot train potion adapter while pending session erasure scrubs remain")
+        epoch_before = _vault_erase_epoch(root, lcon, scon)
+        live_sessions = _live_session_texts_from_con(
+            root,
+            scon,
+            fgt_sessions=fgt_sessions,
+            turn_tombs_by_sid=turn_tombs_by_sid,
+            hmac_key=hmac_key,
+            hmacs_global=hmacs_global,
+            hmacs_by_session=hmacs_by_session,
+        )
+        raw_pairs: list[tuple[str, str]] = []
+        has_tbl = scon.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_feedback'"
+        ).fetchone()
+        if has_tbl is not None:
+            for row in scon.execute("SELECT query_text, session_fk FROM session_feedback ORDER BY id ASC").fetchall():
+                raw_pairs.append((str(row[0] or ""), str(row[1] or "")))
+    finally:
+        scon.close()
+        if lcon is not None:
+            try:
+                if lcon.in_transaction:
+                    lcon.rollback()
+            except Exception:
+                pass
+            lcon.close()
+
     if len(live_sessions) < 2:
         raise ValueError(f"need at least 2 live archived sessions to adapt (found {len(live_sessions)})")
 
-    _fgt_sessions, _tombs, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(root)
-    if pending_scrubs:
-        raise StoreError("cannot train potion adapter while pending session erasure scrubs remain")
-
-    raw_pairs: list[tuple[str, str]] = []
-    con = _connect_ro(root)
-    if con is not None:
-        try:
-            has_tbl = con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_feedback'"
-            ).fetchone()
-            if has_tbl is not None:
-                for row in con.execute("SELECT query_text, session_fk FROM session_feedback ORDER BY id ASC").fetchall():
-                    raw_pairs.append((str(row[0] or ""), str(row[1] or "")))
-        finally:
-            con.close()
-
-    if pairs_file is not None:
-        raw_pairs.extend(_load_pairs_file(pairs_file))
-    if pairs:
-        raw_pairs.extend(pairs)
-
+    raw_pairs.extend(external_pairs)
     seen_pairs: set[tuple[str, str]] = set()
     clean_pairs: list[tuple[str, str]] = []
     skipped_pairs = 0
@@ -280,6 +443,7 @@ def train_vault_potion_adapter(
             f"need at least 2 valid live feedback pairs to adapt (found {len(clean_pairs)}; record pairs with `brill-brain sessions feedback` or pass --pairs-file)"
         )
 
+    # Phase 2: Pure-NumPy CPU training outside locks (~60 ms).
     tok = _load_hf_tokenizer(model_dir / "tokenizer.json")
     with safe_open(str(model_dir / "model.safetensors"), framework="numpy") as fh:
         emb = fh.get_tensor("embeddings").astype(np.float32)
@@ -341,16 +505,47 @@ def train_vault_potion_adapter(
     W = W.astype(np.float32)
     train_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".potion-adapter-", suffix=".npy", dir=str(root))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+    # Phase 3: Re-verify erasure epoch + pending scrubs + symlink check under exclusive ledger + session locks
+    # BEFORE writing or publishing `potion_adapter.npy`. Any concurrent forget/exclusion aborts cleanly with zero stale bytes.
+    tmp_path: Path | None = None
+    lcon_c = connect_ledger_rw(root) if ledger_db_path(root).is_file() else None
+    scon_c = _connect_rw(root)
     try:
+        if lcon_c is not None:
+            lcon_c.execute("BEGIN IMMEDIATE")
+        scon_c.execute("BEGIN IMMEDIATE")
+        _f2, _t2, _hk2, _hg2, _hs2, pending_after = _ledger_session_guards(root, sessions_con=scon_c)
+        if pending_after:
+            raise StoreError("cannot publish potion adapter while pending session erasure scrubs remain")
+        epoch_after = _vault_erase_epoch(root, lcon_c, scon_c)
+        if epoch_after != epoch_before:
+            raise StoreError(
+                "vault erasure, session, or workspace state changed during adapter training; retry adapt"
+            )
+        reject_vault_symlinks(root, ADAPTER_FILENAME)
+        fd, tmp_name = tempfile.mkstemp(prefix=".potion-adapter-", suffix=".npy", dir=str(root))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
         with tmp_path.open("wb") as fh:
             np.save(fh, W, allow_pickle=False)
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, out_path)
+        adapter_bytes = out_path.stat().st_size
     finally:
-        if tmp_path.exists():
+        try:
+            if scon_c.in_transaction:
+                scon_c.rollback()
+        except Exception:
+            pass
+        scon_c.close()
+        if lcon_c is not None:
+            try:
+                if lcon_c.in_transaction:
+                    lcon_c.rollback()
+            except Exception:
+                pass
+            lcon_c.close()
+        if tmp_path is not None and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
@@ -360,7 +555,7 @@ def train_vault_potion_adapter(
     return {
         "adapted": True,
         "adapter_path": str(out_path),
-        "adapter_bytes": out_path.stat().st_size,
+        "adapter_bytes": adapter_bytes,
         "dim": dim,
         "sessions_indexed": len(all_sids),
         "pairs_used": len(train_vecs),

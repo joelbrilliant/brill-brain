@@ -252,17 +252,28 @@ def _enforce_remember_slot_cutoff(
 
 
 def _remove_vault_adapter_checked(instance_dir: str | Path) -> bool:
-    """Physically unlink `<vault>/potion_adapter.npy` on forget so erased memories never linger in weights."""
+    """Physically unlink `<vault>/potion_adapter.npy` under ledger write-lock serialisation."""
     root = Path(instance_dir).expanduser().resolve()
     ap = root / "potion_adapter.npy"
+    lcon = None
     try:
+        if db_path(root).is_file():
+            lcon = connect_rw(root)
+            lcon.execute("BEGIN IMMEDIATE")
         if ap.is_symlink():
             return False
         if ap.is_file():
             ap.unlink()
         return True
-    except OSError:
+    except (OSError, sqlite3.Error, StoreError):
         return False
+    finally:
+        if lcon is not None:
+            try:
+                lcon.rollback()
+            except Exception:
+                pass
+            lcon.close()
 
 
 def _invalidate_all_vault_caches(instance_dir: str | Path) -> bool:
@@ -1341,7 +1352,13 @@ def _finalize_forget_everywhere(
                         pe_canaries_live: list[str] = []
                         if pe_tsid:
                             pe_canaries_live = collect_session_canaries(root, pe_tsid)
-                            f_res_p = forget_session(root, pe_tsid)
+                            f_res_p = forget_session(
+                                root,
+                                pe_tsid,
+                                extra_canaries=_filter_erasure_canaries(pe_canaries_live),
+                                hmac_key=vault_hmac_key,
+                                target_hmacs=pe_hmacs if pe_hmacs else None,
+                            )
                             sessions_scrub_ok = bool(sessions_scrub_ok and f_res_p.get("physical_scrub_complete", False))
                             if f_res_p.get("sessions_scrubbed"):
                                 scrubbed_sids_set.add(pe_tsid)
@@ -1435,7 +1452,14 @@ def _finalize_forget_everywhere(
                     if legacy_unknown_whole:
                         has_unverifiable_trivial = True
                     if pe_tsid:
-                        f_res_l = forget_session(root, pe_tsid)
+                        pe_canaries_l = collect_session_canaries(root, pe_tsid)
+                        f_res_l = forget_session(
+                            root,
+                            pe_tsid,
+                            extra_canaries=_filter_erasure_canaries(pe_canaries_l),
+                            hmac_key=vault_hmac_key,
+                            target_hmacs=pe_hmacs if pe_hmacs else None,
+                        )
                         sessions_scrub_ok = bool(sessions_scrub_ok and f_res_l.get("physical_scrub_complete", False))
                         if f_res_l.get("sessions_scrubbed"):
                             scrubbed_sids_set.add(pe_tsid)
@@ -5079,7 +5103,27 @@ def forget(
                             ucon.commit()
                         finally:
                             ucon.close()
-            fres = forget_session(instance_dir, sid)
+            fb_hmac_key: bytes | None = None
+            fb_prior_hmacs: dict[int, set[str]] = {}
+            try:
+                fb_con = connect_ro(instance_dir)
+                try:
+                    fb_hmac_key = read_vault_hmac_key(fb_con)
+                    for pe in list_pending_session_scrubs(fb_con):
+                        if str(pe.get("target_session_id") or "") == sid:
+                            _merge_hmac_maps(fb_prior_hmacs, _hmac_pairs_to_map(pe.get("canary_hmacs")))
+                finally:
+                    fb_con.close()
+            except Exception:
+                fb_hmac_key = None
+                fb_prior_hmacs = {}
+            fres = forget_session(
+                instance_dir,
+                sid,
+                extra_canaries=_filter_erasure_canaries([*sess_canaries, *cascaded_canaries]),
+                hmac_key=fb_hmac_key,
+                target_hmacs=fb_prior_hmacs if fb_prior_hmacs else None,
+            )
             if fres.get("scrubbed_texts"):
                 sess_canaries = list(dict.fromkeys([*sess_canaries, *(fres.get("scrubbed_texts") or ())]))
             phys_ok = bool(fres.get("physical_scrub_complete", False))

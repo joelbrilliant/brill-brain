@@ -556,3 +556,273 @@ def test_pass39_case3_exact_twin_slot_swap_preserves_unchanged_twin(tmp_path: Pa
     assert b"SilverPine73." not in (vault / "sessions.sqlite3").read_bytes()
     q = sessions_query(vault, "SELECT content FROM messages ORDER BY seq")
     assert [r["content"] for r in q["rows"]] == [x]
+
+    # P0-2 regression: subsequent [X, X] must keep ONLY the surviving twin (1 copy, never both)!
+    _imp([_msg(x), _msg(x)])
+    sess2 = get_session(vault, "import:s1")
+    assert sess2["found"] is True
+    assert [m["content"] for m in sess2["item"]["messages"]] == [x]
+    q2 = sessions_query(vault, "SELECT content FROM messages ORDER BY seq")
+    assert [r["content"] for r in q2["rows"]] == [x]
+
+
+@pytest.mark.parametrize("use_dup_id", [True, False])
+def test_v11_pass2_multiple_same_ts_edited_copies_with_protected_sibling(tmp_path: Path, use_dup_id: bool):
+    """[X, X.] -> forget #1 -> [X!, X?, X.]: both X! and X? clear cleanly and sessions_query stays unblocked."""
+    vault = tmp_path / "personal"
+    init_instance(vault, name="personal", principal="Alex Rivera", scope="personal")
+    x = "The harbor key is CopperGull58"
+    x_dot, x_bang, x_q = x + ".", x + "!", x + "?"
+    t1 = "2027-01-01T10:00:00Z"
+
+    def _msg(content: str) -> dict:
+        m = {"role": "user", "content": content, "timestamp": t1}
+        if use_dup_id:
+            m["id"] = "dup"
+        return m
+
+    def _imp(msgs: list[dict]) -> None:
+        p = tmp_path / "s.jsonl"
+        p.write_text(json.dumps({"session_id": "s1", "started_at": t1, "messages": msgs}) + "\n", encoding="utf-8")
+        import_sessions_jsonl(vault, p)
+
+    _imp([_msg(x), _msg(x_dot)])
+    ledger.remember(
+        vault,
+        "Harbor memo",
+        key="harbor.key",
+        value="Harbor memo",
+        source_text=x,
+        source_location="import:s1#1",
+        confirmed=True,
+    )
+    ledger.forget(vault, "harbor.key", reason="user_forget")
+
+    _imp([_msg(x_bang), _msg(x_q), _msg(x_dot)])
+    q = sessions_query(vault, "SELECT content FROM messages ORDER BY seq")
+    assert q.get("blocked") is not True
+    assert [r["content"] for r in q["rows"]] == [x_dot]
+    raw = (vault / "sessions.sqlite3").read_bytes()
+    assert b"CopperGull58!" not in raw
+    assert b"CopperGull58?" not in raw
+
+
+def test_v11_pass2_auth_symlink_and_parent_dir_mode(tmp_path: Path):
+    """P1: Auth-file symlinks are rejected before .resolve(), and existing parent dir permissions stay unchanged."""
+    vault = tmp_path / "personal"
+    init_instance(vault, name="personal", principal="Alex Rivera", scope="personal")
+
+    existing_dir = tmp_path / "shared_dir"
+    existing_dir.mkdir(mode=0o755)
+    os.chmod(existing_dir, 0o755)
+
+    real_auth = existing_dir / "real-auth.json"
+    info = http_server.init_client_token(real_auth, "client-a")
+    assert stat.S_IMODE(existing_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(real_auth.stat().st_mode) == 0o600
+    before_text = real_auth.read_text(encoding="utf-8")
+
+    link_auth = existing_dir / "link-auth.json"
+    link_auth.symlink_to(real_auth)
+
+    with pytest.raises(http_server.HttpServerError, match="symlink"):
+        http_server.init_client_token(link_auth, "client-b")
+    assert real_auth.read_text(encoding="utf-8") == before_text
+
+    with pytest.raises(http_server.HttpServerError, match="symlink"):
+        http_server.create_http_server(vault, host="127.0.0.1", port=0, auth_file=link_auth)
+    assert info["sha256"] in before_text
+
+
+def test_v11_pass2_feedback_update_persistence_and_session_forget_cross_scrub(tmp_path: Path):
+    """P1: Appending turns keeps session_feedback; forgetting session A scrubs A's text from session B's feedback."""
+    vault = tmp_path / "personal"
+    init_instance(vault, name="personal", principal="Alex Rivera", scope="personal")
+    jl = tmp_path / "s.jsonl"
+    a_text = "Alpha vault passphrase SapphireWren881"
+    b_text = "Ordinary weekend gardening notes"
+    jl.write_text(
+        "\n".join([
+            json.dumps({"session_id": "sA", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "a1", "role": "user", "content": a_text}]}),
+            json.dumps({"session_id": "sB", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "b1", "role": "user", "content": b_text}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(vault, jl)
+
+    r1 = adapter.record_session_feedback(vault, "gardening weekend notes", "import:sB")
+    assert r1["recorded"] is True
+    r2 = adapter.record_session_feedback(vault, a_text, "import:sB")
+    assert r2["recorded"] is True
+
+    # Appending a new turn to sB triggers INSERT OR REPLACE on sessions; feedback MUST survive!
+    jl.write_text(
+        "\n".join([
+            json.dumps({"session_id": "sA", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "a1", "role": "user", "content": a_text}]}),
+            json.dumps({"session_id": "sB", "started_at": "2027-01-01T10:05:00Z", "messages": [
+                {"id": "b1", "role": "user", "content": b_text},
+                {"id": "b2", "role": "assistant", "content": "Added tomato trellis checklist."},
+            ]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(vault, jl)
+    con_check = adapter._connect_ro(vault)
+    try:
+        cnt = int(con_check.execute("SELECT count(*) FROM session_feedback WHERE session_fk = 'import:sB'").fetchone()[0])
+    finally:
+        con_check.close()
+    assert cnt == 2
+
+    # Forgetting session A must also scrub session B's feedback containing A's text -> verified_zero_bytes=True!
+    fgt = ledger.forget(vault, "import:sA", reason="user_forget")
+    assert fgt["erasure_proof"]["verified_zero_bytes"] is True
+    assert fgt["erasure_proof"]["decoded_residual_hits"] == 0
+    assert fgt["erasure_proof"]["residual_hits"] == 0
+    assert b"SapphireWren881" not in (vault / "sessions.sqlite3").read_bytes()
+    con_after = adapter._connect_ro(vault)
+    try:
+        rem = [str(r[0]) for r in con_after.execute("SELECT query_text FROM session_feedback").fetchall()]
+    finally:
+        con_after.close()
+    assert rem == ["gardening weekend notes"]
+
+    # Also test linked-mode paraphrased fact forget scrubbing session_feedback on another session!
+    jl2 = tmp_path / "s2.jsonl"
+    jl2.write_text(
+        json.dumps({
+            "session_id": "sC",
+            "started_at": "2027-01-01T10:20:00Z",
+            "messages": [{"id": "c1", "role": "user", "content": "Cabin lockbox phrase CopperLark994"}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(vault, jl2)
+    ledger.remember(
+        vault,
+        "Stored cabin lockbox phrase.",
+        key="cabin.lockbox",
+        value="Backup lockbox entry",
+        source_text="Cabin lockbox phrase CopperLark994",
+        source_location="import:sC#1",
+        confirmed=True,
+    )
+    adapter.record_session_feedback(vault, "Cabin lockbox phrase CopperLark994", "import:sB")
+    fgt_linked = ledger.forget(vault, "cabin.lockbox", purge_sessions="linked", reason="user_forget")
+    assert fgt_linked["erasure_proof"]["verified_zero_bytes"] is True
+    assert fgt_linked["erasure_proof"]["decoded_residual_hits"] == 0
+    assert b"CopperLark994" not in (vault / "sessions.sqlite3").read_bytes()
+
+
+def test_v11_pass2_adapter_race_exclusions_trailing_space_and_int32(tmp_path: Path, monkeypatch):
+    """Covers P0 erasure race during training, P1 workspace exclusion, P1 trailing-space path, and strict float32."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("safetensors")
+    pytest.importorskip("tokenizers")
+
+    vocab = [
+        "kestrel", "nats", "jetstream", "billing", "queue", "payment", "broker", "pipeline",
+        "bramble", "rainwater", "pump", "october", "council", "rates", "rental", "property",
+        "quartz", "signing", "keys", "secret", "work", "private", "project", "garden",
+    ]
+    model_dir = _make_tiny_potion_model(tmp_path / "tiny-potion", vocab, dim=16)
+
+    # 1. Trailing-space vault paths `"mem"` vs `"mem "` must NEVER collide!
+    v_plain = tmp_path / "mem"
+    v_space = tmp_path / "mem "
+    init_instance(v_plain, name="mem", principal="Alex Rivera", scope="personal")
+    init_instance(v_space, name="memspace", principal="Alex Rivera", scope="personal")
+    jl = tmp_path / "s.jsonl"
+    jl.write_text(
+        "\n".join([
+            json.dumps({"session_id": "s1", "cwd": "/Personal/home", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "kestrel billing queue nats jetstream"}]}),
+            json.dumps({"session_id": "s2", "cwd": "/Personal/home", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "m2", "role": "user", "content": "bramble rainwater pump october council rates"}]}),
+            json.dumps({"session_id": "s3", "cwd": "/Work/secret", "started_at": "2027-01-01T10:10:00Z", "messages": [{"id": "m3", "role": "user", "content": "quartz signing keys secret work project"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(v_plain, jl)
+    import_sessions_jsonl(v_space, jl)
+
+    adapter.record_session_feedback(v_plain, "payment broker pipeline", "import:s1")
+    adapter.record_session_feedback(v_plain, "rental property rainwater", "import:s2")
+    adapter.train_vault_potion_adapter(v_plain, model_spec=str(model_dir), l2=0.02, epochs=35)
+
+    emb = semantic.PotionEmbedder(str(model_dir))
+    hook = semantic.ConfiguredSemanticHook(embedder=emb)
+    items = [
+        ("import:s1#1", "kestrel billing queue nats jetstream"),
+        ("import:s2#1", "bramble rainwater pump october council rates"),
+    ]
+    sc_plain = hook.rank_candidates_scored(f"sessions:{v_plain.resolve()}", 1, "payment broker pipeline", items, 2)
+    sc_space = hook.rank_candidates_scored(f"sessions:{v_space.resolve()}", 1, "payment broker pipeline", items, 2)
+    assert sc_plain != sc_space
+
+    # 2. Strict float32 check: int32 adapter in `v_space` must be ignored (scores equal frozen base!)
+    np.save(v_space / adapter.ADAPTER_FILENAME, np.ones((16, 16), dtype=np.int32), allow_pickle=False)
+    sc_int32 = hook.rank_candidates_scored(f"sessions:{v_space.resolve()}", 2, "payment broker pipeline", items, 2)
+    assert sc_int32 == sc_space
+    (v_space / adapter.ADAPTER_FILENAME).unlink()
+
+    # 3. Excluded workspace sessions must be rejected by feedback and training, and sync must delete stale adapter!
+    toml_path = v_plain / "brain.toml"
+    toml_path.write_text(
+        toml_path.read_text(encoding="utf-8") + '\nexclude_cwd_prefixes = ["/Work"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="excluded|not found"):
+        adapter.record_session_feedback(v_plain, "secret work project", "import:s3")
+    res_ex = adapter.train_vault_potion_adapter(v_plain, model_spec=str(model_dir), l2=0.05, epochs=15)
+    assert res_ex["sessions_indexed"] == 2  # s3 excluded!
+
+    # Running sync_sessions purges excluded s3 AND unlinks pre-existing potion_adapter.npy!
+    assert (v_plain / adapter.ADAPTER_FILENAME).is_file()
+    from brill_brain.sessions.adapters import SessionRoots
+    from brill_brain.sessions.store import sync_sessions
+    empty_dir = tmp_path / "empty_roots"
+    empty_dir.mkdir()
+    sync_sessions(
+        v_plain,
+        roots=SessionRoots(
+            claude_root=empty_dir,
+            codex_root=empty_dir,
+            grok_root=empty_dir,
+            hermes_db=empty_dir / "none.db",
+            antigravity_root=empty_dir,
+        ),
+        force=True,
+    )
+    assert not (v_plain / adapter.ADAPTER_FILENAME).exists()
+
+    # 4. P0 erasure race: if forget() completes AFTER Phase 1 snapshot and BEFORE Phase 3 publish,
+    # train_vault_potion_adapter MUST abort with StoreError and NEVER write potion_adapter.npy!
+    ledger.remember(
+        v_plain,
+        "Kestrel uses NATS JetStream.",
+        key="kestrel.broker",
+        value="NATS JetStream",
+        source_text="kestrel billing queue nats jetstream",
+        source_location="import:s1#1",
+        confirmed=True,
+    )
+    # Inject forget right after Phase 2 training finishes, BEFORE Phase 3 locks & file creation!
+    orig_perf = adapter.time.perf_counter
+    perf_calls = {"n": 0}
+    raced = {"done": False}
+
+    def _perf_then_forget():
+        val = orig_perf()
+        perf_calls["n"] += 1
+        if perf_calls["n"] == 2 and not raced["done"]:
+            raced["done"] = True
+            fgt = ledger.forget(v_plain, "kestrel.broker", purge_sessions="matching", reason="user_forget")
+            assert fgt["erasure_proof"]["verified_zero_bytes"] is True
+        return val
+
+    monkeypatch.setattr(adapter.time, "perf_counter", _perf_then_forget)
+    with pytest.raises(adapter.StoreError, match="changed during adapter training"):
+        adapter.train_vault_potion_adapter(v_plain, model_spec=str(model_dir), l2=0.05, epochs=15)
+    assert raced["done"] is True
+    assert not (v_plain / adapter.ADAPTER_FILENAME).exists()
+    assert not list(v_plain.glob(".potion-adapter-*"))
+
