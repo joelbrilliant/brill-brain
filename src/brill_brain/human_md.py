@@ -41,6 +41,7 @@ from brill_brain.store import (
     StoreError,
     add_pending_session_scrub_in_tx,
     complete_pending_physical_scrub,
+    compute_canary_hmacs_in_tx,
     connect_ro,
     connect_rw,
     get_or_create_vault_hmac_key,
@@ -2305,9 +2306,10 @@ def plan_edit_apply(
             if diff:
                 diff_chunks.append(diff)
 
-        # Verify same-batch forget + slot move and existing slot deletion cut-offs at plan time too.
+        # Verify same-batch forget + slot move, same-batch settle, backdated create, and existing slot deletion cut-offs at plan time too.
         from brill_brain.ledger import _load_slot_tombstone_cutoff
 
+        plan_now_ts = parse_iso_utc(utc_now()) or 0.0
         plan_forgotten_slots: set[tuple[str, str, str]] = set()
         plan_forgotten_facts: set[tuple[str, str]] = set()
         for fitem in forgets:
@@ -2320,6 +2322,43 @@ def plan_edit_apply(
                     if fslot_p:
                         plan_forgotten_slots.add((str(flive_p["space"]), str(flive_p["project_id"]), str(fslot_p).lower()))
 
+        for item in creates:
+            st_c = item["after"]
+            if item["entity"] == "fact":
+                fk_c = str(st_c["key"])
+                in_batch_f = (st_c["space"], fk_c.lower()) in plan_forgotten_facts
+                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=True)
+                if st_c.get("valid_from"):
+                    vf_ts = parse_iso_utc(st_c["valid_from"])
+                    if vf_ts is not None:
+                        if in_batch_f and vf_ts <= plan_now_ts:
+                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: created fact {st_c['space']}:{fk_c} valid_from predates same-batch deletion")
+                        if cutoff_iso:
+                            co_ts = parse_iso_utc(cutoff_iso)
+                            if co_ts is not None and vf_ts <= co_ts:
+                                raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: created fact {st_c['space']}:{fk_c} valid_from predates deletion")
+            else:
+                subj_c = st_c.get("subject") or None
+                slot_c = subj_c if (subj_c and is_single_valued_slot(subj_c)) else None
+                if slot_c is not None and st_c.get("valid_from"):
+                    vf_ts = parse_iso_utc(st_c["valid_from"])
+                    if vf_ts is not None:
+                        in_batch_s = (
+                            (st_c["space"], st_c["project_id"], slot_c.lower()) in plan_forgotten_slots
+                            or (st_c["space"], slot_c.lower()) in plan_forgotten_facts
+                        )
+                        if in_batch_s and vf_ts <= plan_now_ts:
+                            raise EditConflictError(
+                                f"ERR_TOMBSTONED_REPLAY: created record for slot {slot_c!r} valid_from predates same-batch deletion"
+                            )
+                        _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], slot_c, is_fact=False)
+                        if cutoff_iso:
+                            co_ts = parse_iso_utc(cutoff_iso)
+                            if co_ts is not None and vf_ts <= co_ts:
+                                raise EditConflictError(
+                                    f"ERR_TOMBSTONED_REPLAY: created record for slot {slot_c!r} valid_from predates slot deletion"
+                                )
+
         for item in updates:
             st_u = item["after"]
             if item["entity"] == "fact":
@@ -2327,6 +2366,20 @@ def plan_edit_apply(
                     "SELECT status, epistemic, observed_at, created_at FROM facts WHERE space = ? AND key = ?",
                     (item["space"], item["key"]),
                 ).fetchone()
+                in_batch_uf = (item["space"], item["key"].lower()) in plan_forgotten_facts
+                is_settling_fp = bool(
+                    live_fp is not None
+                    and (str(live_fp["status"]) == "inbox" or str(live_fp["epistemic"]) != "settled")
+                    and str(st_u["status"]) != "inbox"
+                    and str(st_u["epistemic"]) == "settled"
+                )
+                if in_batch_uf:
+                    if is_settling_fp:
+                        raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: pre-forget inbox fact {item['space']}:{item['key']} cannot be settled alongside same-batch deletion")
+                    if st_u.get("valid_from"):
+                        vf_ts = parse_iso_utc(st_u["valid_from"])
+                        if vf_ts is not None and vf_ts <= plan_now_ts:
+                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates same-batch deletion")
                 _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
                 if cutoff_iso:
                     co_ts = parse_iso_utc(cutoff_iso)
@@ -2334,7 +2387,7 @@ def plan_edit_apply(
                         vf_ts = parse_iso_utc(st_u["valid_from"])
                         if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
                             raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates deletion")
-                    if live_fp is not None and (str(live_fp["status"]) == "inbox" or str(live_fp["epistemic"]) != "settled") and str(st_u["status"]) != "inbox" and str(st_u["epistemic"]) == "settled":
+                    if is_settling_fp:
                         obs_ts = parse_iso_utc(live_fp["observed_at"] or live_fp["created_at"])
                         if obs_ts is not None and co_ts is not None and obs_ts <= co_ts:
                             raise EditConflictError(
@@ -2357,14 +2410,31 @@ def plan_edit_apply(
                         or st_u["project_id"] != str(live_up["project_id"])
                         or st_u["space"] != str(live_up["space"])
                     )
-                    if moved_into_slot_p and (
+                    in_batch_slot_p = (
                         (st_u["space"], st_u["project_id"], new_slot_p.lower()) in plan_forgotten_slots
                         or (st_u["space"], new_slot_p.lower()) in plan_forgotten_facts
-                    ):
-                        raise EditConflictError(
-                            f"ERR_TOMBSTONED_REPLAY: slot {new_slot_p!r} is forgotten in this edit; "
-                            f"cannot move existing record {rid_p} into a forgotten slot"
-                        )
+                    )
+                    is_settling_up = bool(
+                        (str(live_up["status"]) == "inbox" or str(live_up["epistemic"]) != "settled")
+                        and str(st_u["status"]) != "inbox"
+                        and str(st_u["epistemic"]) == "settled"
+                    )
+                    if in_batch_slot_p:
+                        if moved_into_slot_p:
+                            raise EditConflictError(
+                                f"ERR_TOMBSTONED_REPLAY: slot {new_slot_p!r} is forgotten in this edit; "
+                                f"cannot move existing record {rid_p} into a forgotten slot"
+                            )
+                        if is_settling_up:
+                            raise EditConflictError(
+                                f"ERR_TOMBSTONED_REPLAY: pre-forget inbox record {rid_p} cannot be settled into slot {new_slot_p!r} forgotten in this edit"
+                            )
+                        if st_u.get("valid_from"):
+                            vf_ts = parse_iso_utc(st_u["valid_from"])
+                            if vf_ts is not None and vf_ts <= plan_now_ts:
+                                raise EditConflictError(
+                                    f"ERR_TOMBSTONED_REPLAY: record {rid_p} valid_from predates same-batch slot deletion"
+                                )
                     _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_u["space"], st_u["project_id"], new_slot_p, is_fact=False)
                     if cutoff_iso:
                         co_ts = parse_iso_utc(cutoff_iso)
@@ -2373,7 +2443,7 @@ def plan_edit_apply(
                                 f"ERR_TOMBSTONED_REPLAY: slot {new_slot_p!r} in project {st_u['project_id']!r} was forgotten; "
                                 f"cannot move existing record {rid_p} into a forgotten slot"
                             )
-                        if (str(live_up["status"]) == "inbox" or str(live_up["epistemic"]) != "settled") and str(st_u["status"]) != "inbox" and str(st_u["epistemic"]) == "settled":
+                        if is_settling_up:
                             obs_ts = parse_iso_utc(live_up["observed_at"] or live_up["created_at"])
                             if obs_ts is not None and co_ts is not None and obs_ts <= co_ts:
                                 raise EditConflictError(
@@ -2765,8 +2835,9 @@ def commit_edit_apply(
                     if con.execute("SELECT 1 FROM records WHERE lower(id) = lower(?)", (rid,)).fetchone() is not None:
                         raise EditConflictError(f"record id {rid!r} was created concurrently")
 
-        # Collect slots/facts being forgotten in this same batch so an update in the same edit cannot
-        # move an older record into a simultaneously forgotten slot!
+        # Collect slots/facts being forgotten in this same batch so an update/create in the same edit cannot
+        # move, settle, or backdate a record into a simultaneously forgotten slot!
+        commit_now_ts = parse_iso_utc(now) or 0.0
         same_batch_forgotten_slots: set[tuple[str, str, str]] = set()
         same_batch_forgotten_facts: set[tuple[str, str]] = set()
         for fitem in plan.forgets:
@@ -2778,12 +2849,62 @@ def commit_edit_apply(
                 if fslot:
                     same_batch_forgotten_slots.add((str(flive["space"]), str(flive["project_id"]), str(fslot).lower()))
 
+        for item in plan.creates:
+            st_c = item["after"]
+            if item["entity"] == "fact":
+                fk_c = str(st_c["key"])
+                in_batch_cf = (st_c["space"], fk_c.lower()) in same_batch_forgotten_facts
+                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=True)
+                if st_c.get("valid_from"):
+                    vf_ts = parse_iso_utc(st_c["valid_from"])
+                    if vf_ts is not None:
+                        if in_batch_cf and vf_ts <= commit_now_ts:
+                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: created fact {st_c['space']}:{fk_c} valid_from predates same-batch deletion")
+                        if cutoff_iso:
+                            co_ts = parse_iso_utc(cutoff_iso)
+                            if co_ts is not None and vf_ts <= co_ts:
+                                raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: created fact {st_c['space']}:{fk_c} valid_from predates deletion")
+            else:
+                subj_c = st_c.get("subject") or None
+                slot_c = subj_c if (subj_c and is_single_valued_slot(subj_c)) else None
+                if slot_c is not None and st_c.get("valid_from"):
+                    vf_ts = parse_iso_utc(st_c["valid_from"])
+                    if vf_ts is not None:
+                        in_batch_cs = (
+                            (st_c["space"], st_c["project_id"], slot_c.lower()) in same_batch_forgotten_slots
+                            or (st_c["space"], slot_c.lower()) in same_batch_forgotten_facts
+                        )
+                        if in_batch_cs and vf_ts <= commit_now_ts:
+                            raise EditConflictError(
+                                f"ERR_TOMBSTONED_REPLAY: created record for slot {slot_c!r} valid_from predates same-batch deletion"
+                            )
+                        _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], slot_c, is_fact=False)
+                        if cutoff_iso:
+                            co_ts = parse_iso_utc(cutoff_iso)
+                            if co_ts is not None and vf_ts <= co_ts:
+                                raise EditConflictError(
+                                    f"ERR_TOMBSTONED_REPLAY: created record for slot {slot_c!r} valid_from predates slot deletion"
+                                )
+
         for item in plan.updates:
             st_u = item["after"]
             if item["entity"] == "fact":
                 if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_u["value"])):
                     raise EditConflictError(f"fact {item['space']}:{item['key']} contains forgotten content in space {item['space']!r}")
                 live_f = locked_fact_rows[(item["space"], item["key"])]
+                in_batch_uf = (item["space"], item["key"].lower()) in same_batch_forgotten_facts
+                is_settling_f = bool(
+                    (str(live_f["status"]) == "inbox" or str(live_f["epistemic"]) != "settled")
+                    and str(st_u["status"]) != "inbox"
+                    and str(st_u["epistemic"]) == "settled"
+                )
+                if in_batch_uf:
+                    if is_settling_f:
+                        raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: pre-forget inbox fact {item['space']}:{item['key']} cannot be settled alongside same-batch deletion")
+                    if st_u.get("valid_from"):
+                        vf_ts = parse_iso_utc(st_u["valid_from"])
+                        if vf_ts is not None and vf_ts <= commit_now_ts:
+                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates same-batch deletion")
                 _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
                 if cutoff_iso:
                     co_ts = parse_iso_utc(cutoff_iso)
@@ -2791,7 +2912,7 @@ def commit_edit_apply(
                         vf_ts = parse_iso_utc(st_u["valid_from"])
                         if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
                             raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates deletion")
-                    if (str(live_f["status"]) == "inbox" or str(live_f["epistemic"]) != "settled") and str(st_u["status"]) != "inbox" and str(st_u["epistemic"]) == "settled":
+                    if is_settling_f:
                         obs_ts = parse_iso_utc(live_f["observed_at"] or live_f["created_at"])
                         if obs_ts is not None and co_ts is not None and obs_ts <= co_ts:
                             raise EditConflictError(
@@ -2811,14 +2932,31 @@ def commit_edit_apply(
                         or st_u["project_id"] != str(live_u["project_id"])
                         or st_u["space"] != str(live_u["space"])
                     )
-                    if moved_into_slot and (
+                    in_batch_slot_u = (
                         (st_u["space"], st_u["project_id"], new_slot_u.lower()) in same_batch_forgotten_slots
                         or (st_u["space"], new_slot_u.lower()) in same_batch_forgotten_facts
-                    ):
-                        raise EditConflictError(
-                            f"ERR_TOMBSTONED_REPLAY: slot {new_slot_u!r} is forgotten in this edit; "
-                            f"cannot move existing record {rid} into a forgotten slot"
-                        )
+                    )
+                    is_settling_u = bool(
+                        (str(live_u["status"]) == "inbox" or str(live_u["epistemic"]) != "settled")
+                        and str(st_u["status"]) != "inbox"
+                        and str(st_u["epistemic"]) == "settled"
+                    )
+                    if in_batch_slot_u:
+                        if moved_into_slot:
+                            raise EditConflictError(
+                                f"ERR_TOMBSTONED_REPLAY: slot {new_slot_u!r} is forgotten in this edit; "
+                                f"cannot move existing record {rid} into a forgotten slot"
+                            )
+                        if is_settling_u:
+                            raise EditConflictError(
+                                f"ERR_TOMBSTONED_REPLAY: pre-forget inbox record {rid} cannot be settled into slot {new_slot_u!r} forgotten in this edit"
+                            )
+                        if st_u.get("valid_from"):
+                            vf_ts = parse_iso_utc(st_u["valid_from"])
+                            if vf_ts is not None and vf_ts <= commit_now_ts:
+                                raise EditConflictError(
+                                    f"ERR_TOMBSTONED_REPLAY: record {rid} valid_from predates same-batch slot deletion"
+                                )
                     _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_u["space"], st_u["project_id"], new_slot_u, is_fact=False)
                     if cutoff_iso:
                         co_ts = parse_iso_utc(cutoff_iso)
@@ -2827,7 +2965,7 @@ def commit_edit_apply(
                                 f"ERR_TOMBSTONED_REPLAY: slot {new_slot_u!r} in project {st_u['project_id']!r} was forgotten; "
                                 f"cannot move existing record {rid} into a forgotten slot"
                             )
-                        if (str(live_u["status"]) == "inbox" or str(live_u["epistemic"]) != "settled") and str(st_u["status"]) != "inbox" and str(st_u["epistemic"]) == "settled":
+                        if is_settling_u:
                             obs_ts = parse_iso_utc(live_u["observed_at"] or live_u["created_at"])
                             if obs_ts is not None and co_ts is not None and obs_ts <= co_ts:
                                 raise EditConflictError(
@@ -3477,6 +3615,7 @@ def commit_edit_apply(
                         linked_refs=forget_links,
                         purge_mode=purge_mode,
                         needs_substring_scan=(purge_mode == "matching" and bool(_filter_erasure_canaries(forget_canaries))),
+                        canary_hmacs=compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(forget_canaries)),
                     )
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")

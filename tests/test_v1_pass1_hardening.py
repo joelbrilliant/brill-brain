@@ -159,7 +159,7 @@ def test_p0_locked_archive_retry_trivial_scalar_and_unreadable_file_honesty(tmp_
     assert b"quartzharbor8831" not in (inst / "sessions.sqlite3").read_bytes().lower()
     assert len(search_sessions(inst, "coffee")) == 1
 
-    # 2. Locked archive during unlinked matching forget -> retry NEVER lies verified_zero_bytes=True
+    # 2. Locked archive during unlinked matching forget -> keyed HMAC recovery erases canary cleanly & preserves unrelated chat
     inst2 = tmp_path / "locked_unlinked"
     store.init_instance(inst2, name="locked_unlinked", scope="personal", record_sessions=True)
     import_sessions_jsonl(inst2, jsonl)
@@ -173,8 +173,11 @@ def test_p0_locked_archive_retry_trivial_scalar_and_unreadable_file_honesty(tmp_
         lk2.execute("ROLLBACK")
         lk2.close()
     u2 = ledger.forget(inst2, "gym.locker", space="personal", purge_sessions="matching")
-    assert u2["erasure_proof"]["verified_zero_bytes"] is False
-    assert u2["erasure_proof"]["erasure_status"] in ("failed", "not_checked")
+    assert u2["erasure_proof"]["verified_zero_bytes"] is True
+    assert u2["erasure_proof"]["erasure_status"] == "verified"
+    assert u2["erasure_proof"]["pending_session_scrubs"] == 0
+    assert b"quartzharbor8831" not in (inst2 / "sessions.sqlite3").read_bytes().lower()
+    assert len(search_sessions(inst2, "coffee")) == 1
 
     # 3. Trivial scalar ('yes') MUST report not_checked / verified_zero_bytes=False
     inst3 = tmp_path / "trivial"

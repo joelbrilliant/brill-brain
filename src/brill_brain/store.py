@@ -248,6 +248,35 @@ def record_erased_phrase_tombstones_in_tx(
     return inserted
 
 
+def compute_canary_hmacs_in_tx(
+    con: sqlite3.Connection,
+    values: list[str] | tuple[str, ...],
+) -> list[list[object]]:
+    """Compute per-vault keyed HMAC windows for non-trivial erased values (zero plaintext stored)."""
+    from brill_brain.truth import is_trivial_scalar_value, phrase_tokens
+
+    key_bytes = get_or_create_vault_hmac_key(con)
+    out: list[list[object]] = []
+    seen: set[tuple[int, str]] = set()
+    for raw in values:
+        s = str(raw or "").strip()
+        if not s or s == "[redacted]" or is_trivial_scalar_value(s):
+            continue
+        toks = phrase_tokens(s)
+        if not toks:
+            continue
+        if len(toks) == 1 and len(toks[0]) < 2:
+            continue
+        windows: list[list[str]] = [toks] if len(toks) <= 16 else [toks[:12], toks[-12:]]
+        for w in windows:
+            mac = compute_phrase_hmac(key_bytes, w)
+            pair = (len(w), mac)
+            if pair not in seen:
+                seen.add(pair)
+                out.append([len(w), mac])
+    return out
+
+
 def list_pending_session_scrubs(con: sqlite3.Connection) -> list[dict]:
     """Return durable pending session scrub entries stored in brain.sqlite3 maintenance_state."""
     try:
@@ -268,6 +297,8 @@ def add_pending_session_scrub_in_tx(
     linked_refs: list[str],
     purge_mode: str,
     needs_substring_scan: bool,
+    canary_hmacs: list[list[object]] | tuple[list[object], ...] = (),
+    target_session_id: str | None = None,
 ) -> str:
     """Record durable content-free pending session scrub intent INSIDE the ledger forget transaction."""
     ensure_maintenance_table(con)
@@ -279,6 +310,8 @@ def add_pending_session_scrub_in_tx(
         "purge_mode": str(purge_mode),
         "needs_substring_scan": bool(needs_substring_scan),
         "substring_scan_lost": False,
+        "canary_hmacs": [[int(p[0]), str(p[1])] for p in canary_hmacs if isinstance(p, (list, tuple)) and len(p) == 2],
+        "target_session_id": str(target_session_id or "").strip(),
         "created_at": utc_now(),
     })
     con.execute(
