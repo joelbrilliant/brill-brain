@@ -51,10 +51,15 @@ from brill_brain.store import (
     compute_substr_hmac,
     connect_ro as connect_ledger_ro,
     connect_rw as connect_ledger_rw,
+    ensure_maintenance_table,
     has_pending_physical_scrub,
+    is_fresh_v1_ledger,
     list_pending_session_scrubs,
     mark_pending_physical_scrub_in_tx,
+    read_combined_legacy_session_aliases,
+    read_legacy_session_aliases,
     read_vault_hmac_key,
+    record_legacy_session_alias_in_tx,
     reject_vault_symlinks,
     utc_now,
 )
@@ -567,6 +572,109 @@ def _load_unsynced_reconciled_tombstones(
         if tk or ths:
             timestamps[(sid, tk)] = str(r["updated_at"] or "")
     return updates, timestamps, title_hashes_out
+
+
+def _save_session_legacy_alias_in_tx(
+    con: sqlite3.Connection,
+    canonical_sid: str,
+    legacy_sid: str,
+    *,
+    now: str,
+) -> None:
+    """Persist a v0.3.6 <-> v1.0 numeric-0 session alias durably in sessions.sqlite3 and flag for ledger sync."""
+    if not canonical_sid or not legacy_sid or canonical_sid == legacy_sid:
+        return
+    record_legacy_session_alias_in_tx(con, canonical_sid, legacy_sid, now=now)
+    con.execute(
+        "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('legacy_aliases_ledger_synced', '0', ?)",
+        (now,),
+    )
+
+
+def _mark_session_legacy_aliases_synced(instance_dir: str | Path) -> None:
+    con = _connect_rw(instance_dir)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        ensure_maintenance_table(con)
+        con.execute(
+            "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('legacy_aliases_ledger_synced', '1', ?)",
+            (utc_now(),),
+        )
+        con.commit()
+    except sqlite3.Error:
+        if con.in_transaction:
+            con.rollback()
+    finally:
+        con.close()
+
+
+def _load_unsynced_session_legacy_aliases(
+    con: sqlite3.Connection,
+    ledger_aliases: dict[str, list[str]],
+) -> list[tuple[str, str]]:
+    """Return every (canonical_sid, legacy_sid) in sessions.sqlite3 not yet confirmed mirrored in brain.sqlite3."""
+    sess_aliases = read_legacy_session_aliases(con)
+    if not sess_aliases:
+        return []
+    synced_flag = ""
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'legacy_aliases_ledger_synced'").fetchone()
+        if row and row[0]:
+            synced_flag = str(row[0])
+    except sqlite3.OperationalError:
+        pass
+    out: list[tuple[str, str]] = []
+    for canon_sid, legs in sess_aliases.items():
+        led_legs = set(ledger_aliases.get(canon_sid) or ())
+        for leg_sid in legs:
+            if synced_flag != "1" or leg_sid not in led_legs:
+                out.append((canon_sid, leg_sid))
+    return out
+
+
+def _merge_tombstone_list(
+    existing: list[TurnTombstone],
+    incoming: list[TurnTombstone],
+    *,
+    target_sid: str,
+) -> list[TurnTombstone]:
+    """Merge TurnTombstones into `target_sid` deduplicating by (title_only, tomb_key) so alias expansion never double-consumes siblings."""
+    by_key: dict[tuple[bool, str], TurnTombstone] = {}
+    order: list[tuple[bool, str]] = []
+    for src_t in (*existing, *incoming):
+        k = (src_t.title_only, src_t.tomb_key)
+        if k not in by_key:
+            order.append(k)
+            by_key[k] = TurnTombstone(
+                session_fk=target_sid,
+                tomb_key=src_t.tomb_key,
+                primary_spec=src_t.primary_spec,
+                hashes=frozenset(src_t.hashes),
+                alias_h16s=frozenset(src_t.alias_h16s),
+                sib_h8s=frozenset(src_t.sib_h8s),
+                from_h8s=frozenset(src_t.from_h8s),
+                allow_h12_fallback=src_t.allow_h12_fallback,
+                title_hashes=frozenset(src_t.title_hashes),
+                title_only=src_t.title_only,
+            )
+        else:
+            prev = by_key[k]
+            sp = prev.primary_spec
+            if sp is None or (not sp[1] and src_t.primary_spec is not None and src_t.primary_spec[1]):
+                sp = src_t.primary_spec
+            by_key[k] = TurnTombstone(
+                session_fk=target_sid,
+                tomb_key=prev.tomb_key,
+                primary_spec=sp,
+                hashes=prev.hashes | src_t.hashes,
+                alias_h16s=prev.alias_h16s | src_t.alias_h16s,
+                sib_h8s=prev.sib_h8s | src_t.sib_h8s,
+                from_h8s=prev.from_h8s | src_t.from_h8s,
+                allow_h12_fallback=(prev.allow_h12_fallback or src_t.allow_h12_fallback),
+                title_hashes=prev.title_hashes | src_t.title_hashes,
+                title_only=prev.title_only,
+            )
+    return [by_key[k] for k in order]
 
 
 def _save_session_vault_hmac_key_in_tx(con: sqlite3.Connection, hmac_key: bytes | None) -> None:
@@ -1714,6 +1822,34 @@ def _ledger_session_guards(
             except sqlite3.OperationalError:
                 pass
 
+        alias_map = read_combined_legacy_session_aliases(lcon, sessions_con=sessions_con)
+        if collect_migrations is not None:
+            collect_migrations["is_fresh_v1"] = is_fresh_v1_ledger(lcon)
+            collect_migrations["ledger_aliases"] = read_legacy_session_aliases(lcon)
+        if alias_map:
+            for canon_sid, leg_sids in alias_map.items():
+                group = [canon_sid, *[x for x in leg_sids if x != canon_sid]]
+                if any(g in fgt_sessions for g in group):
+                    fgt_sessions.update(group)
+                group_tombs: list[TurnTombstone] = []
+                for g in group:
+                    if g in tombstones_by_sid:
+                        group_tombs = _merge_tombstone_list(group_tombs, tombstones_by_sid[g], target_sid=canon_sid)
+                if group_tombs:
+                    for g in group:
+                        tombstones_by_sid[g] = _merge_tombstone_list(
+                            tombstones_by_sid.get(g, []), group_tombs, target_sid=g
+                        )
+                group_hmacs: dict[int, set[str]] = {}
+                for g in group:
+                    for tc_g, hset_g in hmacs_by_session.get(g, {}).items():
+                        group_hmacs.setdefault(tc_g, set()).update(hset_g)
+                if group_hmacs:
+                    for g in group:
+                        slot_g = hmacs_by_session.setdefault(g, {})
+                        for tc_g, hset_g in group_hmacs.items():
+                            slot_g.setdefault(tc_g, set()).update(hset_g)
+
         pending_scrubs = [] if is_shared_vault else list_pending_session_scrubs(lcon)
         return fgt_sessions, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs
     except sqlite3.Error as exc:
@@ -2433,11 +2569,12 @@ def sync_sessions(
         purged_during_loop = False
         pending_legacy_zero_aliases: list[tuple[str, str]] = []
         pending_legacy_zero_forgotten: list[tuple[str, str]] = []
+        is_legacy_v036_vault = not bool(migrations_init.get("is_fresh_v1", False))
 
         for desc in descriptors:
             full_id = f"{desc.harness}:{desc.session_id}"
             legacy_zero_id = ""
-            if desc.harness in ("claude", "codex") and desc.session_id in ("0", "0.0") and desc.source_path:
+            if is_legacy_v036_vault and desc.harness in ("claude", "codex") and desc.session_id in ("0", "0.0") and desc.source_path:
                 stem_id = f"{desc.harness}:{Path(desc.source_path).stem}"
                 if stem_id != full_id:
                     legacy_zero_id = stem_id
@@ -2514,17 +2651,19 @@ def sync_sessions(
             if is_fgt:
                 # If a restored v0.3.6 archive still carries the pre-v10 stem row for this same file, purge it too!
                 if is_same_legacy_row:
+                    ts_fgt = utc_now()
                     con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (legacy_zero_id,))
                     con.execute("DELETE FROM messages WHERE session_fk = ?", (legacy_zero_id,))
                     con.execute("DELETE FROM sessions WHERE id = ?", (legacy_zero_id,))
-                    con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (legacy_zero_id, utc_now()))
+                    con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (legacy_zero_id, ts_fgt))
+                    _save_session_legacy_alias_in_tx(con, full_id, legacy_zero_id, now=ts_fgt)
                     mark_pending_physical_scrub_in_tx(con, f"purged restored legacy numeric-0 session {legacy_zero_id}")
                     known_by_id.pop(legacy_zero_id, None)
                     purged_during_loop = True
                     pending_legacy_zero_forgotten.append((full_id, legacy_zero_id))
                 con.commit()
                 continue
-            if legacy_zero_id:
+            if legacy_zero_id and prev is None:
                 # Preserve v0.3.6 (50e7ef3) filename-stem session tombstones for numeric session_id=0 Claude/Codex files
                 # AND transfer the tombstone to canonical full_id so renaming the file still stays forgotten!
                 if (
@@ -2534,22 +2673,30 @@ def sync_sessions(
                     ts_fgt = utc_now()
                     con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (legacy_zero_id, ts_fgt))
                     con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (full_id, ts_fgt))
+                    _save_session_legacy_alias_in_tx(con, full_id, legacy_zero_id, now=ts_fgt)
                     pending_legacy_zero_forgotten.append((full_id, legacy_zero_id))
                     con.commit()
                     continue
 
             live_tombs = list(live_tombstones_by_sid.get(full_id, []))
             live_hmacs = _merge_session_hmacs(full_id, live_hmacs_g, live_hmacs_s)
-            if is_same_legacy_row:
+            has_legacy_zero_tomb = bool(
+                legacy_zero_id
+                and prev is None
+                and (legacy_zero_id in live_tombstones_by_sid or legacy_zero_id in live_hmacs_s)
+            )
+            if is_same_legacy_row or has_legacy_zero_tomb:
                 if legacy_zero_id in live_tombstones_by_sid:
-                    live_tombs.extend(live_tombstones_by_sid[legacy_zero_id])
+                    live_tombs = _merge_tombstone_list(live_tombs, live_tombstones_by_sid[legacy_zero_id], target_sid=full_id)
                 leg_hm = _merge_session_hmacs(legacy_zero_id, {}, live_hmacs_s)
                 for tc_l, hset_l in leg_hm.items():
                     live_hmacs.setdefault(tc_l, set()).update(hset_l)
-                con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (legacy_zero_id,))
-                con.execute("DELETE FROM messages WHERE session_fk = ?", (legacy_zero_id,))
-                con.execute("DELETE FROM sessions WHERE id = ?", (legacy_zero_id,))
-                known_by_id.pop(legacy_zero_id, None)
+                if is_same_legacy_row:
+                    con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (legacy_zero_id,))
+                    con.execute("DELETE FROM messages WHERE session_fk = ?", (legacy_zero_id,))
+                    con.execute("DELETE FROM sessions WHERE id = ?", (legacy_zero_id,))
+                    known_by_id.pop(legacy_zero_id, None)
+                _save_session_legacy_alias_in_tx(con, full_id, legacy_zero_id, now=now)
                 pending_legacy_zero_aliases.append((full_id, legacy_zero_id))
             before_cnt = len(kept)
             kept, filt_disc = _filter_incoming_messages_against_tombstones(
@@ -2621,6 +2768,16 @@ def sync_sessions(
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
         for (th_sid, th_tk), th_set in unsynced_th.items():
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
+        unsynced_aliases = _load_unsynced_session_legacy_aliases(con, migrations_init.get("ledger_aliases") or {})
+        if unsynced_aliases:
+            fgt_local_set = {
+                str(r[0]) for r in con.execute("SELECT id FROM forgotten_sessions").fetchall() if r[0]
+            } | set(ledger_fgt)
+            for c_al, l_al in unsynced_aliases:
+                if (c_al, l_al) not in pending_legacy_zero_aliases:
+                    pending_legacy_zero_aliases.append((c_al, l_al))
+                if (c_al in fgt_local_set or l_al in fgt_local_set) and (c_al, l_al) not in pending_legacy_zero_forgotten:
+                    pending_legacy_zero_forgotten.append((c_al, l_al))
         if hmac_key is not None and (_read_session_vault_hmac_key(con) is None or not _has_keyed_session_tombstones(con)):
             con.execute("BEGIN IMMEDIATE")
             _save_session_vault_hmac_key_in_tx(con, hmac_key)
@@ -2655,6 +2812,8 @@ def sync_sessions(
         )
         if ledger_sync_ok and unsynced_ts:
             _mark_reconciled_tombstones_synced(instance_dir, unsynced_ts)
+        if ledger_sync_ok and (unsynced_aliases or pending_legacy_zero_aliases or pending_legacy_zero_forgotten):
+            _mark_session_legacy_aliases_synced(instance_dir)
     if purged_any or purged_excluded or purged_during_loop or indexed_sessions:
         _invalidate_session_semantic_cache(instance_dir)
 
@@ -3205,6 +3364,15 @@ def import_sessions_jsonl(
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
         for (th_sid, th_tk), th_set in unsynced_th.items():
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
+        unsynced_imp_aliases = _load_unsynced_session_legacy_aliases(con, migrations_init.get("ledger_aliases") or {})
+        pending_imp_forgotten_aliases: list[tuple[str, str]] = []
+        if unsynced_imp_aliases:
+            fgt_imp_set = {
+                str(r[0]) for r in con.execute("SELECT id FROM forgotten_sessions").fetchall() if r[0]
+            } | set(ledger_fgt)
+            for c_al, l_al in unsynced_imp_aliases:
+                if c_al in fgt_imp_set or l_al in fgt_imp_set:
+                    pending_imp_forgotten_aliases.append((c_al, l_al))
         if hmac_key is not None and (_read_session_vault_hmac_key(con) is None or not _has_keyed_session_tombstones(con)):
             con.execute("BEGIN IMMEDIATE")
             _save_session_vault_hmac_key_in_tx(con, hmac_key)
@@ -3222,6 +3390,7 @@ def import_sessions_jsonl(
         or pending_ledger_title_folds
         or pending_ledger_th
         or pending_missing_keys
+        or unsynced_imp_aliases
     ):
         ledger_sync_ok, ledger_sync_warning = _mirror_reconciled_updates_to_ledger(
             instance_dir,
@@ -3230,11 +3399,15 @@ def import_sessions_jsonl(
             legacy_title_folds=pending_ledger_title_folds,
             title_hashes_by_sid=pending_ledger_th,
             missing_keys=pending_missing_keys,
+            legacy_session_aliases=unsynced_imp_aliases,
+            legacy_forgotten_sessions=pending_imp_forgotten_aliases,
             session_hmac_key=session_hmac_key_saved,
             now=now,
         )
         if ledger_sync_ok and unsynced_ts:
             _mark_reconciled_tombstones_synced(instance_dir, unsynced_ts)
+        if ledger_sync_ok and unsynced_imp_aliases:
+            _mark_session_legacy_aliases_synced(instance_dir)
     if purged_any or purged_excluded or purged_during_loop or sessions_imported:
         _invalidate_session_semantic_cache(instance_dir)
 
@@ -4834,6 +5007,19 @@ def _check_ledger_lifecycle_suppression(
                             hmacs_global.setdefault(tc, set()).add(hm)
             except sqlite3.OperationalError:
                 pass
+            lc_aliases = read_combined_legacy_session_aliases(con)
+            if lc_aliases and hmacs_by_session:
+                for canon_s, leg_ss in lc_aliases.items():
+                    grp_s = [canon_s, *[x for x in leg_ss if x != canon_s]]
+                    grp_hm: dict[int, set[str]] = {}
+                    for gs_id in grp_s:
+                        for tc_g, hset_g in hmacs_by_session.get(gs_id, {}).items():
+                            grp_hm.setdefault(tc_g, set()).update(hset_g)
+                    if grp_hm:
+                        for gs_id in grp_s:
+                            sl_g = hmacs_by_session.setdefault(gs_id, {})
+                            for tc_g, hset_g in grp_hm.items():
+                                sl_g.setdefault(tc_g, set()).update(hset_g)
 
         # 1. Suppressed or expired facts (slot-targeted matching!)
         fact_rows = con.execute(

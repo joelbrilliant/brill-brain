@@ -256,6 +256,83 @@ def get_or_create_vault_hmac_key(con: sqlite3.Connection) -> bytes:
     return key_bytes
 
 
+def is_fresh_v1_ledger(con: sqlite3.Connection) -> bool:
+    """Return True if this ledger database was created fresh by v1.0+ (never upgraded from v0.3.6)."""
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'schema_created_by'").fetchone()
+        return bool(row and str(row[0]) == "v1")
+    except sqlite3.OperationalError:
+        return False
+
+
+def read_legacy_session_aliases(con: sqlite3.Connection | None) -> dict[str, list[str]]:
+    """Read legacy_session_aliases map `{canonical_sid: [legacy_sid, ...]}` from any vault SQLite DB."""
+    if con is None:
+        return {}
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'legacy_session_aliases'").fetchone()
+    except sqlite3.OperationalError:
+        return {}
+    if not row or not row[0]:
+        return {}
+    try:
+        raw = json.loads(str(row[0]))
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for k, vs in raw.items():
+        if isinstance(vs, list):
+            clean = [str(v) for v in vs if isinstance(v, str) and v and str(v) != str(k)]
+            if clean:
+                out[str(k)] = list(dict.fromkeys(clean))
+    return out
+
+
+def read_combined_legacy_session_aliases(
+    con: sqlite3.Connection | None,
+    *,
+    sessions_con: sqlite3.Connection | None = None,
+) -> dict[str, list[str]]:
+    """Union `legacy_session_aliases` from brain.sqlite3 and sessions.sqlite3 (peeking sibling read-only if omitted)."""
+    merged: dict[str, list[str]] = {}
+
+    def _merge(src: dict[str, list[str]]) -> None:
+        for canon, legs in src.items():
+            cur = merged.setdefault(canon, [])
+            for lg in legs:
+                if lg not in cur:
+                    cur.append(lg)
+
+    _merge(read_legacy_session_aliases(con))
+    if sessions_con is not None:
+        _merge(read_legacy_session_aliases(sessions_con))
+    elif con is not None:
+        db_file = ""
+        try:
+            for _seq, db_name, fname in con.execute("PRAGMA database_list").fetchall():
+                if db_name == "main" and fname:
+                    db_file = str(fname)
+                    break
+        except sqlite3.Error:
+            db_file = ""
+        if db_file and db_file != ":memory:":
+            sess_path = Path(db_file).parent / SESSIONS_FILENAME
+            if sess_path.is_file() and not sess_path.is_symlink():
+                scon_a: sqlite3.Connection | None = None
+                try:
+                    scon_a = sqlite3.connect(f"{sess_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+                    scon_a.execute("PRAGMA query_only = ON")
+                    _merge(read_legacy_session_aliases(scon_a))
+                except sqlite3.Error:
+                    pass
+                finally:
+                    if scon_a is not None:
+                        scon_a.close()
+    return merged
+
+
 def record_legacy_session_alias_in_tx(
     con: sqlite3.Connection,
     canonical_sid: str,
@@ -267,19 +344,7 @@ def record_legacy_session_alias_in_tx(
     if not canonical_sid or not legacy_sid or canonical_sid == legacy_sid:
         return
     ensure_maintenance_table(con)
-    row = con.execute("SELECT value FROM maintenance_state WHERE key = 'legacy_session_aliases'").fetchone()
-    mapping: dict[str, list[str]] = {}
-    if row and row[0]:
-        try:
-            raw = json.loads(str(row[0]))
-            if isinstance(raw, dict):
-                mapping = {
-                    str(k): [str(v) for v in vs if isinstance(v, str) and v]
-                    for k, vs in raw.items()
-                    if isinstance(vs, list)
-                }
-        except (ValueError, TypeError):
-            mapping = {}
+    mapping = read_legacy_session_aliases(con)
     cur = mapping.setdefault(canonical_sid, [])
     if legacy_sid not in cur:
         cur.append(legacy_sid)
@@ -294,22 +359,9 @@ def expand_legacy_session_ids(con: sqlite3.Connection, sid: str) -> list[str]:
     if not sid:
         return []
     out = [sid]
-    try:
-        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'legacy_session_aliases'").fetchone()
-    except sqlite3.OperationalError:
-        return out
-    if not row or not row[0]:
-        return out
-    try:
-        raw = json.loads(str(row[0]))
-    except (ValueError, TypeError):
-        return out
-    if not isinstance(raw, dict):
-        return out
-    for canon, legacies in raw.items():
-        if not isinstance(legacies, list):
-            continue
-        group = [str(canon), *(str(x) for x in legacies if isinstance(x, str) and x)]
+    mapping = read_combined_legacy_session_aliases(con)
+    for canon, legacies in mapping.items():
+        group = [canon, *legacies]
         if sid in group:
             for item in group:
                 if item and item not in out:
@@ -321,21 +373,10 @@ def canonical_legacy_session_id(con: sqlite3.Connection, sid: str) -> str:
     """Return the canonical v1.0 session ID if `sid` is a recorded legacy alias, else `sid` unchanged."""
     if not sid:
         return sid
-    try:
-        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'legacy_session_aliases'").fetchone()
-    except sqlite3.OperationalError:
-        return sid
-    if not row or not row[0]:
-        return sid
-    try:
-        raw = json.loads(str(row[0]))
-    except (ValueError, TypeError):
-        return sid
-    if not isinstance(raw, dict):
-        return sid
-    for canon, legacies in raw.items():
-        if isinstance(legacies, list) and sid in legacies:
-            return str(canon)
+    mapping = read_combined_legacy_session_aliases(con)
+    for canon, legacies in mapping.items():
+        if sid in legacies:
+            return canon
     return sid
 
 
@@ -1261,6 +1302,7 @@ def init_instance(
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA journal_mode = WAL")
         ver = schema_version(con)
+        created_fresh_v1 = (ver == 0)
         if ver == 0:
             con.executescript(_load_schema_sql())
         elif ver == 1:
@@ -1307,6 +1349,12 @@ def init_instance(
                 VALUES ('project', ?, ?, ?, 'project', ?, ?)
                 """,
                 (pid, eff_space, pid, title, desc),
+            )
+        if created_fresh_v1:
+            ensure_maintenance_table(con)
+            con.execute(
+                "INSERT OR IGNORE INTO maintenance_state (key, value, updated_at) VALUES ('schema_created_by', 'v1', ?)",
+                (now,),
             )
         if read_vault_hmac_key(con) is None:
             _adopt_or_create_vault_hmac_key(con, allow_defer_if_keyless_archive=True)

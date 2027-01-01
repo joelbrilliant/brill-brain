@@ -1338,16 +1338,17 @@ def _finalize_forget_everywhere(
             ):
                 rcon.execute("BEGIN IMMEDIATE")
                 for psid in dict.fromkeys(purged_sids):
-                    rcon.execute(
-                        """
-                        INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
-                        SELECT 'session', ?, ?, ?, ?, ?
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM redactions WHERE target_type = 'session' AND target_id = ?
+                    for exp_psid in expand_legacy_session_ids(rcon, psid):
+                        rcon.execute(
+                            """
+                            INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
+                            SELECT 'session', ?, ?, ?, ?, ?
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM redactions WHERE target_type = 'session' AND target_id = ?
+                            )
+                            """,
+                            (exp_psid, reason_code, actor, now, space, exp_psid),
                         )
-                        """,
-                        (psid, reason_code, actor, now, space, psid),
-                    )
                 for u_sid, u_mk, u_h12, u_hashes, u_aliases, u_sibs in tombstone_updates:
                     _upsert_session_turn_tombstone_in_tx(
                         rcon,
@@ -4759,16 +4760,17 @@ def forget(
                         try:
                             mcon.execute("BEGIN IMMEDIATE")
                             for psid in dict.fromkeys(m_purged):
-                                mcon.execute(
-                                    """
-                                    INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
-                                    SELECT 'session', ?, ?, ?, ?, ?
-                                    WHERE NOT EXISTS (
-                                        SELECT 1 FROM redactions WHERE target_type = 'session' AND target_id = ?
+                                for exp_psid in expand_legacy_session_ids(mcon, psid):
+                                    mcon.execute(
+                                        """
+                                        INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
+                                        SELECT 'session', ?, ?, ?, ?, ?
+                                        WHERE NOT EXISTS (
+                                            SELECT 1 FROM redactions WHERE target_type = 'session' AND target_id = ?
+                                        )
+                                        """,
+                                        (exp_psid, reason_code, agent, now, sess_space, exp_psid),
                                     )
-                                    """,
-                                    (psid, reason_code, agent, now, sess_space, psid),
-                                )
                             for tsid, tmkey, tchash in m_turns:
                                 tid_full = f"{tsid}#key:{quote(tmkey, safe=':_-.')}" if tmkey else tsid
                                 if tchash:
