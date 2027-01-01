@@ -647,6 +647,142 @@ def _scan_live_vault_files(
     }
 
 
+def upgrade_legacy_session_seq_refs(
+    instance_dir: str | Path,
+    *,
+    sessions_con: sqlite3.Connection | None = None,
+) -> int:
+    """Resolve pre-v1 bare `harness:sid#<seq>` links in `sources.location` to drift-proof `#key:` refs while original session rows are intact.
+
+    Requires at least one fact/record/source canary to match the target turn so synthetic/shifted bare `#seq` refs
+    are never attached to the wrong message. Safe to call repeatedly (no-op once resolved or if DB is locked).
+    """
+    from brill_brain.sessions.store import (
+        _SESSION_REF_RE,
+        _compile_canary_matchers,
+        _compile_canary_phrase_tokens,
+        _connect_ro as _connect_sessions_ro,
+        _text_matches_canary_tokens,
+        resolve_session_turn_ref_with_content,
+    )
+
+    root = Path(instance_dir).expanduser().resolve()
+    if sessions_con is None and not (root / "sessions.sqlite3").is_file():
+        return 0
+    try:
+        cfg = load_config(root)
+    except Exception:
+        return 0
+    try:
+        lcon_ro = connect_ro(root)
+    except Exception:
+        return 0
+    try:
+        cand_rows = lcon_ro.execute(
+            """
+            SELECT s.id, s.location, s.content,
+                   f.value AS f_val, f.quote AS f_quote,
+                   r.title AS r_title, r.body AS r_body,
+                   fh.new_value AS fh_val
+            FROM sources s
+            LEFT JOIN facts f ON f.source_id = s.id
+            LEFT JOIN records r ON r.source_id = s.id
+            LEFT JOIN fact_history fh ON fh.source_id = s.id
+            WHERE s.location LIKE '%#%'
+              AND s.location NOT LIKE '%#key:%'
+              AND s.location NOT LIKE '%#title|%'
+            """
+        ).fetchall()
+    except sqlite3.Error:
+        return 0
+    finally:
+        lcon_ro.close()
+
+    if not cand_rows:
+        return 0
+
+    grouped: dict[str, tuple[str, list[str]]] = {}
+    for row in cand_rows:
+        src_id = str(row["id"] or "")
+        raw_loc = str(row["location"] or "").strip()
+        m = _SESSION_REF_RE.match(raw_loc)
+        if not src_id or not m or not m.group(2) or not m.group(2).isdigit():
+            continue
+        entry = grouped.setdefault(src_id, (raw_loc, []))
+        for fld in ("f_val", "f_quote", "r_title", "r_body", "fh_val", "content"):
+            val = str(row[fld] or "").strip()
+            if val and val != REDACTED_MARKER and val not in entry[1]:
+                entry[1].append(val)
+
+    if not grouped:
+        return 0
+
+    owns_scon = sessions_con is None
+    scon = sessions_con
+    if owns_scon:
+        try:
+            scon = _connect_sessions_ro(root, timeout=0.5)
+        except Exception:
+            return 0
+        if scon is None:
+            return 0
+
+    upgrades: list[tuple[str, str, str, str]] = []
+    try:
+        for src_id, (raw_loc, raw_cans) in grouped.items():
+            cans = _filter_erasure_canaries(raw_cans)
+            if not cans:
+                continue
+            resolved, turn_content = resolve_session_turn_ref_with_content(root, raw_loc, con=scon)
+            if not resolved or "#key:" not in resolved or not turn_content:
+                continue
+            matchers = _compile_canary_matchers(cans)
+            tok_seqs = _compile_canary_phrase_tokens(cans)
+            matched = bool(
+                (matchers and any(rx.search(turn_content) for rx in matchers))
+                or (tok_seqs and _text_matches_canary_tokens(turn_content, tok_seqs))
+            )
+            if matched:
+                upgrades.append((src_id, raw_loc, resolved, turn_content))
+    finally:
+        if owns_scon and scon is not None:
+            scon.close()
+
+    if not upgrades:
+        return 0
+
+    try:
+        lcon_rw = connect_rw(root)
+    except Exception:
+        return 0
+    updated = 0
+    try:
+        lcon_rw.execute("BEGIN IMMEDIATE")
+        for src_id, raw_loc, resolved, turn_content in upgrades:
+            eff_loc = resolved
+            if (
+                cfg.scope in ("personal", "work")
+                and "|hmac:" not in eff_loc
+                and not is_trivial_scalar_value(turn_content)
+            ):
+                th = make_tombstone_content_hash_in_tx(lcon_rw, turn_content)
+                if th.startswith("hmac:"):
+                    eff_loc = f"{eff_loc}|{th}"
+            cur = lcon_rw.execute(
+                "UPDATE sources SET location = ? WHERE id = ? AND location = ?",
+                (eff_loc, src_id, raw_loc),
+            )
+            updated += cur.rowcount
+        lcon_rw.commit()
+    except sqlite3.Error:
+        if lcon_rw.in_transaction:
+            lcon_rw.rollback()
+        return 0
+    finally:
+        lcon_rw.close()
+    return updated
+
+
 def _strip_ref_hmac(ref: str) -> str:
     clean = str(ref or "").strip()
     if "|" not in clean:
@@ -4912,6 +5048,8 @@ def forget(
     out_space: str = "general"
     pending_sess_gen: str | None = None
     has_sessions_archive = (Path(instance_dir).expanduser().resolve() / "sessions.sqlite3").is_file()
+    if has_sessions_archive:
+        upgrade_legacy_session_seq_refs(instance_dir)
     con = connect_rw(instance_dir)
     con_closed = False
     try:
@@ -5298,6 +5436,8 @@ def forget_scoped(
         raise LedgerError(str(exc)) from exc
 
     has_sessions_archive = (Path(instance_dir).expanduser().resolve() / "sessions.sqlite3").is_file()
+    if has_sessions_archive:
+        upgrade_legacy_session_seq_refs(instance_dir)
     pending_sess_gen: str | None = None
     con = connect_rw(instance_dir)
     con_closed = False

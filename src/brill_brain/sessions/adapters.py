@@ -967,9 +967,9 @@ def load_legacy_source_rows(
     harness: str,
     source_path: str,
     session_id: str = "",
-) -> list[tuple[int, str, str, str, str]] | None:
-    """Load `(line_no, v036_explicit_id, v1_explicit_id, role, content)` from a pre-v7 transcript (following renames)."""
-    if harness not in ("claude", "codex", "antigravity"):
+) -> list[tuple[int, str, str, str, str, float]] | None:
+    """Load `(line_no, v036_explicit_id, v1_explicit_id, role, content, explicit_ts)` from a pre-v7 transcript (following renames)."""
+    if harness not in ("claude", "codex", "antigravity", "grok"):
         return None
     sp = str(source_path or "").strip()
     if not sp or sp.startswith("import:"):
@@ -980,7 +980,7 @@ def load_legacy_source_rows(
         if found is None:
             return None
         src_p = found
-    rows: list[tuple[int, str, str, str, str]] = []
+    rows: list[tuple[int, str, str, str, str, float]] = []
     try:
         if harness == "claude":
             for line_no, row in read_json_lines(src_p):
@@ -998,7 +998,8 @@ def load_legacy_source_rows(
                 raw_u = row.get("uuid")
                 v036_exp = str(raw_u).strip() if raw_u else ""
                 v1_exp = _extract_explicit_msg_id(row, "uuid")
-                rows.append((line_no, v036_exp, v1_exp, role, cleaned))
+                exp_ts = parse_timestamp(row.get("timestamp"))
+                rows.append((line_no, v036_exp, v1_exp, role, cleaned, exp_ts))
         elif harness == "codex":
             for line_no, row in read_json_lines(src_p, (b'"response_item"', b'"message"')):
                 payload = row.get("payload")
@@ -1016,7 +1017,8 @@ def load_legacy_source_rows(
                 raw_id = payload.get("id")
                 v036_exp = str(raw_id).strip() if raw_id else ""
                 v1_exp = _extract_explicit_msg_id(payload, "id")
-                rows.append((line_no, v036_exp, v1_exp, role, cleaned))
+                exp_ts = parse_timestamp(row.get("timestamp"))
+                rows.append((line_no, v036_exp, v1_exp, role, cleaned, exp_ts))
         elif harness == "antigravity":
             for line_no, row in read_json_lines(src_p, needs=(b'"type"',)):
                 step_type = row.get("type")
@@ -1035,7 +1037,18 @@ def load_legacy_source_rows(
                     continue
                 si = row.get("step_index")
                 exp = str(si) if si is not None else ""
-                rows.append((line_no, exp, exp, role, cleaned))
+                exp_ts = parse_timestamp(row.get("created_at"))
+                rows.append((line_no, exp, exp, role, cleaned, exp_ts))
+        elif harness == "grok":
+            for line_no, row in read_json_lines(src_p):
+                role = row.get("type")
+                if role not in ("user", "assistant") or (role == "user" and row.get("synthetic_reason")):
+                    continue
+                cleaned = clean_message_content(role, _joined(text_parts(row.get("content"), {"text"})))
+                if not cleaned or contains_secret(cleaned):
+                    continue
+                v1_exp = _extract_explicit_msg_id(row, "id", "uuid")
+                rows.append((line_no, "", v1_exp, role, cleaned, 0.0))
     except Exception:
         return None
     return rows
