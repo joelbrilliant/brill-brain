@@ -48,6 +48,7 @@ from brill_brain.store import (
     make_tombstone_content_hash_in_tx,
     make_unlinked_hint_key_in_tx,
     mark_pending_physical_scrub_in_tx,
+    migrate_legacy_unlinked_hints_in_tx,
     read_vault_hmac_key,
     record_erased_phrase_tombstones_in_tx,
     tombstone_content_hashes_for_lookup,
@@ -2759,6 +2760,7 @@ def commit_edit_apply(
     forget_canaries: list[str] = []
     forget_canaries_by_hint: dict[str, list[str]] = {}
     forget_whole_link_canaries_by_sid: dict[str, list[str]] = {}
+    forget_digit_by_sid: dict[str, list[str]] = {}
     forget_any_trivial = False
     forget_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
     had_forgets = False
@@ -3446,13 +3448,31 @@ def commit_edit_apply(
                 hist_sources = {str(r["source_id"]) for r in hist_rows_f if r["source_id"]}
                 ov_sources = {str(r["source_id"]) for r in ov_rows_f if r["source_id"]}
                 all_sources = {str(live["source_id"]), *hist_sources, *ov_sources, *wl_sources_f}
-                f_links, f_src_canaries = _collect_source_links_and_canaries(con, all_sources)
+                md_vals_by_src_f: dict[str, list[str]] = {}
+                cur_sid_mf = str(live["source_id"] or "")
+                if cur_sid_mf:
+                    md_vals_by_src_f.setdefault(cur_sid_mf, []).extend([v for v in (live_val, live_quote) if v and v != REDACTED_MARKER])
+                for hr in hist_rows_f:
+                    hs_f = str(hr["source_id"] or "")
+                    ov_mf = str(hr["old_value"] or "")
+                    if hs_f and ov_mf and ov_mf != REDACTED_MARKER:
+                        md_vals_by_src_f.setdefault(hs_f, []).append(ov_mf)
+                for ovr in ov_rows_f:
+                    os_f = str(ovr["source_id"] or "")
+                    if os_f:
+                        md_vals_by_src_f.setdefault(os_f, []).extend(
+                            [v for v in (str(ovr["value"] or ""), str(ovr["quote"] or "")) if v and v != REDACTED_MARKER]
+                        )
+                f_links, f_src_canaries = _collect_source_links_and_canaries(
+                    con,
+                    all_sources,
+                    values_by_source_id=md_vals_by_src_f,
+                    out_whole_by_sid=forget_whole_link_canaries_by_sid,
+                    out_digit_by_sid=forget_digit_by_sid,
+                )
                 forget_links.extend(f_links)
                 forget_canaries.extend(f_src_canaries)
                 item_f_cans.extend(f_src_canaries)
-                for fl_r in f_links:
-                    if "#" not in fl_r and ":" in fl_r:
-                        forget_whole_link_canaries_by_sid.setdefault(fl_r.strip(), []).extend(item_f_cans)
                 if cfg.scope in ("personal", "work") and item_f_cans:
                     forget_canaries_by_hint[make_unlinked_hint_key_in_tx(con, space=sp, target_id=fkey)] = item_f_cans
 
@@ -3596,13 +3616,26 @@ def commit_edit_apply(
                         pass
                 hist_sources = {str(r["source_id"]) for r in hist_rows_r if r["source_id"]}
                 all_sources = {str(live["source_id"]), *hist_sources, *wl_sources_r}
-                r_links, r_src_canaries = _collect_source_links_and_canaries(con, all_sources)
+                md_vals_by_src_r: dict[str, list[str]] = {}
+                cur_sid_mr = str(live["source_id"] or "")
+                if cur_sid_mr:
+                    md_vals_by_src_r.setdefault(cur_sid_mr, []).extend([v for v in (raw_body_r, raw_title_r) if v and v != REDACTED_MARKER])
+                for hr in hist_rows_r:
+                    hs_r = str(hr["source_id"] or "")
+                    if hs_r:
+                        md_vals_by_src_r.setdefault(hs_r, []).extend(
+                            [v for v in (str(hr["old_body"] or ""), str(hr["old_title"] or "")) if v and v != REDACTED_MARKER]
+                        )
+                r_links, r_src_canaries = _collect_source_links_and_canaries(
+                    con,
+                    all_sources,
+                    values_by_source_id=md_vals_by_src_r,
+                    out_whole_by_sid=forget_whole_link_canaries_by_sid,
+                    out_digit_by_sid=forget_digit_by_sid,
+                )
                 forget_links.extend(r_links)
                 forget_canaries.extend(r_src_canaries)
                 item_r_cans.extend(r_src_canaries)
-                for rl_r in r_links:
-                    if "#" not in rl_r and ":" in rl_r:
-                        forget_whole_link_canaries_by_sid.setdefault(rl_r.strip(), []).extend(item_r_cans)
                 if cfg.scope in ("personal", "work") and item_r_cans:
                     forget_canaries_by_hint[make_unlinked_hint_key_in_tx(con, space=sp, target_id=rid)] = item_r_cans
 
@@ -3659,6 +3692,7 @@ def commit_edit_apply(
         if had_forgets:
             if cfg.scope in ("personal", "work"):
                 get_or_create_vault_hmac_key(con)
+                migrate_legacy_unlinked_hints_in_tx(con)
                 if forget_links:
                     _mirror_linked_turn_tombstones_in_tx(
                         con,
@@ -3684,23 +3718,27 @@ def commit_edit_apply(
                             fh_m = _filter_erasure_canaries(hvals_m)
                             if hk_m and fh_m:
                                 md_pending_hints[hk_m] = compute_canary_hmacs_in_tx(con, fh_m)
-                    md_whole_hmacs: dict[str, list[list[object]]] = {}
-                    for wsid_m, wcans_m in forget_whole_link_canaries_by_sid.items():
-                        fw_m = _filter_erasure_canaries(wcans_m)
-                        if wsid_m and fw_m:
-                            md_whole_hmacs[wsid_m] = compute_canary_hmacs_in_tx(con, fw_m)
+                    md_whole_hmacs: dict[str, list[list[object]]] = {
+                        wsid_m: compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(wcans_m))
+                        for wsid_m, wcans_m in forget_whole_link_canaries_by_sid.items()
+                        if wsid_m
+                    }
                     filt_md_cans = _filter_erasure_canaries(forget_canaries)
-                    digit_vals_md = [v for v in filt_md_cans if len(v) >= 4 and any(ch.isdigit() for ch in v)]
-                    digit_hmacs_md = compute_canary_hmacs_in_tx(con, digit_vals_md) if (purge_mode == "linked" and forget_links and digit_vals_md) else []
+                    md_digit_by_sid: dict[str, list[list[object]]] = {}
+                    if purge_mode == "linked":
+                        for dsid_m, dcans_m in forget_digit_by_sid.items():
+                            d_only_m = [v for v in _filter_erasure_canaries(dcans_m) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                            if dsid_m and d_only_m:
+                                md_digit_by_sid[dsid_m] = compute_canary_hmacs_in_tx(con, d_only_m)
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
-                        linked_refs=[str(r).split("|hmac:", 1)[0] for r in forget_links],
+                        linked_refs=list(forget_links),
                         purge_mode=purge_mode,
                         needs_substring_scan=(purge_mode == "matching" and bool(filt_md_cans)),
                         canary_hmacs=compute_canary_hmacs_in_tx(con, filt_md_cans),
                         hint_entries=md_pending_hints or None,
                         whole_link_hmacs_by_sid=md_whole_hmacs or None,
-                        digit_echo_hmacs=digit_hmacs_md,
+                        digit_echo_hmacs_by_sid=md_digit_by_sid or None,
                     )
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
@@ -3735,6 +3773,7 @@ def commit_edit_apply(
             has_unverifiable_trivial=forget_any_trivial,
             hint_canaries_by_key=forget_canaries_by_hint if purge_mode == "linked" else None,
             whole_link_canaries_by_sid=forget_whole_link_canaries_by_sid or None,
+            digit_echo_canaries_by_sid=forget_digit_by_sid or None,
         )
         overview_path = root / "OVERVIEW.md"
     else:

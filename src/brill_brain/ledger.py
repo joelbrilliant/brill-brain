@@ -34,6 +34,7 @@ from brill_brain.store import (
     make_unlinked_hint_key_in_tx,
     make_unlinked_hint_key_ro,
     mark_pending_physical_scrub_in_tx,
+    migrate_legacy_unlinked_hints_in_tx,
     read_vault_hmac_key,
     record_erased_phrase_tombstones_in_tx,
     record_raw_phrase_hmacs_in_tx,
@@ -280,24 +281,38 @@ def _filter_erasure_canaries(raw_values: list[str] | tuple[str, ...]) -> list[st
 def _collect_source_links_and_canaries(
     con: sqlite3.Connection,
     source_ids: set[str],
+    *,
+    values_by_source_id: dict[str, list[str]] | None = None,
+    out_whole_by_sid: dict[str, list[str]] | None = None,
+    out_digit_by_sid: dict[str, list[str]] | None = None,
 ) -> tuple[list[str], list[str]]:
     clean_ids = sorted(sid for sid in source_ids if sid)
     if not clean_ids:
         return [], []
     ph = ",".join("?" for _ in clean_ids)
     rows = con.execute(
-        f"SELECT kind, location, content FROM sources WHERE id IN ({ph}) AND redacted_at IS NULL",
+        f"SELECT id, kind, location, content FROM sources WHERE id IN ({ph}) AND redacted_at IS NULL",
         clean_ids,
     ).fetchall()
     links: list[str] = []
     canaries: list[str] = []
     for r in rows:
+        src_id = str(r["id"])
         loc = str(r["location"] or "").strip()
-        if loc and (str(r["kind"]) == "session" or _PROMOTED_SESSION_LINK_RE.match(loc)):
-            links.append(loc)
         txt = str(r["content"] or "").strip()
         if txt:
             canaries.append(txt)
+        if loc and (str(r["kind"]) == "session" or _PROMOTED_SESSION_LINK_RE.match(loc)):
+            links.append(loc)
+            per_src_vals = list((values_by_source_id or {}).get(src_id, ()))
+            if txt:
+                per_src_vals.append(txt)
+            sid_base = loc.split("#", 1)[0].strip()
+            if "#" not in loc and ":" in sid_base and out_whole_by_sid is not None:
+                # Always register sid_base even if per_src_vals is empty/trivial so it never inherits another session's matchers!
+                out_whole_by_sid.setdefault(sid_base, []).extend(per_src_vals)
+            if ":" in sid_base and out_digit_by_sid is not None:
+                out_digit_by_sid.setdefault(sid_base, []).extend(per_src_vals)
     return links, canaries
 
 
@@ -479,15 +494,17 @@ def _scan_decoded_dbs_for_canaries(
         pass
 
     if has_hmacs:
-        ov_path = Path(instance_dir).expanduser().resolve() / "OVERVIEW.md"
-        if ov_path.is_file() and not ov_path.is_symlink():
-            try:
-                ov_txt = ov_path.read_text(encoding="utf-8", errors="ignore")
-                if _text_hits_erased_phrase(ov_txt, hmac_key, canary_hmacs or {}):
-                    total_hits += 1
-                    hit_files.append("OVERVIEW.md")
-            except OSError:
-                pass
+        root_p = Path(instance_dir).expanduser().resolve()
+        for text_fname in ("OVERVIEW.md", "ROUTER.md", "brain.toml", ".deadletter.jsonl"):
+            tf_path = root_p / text_fname
+            if tf_path.is_file() and not tf_path.is_symlink():
+                try:
+                    tf_txt = tf_path.read_text(encoding="utf-8", errors="ignore")
+                    if _text_hits_erased_phrase(tf_txt, hmac_key, canary_hmacs or {}):
+                        total_hits += 1
+                        hit_files.append(text_fname)
+                except OSError:
+                    pass
 
     return total_hits, hit_files
 
@@ -627,6 +644,7 @@ def _finalize_forget_everywhere(
     has_unverifiable_trivial: bool = False,
     hint_canaries_by_key: dict[str, list[str]] | None = None,
     whole_link_canaries_by_sid: dict[str, list[str]] | None = None,
+    digit_echo_canaries_by_sid: dict[str, list[str]] | None = None,
     followup_target_hmacs: dict[int, set[str]] | None = None,
     clear_hint_keys: list[str] | tuple[str, ...] = (),
 ) -> dict:
@@ -733,7 +751,7 @@ def _finalize_forget_everywhere(
 
         purged_sids: list[str] = []
         forgotten_turns: list[tuple[str, str, str]] = []
-        clear_tomb_hash_turns: list[tuple[str, str]] = []
+        clear_tomb_hashes: list[tuple[str, str]] = []
         extra_scrubbed_all: list[str] = []
         extra_scrubbed_matching: list[str] = []
         retry_hints_to_save: dict[str, list[list[object]]] = {}
@@ -841,7 +859,7 @@ def _finalize_forget_everywhere(
                             pe_whole_map = {
                                 str(wsid): _hmac_pairs_to_map(wpairs)
                                 for wsid, wpairs in pe["whole_link_hmacs_by_sid"].items()
-                                if wsid and wpairs
+                                if wsid
                             }
                         pres = scrub_sessions_for_forget(
                             root,
@@ -853,12 +871,14 @@ def _finalize_forget_everywhere(
                             whole_link_hmacs_by_sid=pe_whole_map,
                         )
                         sessions_scrub_ok = bool(sessions_scrub_ok and pres.get("physical_scrub_complete", True))
+                        if pres.get("legacy_positional_unverified"):
+                            has_unverifiable_trivial = True
                         turns_scrubbed += int(pres.get("turns_scrubbed", 0))
                         scrubbed_sids_set.update(pres.get("scrubbed_session_ids") or ())
                         scrubbed_turn_ids.extend(pres.get("scrubbed_turn_ids") or ())
                         purged_sids.extend(pres.get("purged_session_ids") or ())
                         forgotten_turns.extend(pres.get("forgotten_turn_records") or ())
-                        clear_tomb_hash_turns.extend(pres.get("clear_tombstone_hash_turns") or ())
+                        clear_tomb_hashes.extend(pres.get("clear_tombstone_hashes") or ())
                         p_unlinked = list(pres.get("unlinked_session_matches") or ())
                         unlinked_session_matches.extend(p_unlinked)
                         extra_scrubbed_all.extend(pres.get("scrubbed_texts") or ())
@@ -867,11 +887,19 @@ def _finalize_forget_everywhere(
                             for hk_p, hp_p in pe["hint_entries"].items():
                                 if hk_p and hp_p:
                                     retry_hints_to_save[str(hk_p)] = list(hp_p)
-                        if pres.get("physical_scrub_complete", True) and pe.get("digit_echo_hmacs"):
-                            for lsid_p in _linked_session_ids(pe_refs):
-                                has_surv_p = any(m == lsid_p or m.startswith(f"{lsid_p}#") for m in p_unlinked)
-                                if not has_surv_p:
-                                    retry_digit_echo_entries.append((lsid_p, list(pe.get("digit_echo_hmacs") or ())))
+                        if pres.get("physical_scrub_complete", True):
+                            if isinstance(pe.get("digit_echo_hmacs_by_sid"), dict):
+                                for lsid_p, dp_list in pe["digit_echo_hmacs_by_sid"].items():
+                                    if not lsid_p or not dp_list:
+                                        continue
+                                    has_surv_p = any(m == lsid_p or m.startswith(f"{lsid_p}#") for m in p_unlinked)
+                                    if not has_surv_p:
+                                        retry_digit_echo_entries.append((str(lsid_p), list(dp_list)))
+                            elif pe.get("digit_echo_hmacs"):
+                                for lsid_p in _linked_session_ids(pe_refs):
+                                    has_surv_p = any(m == lsid_p or m.startswith(f"{lsid_p}#") for m in p_unlinked)
+                                    if not has_surv_p:
+                                        retry_digit_echo_entries.append((lsid_p, list(pe.get("digit_echo_hmacs") or ())))
                     _merge_hmac_maps(verify_canary_hmacs, pe_hmacs)
                     if pe_gen:
                         prior_clearable_gens.add(pe_gen)
@@ -886,6 +914,8 @@ def _finalize_forget_everywhere(
                     whole_link_canaries_by_sid=whole_link_canaries_by_sid,
                 )
                 sessions_scrub_ok = bool(sessions_scrub_ok and sres.get("physical_scrub_complete", True))
+                if sres.get("legacy_positional_unverified"):
+                    has_unverifiable_trivial = True
                 turns_scrubbed += int(sres.get("turns_scrubbed", 0))
                 scrubbed_sids_set.update(sres.get("scrubbed_session_ids") or ())
                 scrubbed_session_ids = sorted(scrubbed_sids_set)
@@ -893,8 +923,24 @@ def _finalize_forget_everywhere(
                 scrubbed_turn_ids.extend(sres.get("scrubbed_turn_ids") or ())
                 purged_sids.extend(sres.get("purged_session_ids") or ())
                 forgotten_turns.extend(sres.get("forgotten_turn_records") or ())
-                clear_tomb_hash_turns.extend(sres.get("clear_tombstone_hash_turns") or ())
-                unlinked_session_matches = list(dict.fromkeys([*unlinked_session_matches, *(sres.get("unlinked_session_matches") or ())]))
+                clear_tomb_hashes.extend(sres.get("clear_tombstone_hashes") or ())
+                scrubbed_turn_set = set(scrubbed_turn_ids)
+                purged_sids_set = set(purged_sids)
+                title_scrubbed_sids_set = set(sres.get("title_scrubbed_session_ids") or ())
+                # Drop any stale unlinked_session_matches that were subsequently scrubbed by this same matching call!
+                raw_unlinked = list(dict.fromkeys([*unlinked_session_matches, *(sres.get("unlinked_session_matches") or ())]))
+                if mode == "matching" and (scrubbed_turn_set or purged_sids_set or title_scrubbed_sids_set):
+                    unlinked_session_matches = [
+                        m for m in raw_unlinked
+                        if (
+                            m not in scrubbed_turn_set
+                            and m not in purged_sids_set
+                            and m not in title_scrubbed_sids_set
+                            and m.split("#", 1)[0] not in purged_sids_set
+                        )
+                    ]
+                else:
+                    unlinked_session_matches = raw_unlinked
                 sres_texts = list(sres.get("scrubbed_texts") or ())
                 extra_scrubbed_all.extend(sres_texts)
                 if mode == "matching":
@@ -929,16 +975,18 @@ def _finalize_forget_everywhere(
                         sid_e, enc_k = tid_e.split("#key:", 1)
                         dec_k, h12_e = _parse_sess_key_spec(enc_k)
                         fm_r = scon_bf.execute(
-                            "SELECT content_sha256 FROM forgotten_messages WHERE session_fk = ? AND msg_key = ? AND content_sha256 != ''",
+                            "SELECT content_sha256 FROM forgotten_messages WHERE session_fk = ? AND msg_key = ? AND content_sha256 != '' AND content_sha256 != '_sibling_kept_'",
                             (sid_e, dec_k),
                         ).fetchone()
                         if fm_r is None and h12_e:
                             fm_r = scon_bf.execute(
-                                "SELECT content_sha256 FROM forgotten_messages WHERE session_fk = ? AND (msg_key = ? OR msg_key LIKE ?) AND content_sha256 != ''",
+                                "SELECT content_sha256 FROM forgotten_messages WHERE session_fk = ? AND (msg_key = ? OR msg_key LIKE ?) AND content_sha256 != '' AND content_sha256 != '_sibling_kept_'",
                                 (sid_e, f"{dec_k}~{h12_e}", f"{dec_k}~{h12_e}~%"),
                             ).fetchone()
                         if fm_r and fm_r["content_sha256"]:
-                            backfill_turn_hashes.append((str(fm_r["content_sha256"]), str(etr["space"]), tid_e))
+                            bf_ch = str(fm_r["content_sha256"])
+                            if (sid_e, bf_ch) not in set(clear_tomb_hashes):
+                                backfill_turn_hashes.append((bf_ch, str(etr["space"]), tid_e))
                 finally:
                     scon_bf.close()
         except sqlite3.Error:
@@ -953,45 +1001,39 @@ def _finalize_forget_everywhere(
         rcon = connect_rw(root)
         try:
             matching_phrase_vals = _filter_erasure_canaries([*raw_canaries, *extra_scrubbed_matching]) if mode == "matching" else []
-            linked_echo_sids: list[str] = []
-            linked_digit_vals: list[str] = []
-            if mode == "linked" and sessions_scrub_ok and linked_refs and raw_canaries:
-                linked_digit_vals = [
-                    v for v in _filter_erasure_canaries(list(raw_canaries))
-                    if len(v) >= 4 and any(ch.isdigit() for ch in v)
-                ]
-                if linked_digit_vals:
-                    for lsid in _linked_session_ids(linked_refs):
+            linked_echo_by_sid: dict[str, list[str]] = {}
+            if mode == "linked" and sessions_scrub_ok and linked_refs:
+                if digit_echo_canaries_by_sid is not None:
+                    for lsid, dvals in digit_echo_canaries_by_sid.items():
+                        filt_d = [v for v in _filter_erasure_canaries(dvals) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                        if not filt_d:
+                            continue
                         has_surviving_in_lsid = any(
                             m == lsid or m.startswith(f"{lsid}#") for m in unlinked_session_matches
                         )
                         if not has_surviving_in_lsid:
-                            linked_echo_sids.append(lsid)
-            if purged_sids or forgotten_turns or clear_tomb_hash_turns or backfill_turn_hashes or matching_phrase_vals or linked_echo_sids or retry_digit_echo_entries:
+                            linked_echo_by_sid[lsid] = filt_d
+                elif raw_canaries:
+                    filt_d_all = [v for v in _filter_erasure_canaries(list(raw_canaries)) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                    if filt_d_all:
+                        for lsid in _linked_session_ids(linked_refs):
+                            has_surviving_in_lsid = any(
+                                m == lsid or m.startswith(f"{lsid}#") for m in unlinked_session_matches
+                            )
+                            if not has_surviving_in_lsid:
+                                linked_echo_by_sid[lsid] = filt_d_all
+            if purged_sids or forgotten_turns or clear_tomb_hashes or backfill_turn_hashes or matching_phrase_vals or linked_echo_by_sid or retry_digit_echo_entries:
                 rcon.execute("BEGIN IMMEDIATE")
-                for c_sid, c_mkey in clear_tomb_hash_turns:
-                    tid_c = f"{c_sid}#key:{quote(c_mkey, safe=':_-.')}"
+                for c_sid, c_hash in clear_tomb_hashes:
                     rcon.execute(
                         """
                         UPDATE content_tombstones
                         SET content_sha256 = ''
                         WHERE space = ? AND target_type = 'session'
-                          AND (target_id = ? OR target_id LIKE ?)
+                          AND (target_id = ? OR target_id LIKE ?) AND content_sha256 = ?
                         """,
-                        (space, tid_c, f"{tid_c}@%"),
+                        (space, c_sid, f"{c_sid}#%", c_hash),
                     )
-                    if "~" in c_mkey:
-                        base_c = c_mkey.split("~", 1)[0]
-                        tid_bc = f"{c_sid}#key:{quote(base_c, safe=':_-.')}"
-                        rcon.execute(
-                            """
-                            UPDATE content_tombstones
-                            SET content_sha256 = ''
-                            WHERE space = ? AND target_type = 'session'
-                              AND (target_id = ? OR target_id LIKE ?)
-                            """,
-                            (space, tid_bc, f"{tid_bc}@%"),
-                        )
                 for bf_hash, bf_sp, bf_tid in backfill_turn_hashes:
                     rcon.execute(
                         """
@@ -1046,12 +1088,12 @@ def _finalize_forget_everywhere(
                         include_plain_single_words=True,
                         session_fk="",
                     )
-                if linked_echo_sids and linked_digit_vals:
-                    for lsid in linked_echo_sids:
+                if linked_echo_by_sid:
+                    for lsid, lvals in linked_echo_by_sid.items():
                         record_erased_phrase_tombstones_in_tx(
                             rcon,
                             space=space,
-                            values=linked_digit_vals,
+                            values=lvals,
                             now=now,
                             include_plain_single_words=False,
                             session_fk=lsid,
@@ -3519,6 +3561,8 @@ def _redact_fact_in_tx(
     now: str,
     out_links: list[str] | None = None,
     out_canaries: list[str] | None = None,
+    out_whole_by_sid: dict[str, list[str]] | None = None,
+    out_digit_by_sid: dict[str, list[str]] | None = None,
 ) -> int:
     fspace = str(fact_row["space"])
     fkey = str(fact_row["key"])
@@ -3527,7 +3571,7 @@ def _redact_fact_in_tx(
     primary_chash = make_tombstone_content_hash_in_tx(con, raw_val)
     subj_hash = fact_slot_tombstone_hash(fkey)
 
-    # Collect non-trivial erased content hashes (current, historical, and cascaded overrides) BEFORE blanking!
+    # Collect non-trivial erased content hashes AND exact per-source values BEFORE blanking!
     hist_rows = con.execute(
         "SELECT old_value, new_value, source_id FROM fact_history WHERE space = ? AND fact_key = ?",
         (fspace, fkey),
@@ -3538,10 +3582,18 @@ def _redact_fact_in_tx(
     ).fetchall()
     extra_hashes: set[str] = set()
     phrase_vals: list[str] = [raw_val] if raw_val and raw_val != REDACTED_MARKER else []
+    vals_by_src: dict[str, list[str]] = {}
+    cur_sid_f = str(fact_row["source_id"] or "")
+    if cur_sid_f:
+        vals_by_src.setdefault(cur_sid_f, []).extend([v for v in (raw_val, raw_quote) if v and v != REDACTED_MARKER])
     if out_canaries is not None:
         out_canaries.extend([raw_val, raw_quote])
     for hr in hist_rows:
-        for val_s in (str(hr["old_value"] or ""), str(hr["new_value"] or "")):
+        h_sid = str(hr["source_id"] or "")
+        ov_s = str(hr["old_value"] or "")
+        if h_sid and ov_s and ov_s != REDACTED_MARKER:
+            vals_by_src.setdefault(h_sid, []).append(ov_s)
+        for val_s in (ov_s, str(hr["new_value"] or "")):
             if out_canaries is not None and val_s:
                 out_canaries.append(val_s)
             if val_s and val_s != REDACTED_MARKER and not is_trivial_scalar_value(val_s):
@@ -3552,6 +3604,9 @@ def _redact_fact_in_tx(
     for ovr in ov_rows:
         val_s = str(ovr["value"] or "")
         q_s = str(ovr["quote"] or "")
+        o_sid = str(ovr["source_id"] or "")
+        if o_sid:
+            vals_by_src.setdefault(o_sid, []).extend([v for v in (val_s, q_s) if v and v != REDACTED_MARKER])
         if out_canaries is not None:
             if val_s:
                 out_canaries.append(val_s)
@@ -3604,8 +3659,14 @@ def _redact_fact_in_tx(
     hist_sources = {str(r["source_id"]) for r in hist_rows if r["source_id"]}
     ov_sources = {str(r["source_id"]) for r in ov_rows if r["source_id"]}
     all_sources = {str(fact_row["source_id"]), *hist_sources, *ov_sources, *wl_sources}
-    if out_links is not None or out_canaries is not None:
-        s_links, s_canaries = _collect_source_links_and_canaries(con, all_sources)
+    if out_links is not None or out_canaries is not None or out_whole_by_sid is not None or out_digit_by_sid is not None:
+        s_links, s_canaries = _collect_source_links_and_canaries(
+            con,
+            all_sources,
+            values_by_source_id=vals_by_src,
+            out_whole_by_sid=out_whole_by_sid,
+            out_digit_by_sid=out_digit_by_sid,
+        )
         if out_links is not None:
             out_links.extend(s_links)
         if out_canaries is not None:
@@ -3655,6 +3716,8 @@ def _redact_record_in_tx(
     now: str,
     out_links: list[str] | None = None,
     out_canaries: list[str] | None = None,
+    out_whole_by_sid: dict[str, list[str]] | None = None,
+    out_digit_by_sid: dict[str, list[str]] | None = None,
 ) -> int:
     rspace = str(rec_row["space"])
     rid = str(rec_row["id"])
@@ -3671,11 +3734,18 @@ def _redact_record_in_tx(
     ).fetchall()
     extra_hashes: set[str] = set()
     phrase_vals_r: list[str] = [v for v in (raw_body, raw_title) if v and v != REDACTED_MARKER]
+    vals_by_src_r: dict[str, list[str]] = {}
+    cur_sid_r = str(rec_row["source_id"] or "")
+    if cur_sid_r:
+        vals_by_src_r.setdefault(cur_sid_r, []).extend([v for v in (raw_body, raw_title) if v and v != REDACTED_MARKER])
     if out_canaries is not None:
         out_canaries.extend([raw_body, raw_title])
     for hr in hist_rows:
         ob = str(hr["old_body"] or "")
         ot = str(hr["old_title"] or "")
+        h_sid_r = str(hr["source_id"] or "")
+        if h_sid_r:
+            vals_by_src_r.setdefault(h_sid_r, []).extend([v for v in (ob, ot) if v and v != REDACTED_MARKER])
         if out_canaries is not None:
             if ob:
                 out_canaries.append(ob)
@@ -3726,8 +3796,14 @@ def _redact_record_in_tx(
             pass
     hist_sources = {str(r["source_id"]) for r in hist_rows if r["source_id"]}
     all_sources = {str(rec_row["source_id"]), *hist_sources, *wl_sources}
-    if out_links is not None or out_canaries is not None:
-        s_links, s_canaries = _collect_source_links_and_canaries(con, all_sources)
+    if out_links is not None or out_canaries is not None or out_whole_by_sid is not None or out_digit_by_sid is not None:
+        s_links, s_canaries = _collect_source_links_and_canaries(
+            con,
+            all_sources,
+            values_by_source_id=vals_by_src_r,
+            out_whole_by_sid=out_whole_by_sid,
+            out_digit_by_sid=out_digit_by_sid,
+        )
         if out_links is not None:
             out_links.extend(s_links)
         if out_canaries is not None:
@@ -4419,6 +4495,10 @@ def forget(
             followup_hmacs_f: dict[int, set[str]] | None = None
             clear_hints_f: list[str] = []
             hint_key_f = make_unlinked_hint_key_in_tx(con, space=fspace, target_id=target) if cfg.scope in ("personal", "work") else ""
+            if cfg.scope in ("personal", "work"):
+                migrate_legacy_unlinked_hints_in_tx(con)
+            whole_by_sid_f: dict[str, list[str]] = {}
+            digit_by_sid_f: dict[str, list[str]] = {}
             version = _redact_fact_in_tx(
                 con,
                 fact,
@@ -4427,6 +4507,8 @@ def forget(
                 now=now,
                 out_links=linked_refs,
                 out_canaries=raw_canaries,
+                out_whole_by_sid=whole_by_sid_f,
+                out_digit_by_sid=digit_by_sid_f,
             )
             if cfg.scope in ("personal", "work"):
                 get_or_create_vault_hmac_key(con)
@@ -4449,19 +4531,17 @@ def forget(
                         include_plain_single_words=True,
                         session_fk="",
                     )
-                if fact_was_forgotten and purge_mode == "matching" and not filt_canaries_f:
-                    hint_pairs_f = get_unlinked_forget_hint(con, hint_key_f)
-                    if not hint_pairs_f:
-                        for pe_h in list_pending_session_scrubs(con):
-                            he_map = pe_h.get("hint_entries")
-                            if isinstance(he_map, dict) and hint_key_f in he_map and he_map[hint_key_f]:
-                                hint_pairs_f = list(he_map[hint_key_f])
-                                break
+                if purge_mode == "matching":
+                    hint_pairs_f = list(get_unlinked_forget_hint(con, hint_key_f))
+                    for pe_h in list_pending_session_scrubs(con):
+                        he_map = pe_h.get("hint_entries")
+                        if isinstance(he_map, dict) and hint_key_f in he_map and he_map[hint_key_f]:
+                            hint_pairs_f.extend(list(he_map[hint_key_f]))
                     if hint_pairs_f:
                         followup_hmacs_f = _hmac_pairs_to_map(hint_pairs_f)
                         clear_hints_f.append(hint_key_f)
                         record_raw_phrase_hmacs_in_tx(con, space=fspace, hmac_pairs=hint_pairs_f, now=now, session_fk="")
-                        if has_sessions_archive:
+                        if has_sessions_archive and not (linked_refs or filt_canaries_f):
                             pending_sess_gen = add_pending_session_scrub_in_tx(
                                 con,
                                 linked_refs=[],
@@ -4469,18 +4549,31 @@ def forget(
                                 needs_substring_scan=True,
                                 canary_hmacs=hint_pairs_f,
                             )
-                elif has_sessions_archive and (linked_refs or purge_mode != "linked"):
+                if pending_sess_gen is None and has_sessions_archive and (linked_refs or purge_mode != "linked"):
                     c_hmacs_f = compute_canary_hmacs_in_tx(con, filt_canaries_f)
-                    digit_vals_f = [v for v in filt_canaries_f if len(v) >= 4 and any(ch.isdigit() for ch in v)]
-                    digit_hmacs_f = compute_canary_hmacs_in_tx(con, digit_vals_f) if (purge_mode == "linked" and linked_refs and digit_vals_f) else []
+                    if followup_hmacs_f:
+                        for tc_fh, s_fh in followup_hmacs_f.items():
+                            for mac_fh in s_fh:
+                                c_hmacs_f.append([tc_fh, mac_fh])
+                    whole_hmacs_f: dict[str, list[list[object]]] = {
+                        wsid: compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(wcans))
+                        for wsid, wcans in whole_by_sid_f.items()
+                    }
+                    digit_hmacs_by_sid_f: dict[str, list[list[object]]] = {}
+                    if purge_mode == "linked":
+                        for dsid, dcans in digit_by_sid_f.items():
+                            d_only = [v for v in _filter_erasure_canaries(dcans) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                            if d_only:
+                                digit_hmacs_by_sid_f[dsid] = compute_canary_hmacs_in_tx(con, d_only)
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
-                        linked_refs=[_strip_ref_hmac(r) for r in linked_refs],
+                        linked_refs=list(linked_refs),
                         purge_mode=purge_mode,
-                        needs_substring_scan=(purge_mode == "matching" and bool(filt_canaries_f)),
+                        needs_substring_scan=(purge_mode == "matching" and bool(filt_canaries_f or followup_hmacs_f)),
                         canary_hmacs=c_hmacs_f,
                         hint_entries={hint_key_f: c_hmacs_f} if (purge_mode == "linked" and not fact_was_forgotten and c_hmacs_f) else None,
-                        digit_echo_hmacs=digit_hmacs_f,
+                        whole_link_hmacs_by_sid=whole_hmacs_f or None,
+                        digit_echo_hmacs_by_sid=digit_hmacs_by_sid_f or None,
                     )
             scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending fact physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
@@ -4518,6 +4611,8 @@ def forget(
                 current_pending_gen=pending_sess_gen,
                 has_unverifiable_trivial=fact_val_trivial,
                 hint_canaries_by_key={hint_key_f: list(raw_canaries)} if (purge_mode == "linked" and not fact_was_forgotten and raw_canaries) else None,
+                whole_link_canaries_by_sid=whole_by_sid_f or None,
+                digit_echo_canaries_by_sid=digit_by_sid_f or None,
                 followup_target_hmacs=followup_hmacs_f,
                 clear_hint_keys=clear_hints_f,
             )
@@ -4537,6 +4632,10 @@ def forget(
             followup_hmacs_r: dict[int, set[str]] | None = None
             clear_hints_r: list[str] = []
             hint_key_r = make_unlinked_hint_key_in_tx(con, space=rspace, target_id=target) if cfg.scope in ("personal", "work") else ""
+            if cfg.scope in ("personal", "work"):
+                migrate_legacy_unlinked_hints_in_tx(con)
+            whole_by_sid_r: dict[str, list[str]] = {}
+            digit_by_sid_r: dict[str, list[str]] = {}
             version = _redact_record_in_tx(
                 con,
                 rec,
@@ -4545,6 +4644,8 @@ def forget(
                 now=now,
                 out_links=linked_refs,
                 out_canaries=raw_canaries,
+                out_whole_by_sid=whole_by_sid_r,
+                out_digit_by_sid=digit_by_sid_r,
             )
             if cfg.scope in ("personal", "work"):
                 get_or_create_vault_hmac_key(con)
@@ -4567,19 +4668,17 @@ def forget(
                         include_plain_single_words=True,
                         session_fk="",
                     )
-                if rec_was_forgotten and purge_mode == "matching" and not filt_canaries_r:
-                    hint_pairs_r = get_unlinked_forget_hint(con, hint_key_r)
-                    if not hint_pairs_r:
-                        for pe_h in list_pending_session_scrubs(con):
-                            he_map = pe_h.get("hint_entries")
-                            if isinstance(he_map, dict) and hint_key_r in he_map and he_map[hint_key_r]:
-                                hint_pairs_r = list(he_map[hint_key_r])
-                                break
+                if purge_mode == "matching":
+                    hint_pairs_r = list(get_unlinked_forget_hint(con, hint_key_r))
+                    for pe_h in list_pending_session_scrubs(con):
+                        he_map = pe_h.get("hint_entries")
+                        if isinstance(he_map, dict) and hint_key_r in he_map and he_map[hint_key_r]:
+                            hint_pairs_r.extend(list(he_map[hint_key_r]))
                     if hint_pairs_r:
                         followup_hmacs_r = _hmac_pairs_to_map(hint_pairs_r)
                         clear_hints_r.append(hint_key_r)
                         record_raw_phrase_hmacs_in_tx(con, space=rspace, hmac_pairs=hint_pairs_r, now=now, session_fk="")
-                        if has_sessions_archive:
+                        if has_sessions_archive and not (linked_refs or filt_canaries_r):
                             pending_sess_gen = add_pending_session_scrub_in_tx(
                                 con,
                                 linked_refs=[],
@@ -4587,18 +4686,31 @@ def forget(
                                 needs_substring_scan=True,
                                 canary_hmacs=hint_pairs_r,
                             )
-                elif has_sessions_archive and (linked_refs or purge_mode != "linked"):
+                if pending_sess_gen is None and has_sessions_archive and (linked_refs or purge_mode != "linked"):
                     c_hmacs_r = compute_canary_hmacs_in_tx(con, filt_canaries_r)
-                    digit_vals_r = [v for v in filt_canaries_r if len(v) >= 4 and any(ch.isdigit() for ch in v)]
-                    digit_hmacs_r = compute_canary_hmacs_in_tx(con, digit_vals_r) if (purge_mode == "linked" and linked_refs and digit_vals_r) else []
+                    if followup_hmacs_r:
+                        for tc_rh, s_rh in followup_hmacs_r.items():
+                            for mac_rh in s_rh:
+                                c_hmacs_r.append([tc_rh, mac_rh])
+                    whole_hmacs_r: dict[str, list[list[object]]] = {
+                        wsid: compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(wcans))
+                        for wsid, wcans in whole_by_sid_r.items()
+                    }
+                    digit_hmacs_by_sid_r: dict[str, list[list[object]]] = {}
+                    if purge_mode == "linked":
+                        for dsid, dcans in digit_by_sid_r.items():
+                            d_only = [v for v in _filter_erasure_canaries(dcans) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                            if d_only:
+                                digit_hmacs_by_sid_r[dsid] = compute_canary_hmacs_in_tx(con, d_only)
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
-                        linked_refs=[_strip_ref_hmac(r) for r in linked_refs],
+                        linked_refs=list(linked_refs),
                         purge_mode=purge_mode,
-                        needs_substring_scan=(purge_mode == "matching" and bool(filt_canaries_r)),
+                        needs_substring_scan=(purge_mode == "matching" and bool(filt_canaries_r or followup_hmacs_r)),
                         canary_hmacs=c_hmacs_r,
                         hint_entries={hint_key_r: c_hmacs_r} if (purge_mode == "linked" and not rec_was_forgotten and c_hmacs_r) else None,
-                        digit_echo_hmacs=digit_hmacs_r,
+                        whole_link_hmacs_by_sid=whole_hmacs_r or None,
+                        digit_echo_hmacs_by_sid=digit_hmacs_by_sid_r or None,
                     )
             scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending record physical scrub")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
@@ -4644,6 +4756,8 @@ def forget(
                 current_pending_gen=pending_sess_gen,
                 has_unverifiable_trivial=rec_val_trivial,
                 hint_canaries_by_key={hint_key_r: list(raw_canaries)} if (purge_mode == "linked" and not rec_was_forgotten and raw_canaries) else None,
+                whole_link_canaries_by_sid=whole_by_sid_r or None,
+                digit_echo_canaries_by_sid=digit_by_sid_r or None,
                 followup_target_hmacs=followup_hmacs_r,
                 clear_hint_keys=clear_hints_r,
             )
@@ -4870,8 +4984,10 @@ def forget_scoped(
         scoped_canaries: list[str] = []
         scoped_canaries_by_hint: dict[str, list[str]] = {}
         scoped_whole_link_canaries_by_sid: dict[str, list[str]] = {}
+        scoped_digit_by_sid: dict[str, list[str]] = {}
         scoped_any_trivial = False
         is_dedicated = cfg.scope in ("personal", "work")
+        migrated_legacy_hints = migrate_legacy_unlinked_hints_in_tx(con) if is_dedicated else False
         for fk in sorted(selected_fact_keys):
             if is_trivial_scalar_value(str(fact_by_key[fk]["value"] or "")):
                 scoped_any_trivial = True
@@ -4885,12 +5001,11 @@ def forget_scoped(
                 now=now,
                 out_links=fk_links,
                 out_canaries=fk_cans,
+                out_whole_by_sid=scoped_whole_link_canaries_by_sid,
+                out_digit_by_sid=scoped_digit_by_sid,
             )
             scoped_links.extend(fk_links)
             scoped_canaries.extend(fk_cans)
-            for lref in fk_links:
-                if "#" not in lref and ":" in lref:
-                    scoped_whole_link_canaries_by_sid.setdefault(lref.strip(), []).extend(fk_cans)
             if is_dedicated and fk_cans:
                 hk_id = make_unlinked_hint_key_in_tx(con, space=eff_space, target_id=fk)
                 scoped_canaries_by_hint[hk_id] = list(fk_cans)
@@ -4906,13 +5021,17 @@ def forget_scoped(
             fkey = str(orow["fact_key"])
             oval_s = str(orow["value"] or "")
             oq_s = str(orow["quote"] or "")
-            ov_links, ov_cans = _collect_source_links_and_canaries(con, {str(orow["source_id"])})
+            ov_sid = str(orow["source_id"] or "")
+            ov_links, ov_cans = _collect_source_links_and_canaries(
+                con,
+                {ov_sid},
+                values_by_source_id={ov_sid: [v for v in (oval_s, oq_s) if v]} if ov_sid else None,
+                out_whole_by_sid=scoped_whole_link_canaries_by_sid,
+                out_digit_by_sid=scoped_digit_by_sid,
+            )
             ov_all_cans = [oval_s, oq_s, *ov_cans]
             scoped_links.extend(ov_links)
             scoped_canaries.extend(ov_all_cans)
-            for lref in ov_links:
-                if "#" not in lref and ":" in lref:
-                    scoped_whole_link_canaries_by_sid.setdefault(lref.strip(), []).extend(ov_all_cans)
             if is_dedicated and ov_all_cans:
                 hk_oid = make_unlinked_hint_key_in_tx(con, space=eff_space, target_id=oid)
                 scoped_canaries_by_hint[hk_oid] = list(ov_all_cans)
@@ -4979,12 +5098,11 @@ def forget_scoped(
                 now=now,
                 out_links=rec_links,
                 out_canaries=rec_cans,
+                out_whole_by_sid=scoped_whole_link_canaries_by_sid,
+                out_digit_by_sid=scoped_digit_by_sid,
             )
             scoped_links.extend(rec_links)
             scoped_canaries.extend(rec_cans)
-            for lref in rec_links:
-                if "#" not in lref and ":" in lref:
-                    scoped_whole_link_canaries_by_sid.setdefault(lref.strip(), []).extend(rec_cans)
             if is_dedicated and rec_cans:
                 hk_rid = make_unlinked_hint_key_in_tx(con, space=eff_space, target_id=rid)
                 scoped_canaries_by_hint[hk_rid] = list(rec_cans)
@@ -5037,20 +5155,20 @@ def forget_scoped(
             followup_hint_keys: list[str] = []
             followup_hint_pairs: list[list[object]] = []
             if eff_purge == "matching" and cfg.scope in ("personal", "work") and (clean_tid or clean_topic):
-                # Collision-free, plaintext-free HMAC selector lookup (also checks pending linked retries directly!)
+                # Collision-free, plaintext-free HMAC selector lookup (merges saved + all pending linked retries!)
                 exact_hk = make_unlinked_hint_key_ro(con, space=eff_space, target_id=clean_tid, topic=clean_topic)
                 if exact_hk:
-                    hp = get_unlinked_forget_hint(con, exact_hk)
-                    if not hp:
-                        for pe_h in existing_pending_sess:
-                            he_map = pe_h.get("hint_entries")
-                            if isinstance(he_map, dict) and exact_hk in he_map and he_map[exact_hk]:
-                                hp = list(he_map[exact_hk])
-                                break
+                    hp = list(get_unlinked_forget_hint(con, exact_hk))
+                    for pe_h in existing_pending_sess:
+                        he_map = pe_h.get("hint_entries")
+                        if isinstance(he_map, dict) and exact_hk in he_map and he_map[exact_hk]:
+                            hp.extend(list(he_map[exact_hk]))
                     if hp:
                         followup_hint_keys.append(exact_hk)
                         followup_hint_pairs.extend(hp)
             if eff_purge == "all" and cfg.scope in ("personal", "work") and (has_sessions_archive or existing_pending_sess):
+                if migrated_legacy_hints:
+                    mark_pending_physical_scrub_in_tx(con, "migrate legacy unlinked hint keys")
                 pending_sess_gen = add_pending_session_scrub_in_tx(
                     con,
                     linked_refs=[],
@@ -5090,6 +5208,8 @@ def forget_scoped(
                     res_wipe["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
                 return res_wipe
             if followup_hint_pairs:
+                if migrated_legacy_hints:
+                    mark_pending_physical_scrub_in_tx(con, "migrate legacy unlinked hint keys")
                 record_raw_phrase_hmacs_in_tx(con, space=eff_space, hmac_pairs=followup_hint_pairs, now=now, session_fk="")
                 if has_sessions_archive:
                     pending_sess_gen = add_pending_session_scrub_in_tx(
@@ -5134,7 +5254,11 @@ def forget_scoped(
                     res_fu["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
                 return res_fu
             if existing_pending_sess:
-                con.rollback()
+                if migrated_legacy_hints:
+                    mark_pending_physical_scrub_in_tx(con, "migrate legacy unlinked hint keys")
+                    con.commit()
+                else:
+                    con.rollback()
                 _retry_pending_ledger_scrub(con)
                 pending_detail = has_pending_physical_scrub(con)
                 con.close()
@@ -5165,7 +5289,11 @@ def forget_scoped(
                 elif rem_pend > 0:
                     res_drain["physical_scrub_warning"] = f"session scrub still pending ({rem_pend})"
                 return res_drain
-            con.rollback()
+            if migrated_legacy_hints:
+                mark_pending_physical_scrub_in_tx(con, "migrate legacy unlinked hint keys")
+                con.commit()
+            else:
+                con.rollback()
             _retry_pending_ledger_scrub(con)
             pending_detail = has_pending_physical_scrub(con)
             res_empty: dict = {
@@ -5190,6 +5318,8 @@ def forget_scoped(
                     now=now,
                 )
             filt_scoped_canaries = _filter_erasure_canaries(scoped_canaries)
+            scoped_followup_hmacs: dict[int, set[str]] | None = None
+            scoped_clear_hints: list[str] = []
             if eff_purge == "matching" and filt_scoped_canaries:
                 record_erased_phrase_tombstones_in_tx(
                     con,
@@ -5199,6 +5329,18 @@ def forget_scoped(
                     include_plain_single_words=True,
                     session_fk="",
                 )
+            if eff_purge == "matching" and (clean_tid or clean_topic):
+                exact_hk_act = make_unlinked_hint_key_ro(con, space=eff_space, target_id=clean_tid, topic=clean_topic)
+                if exact_hk_act:
+                    hp_act = list(get_unlinked_forget_hint(con, exact_hk_act))
+                    for pe_ha in list_pending_session_scrubs(con):
+                        he_map_a = pe_ha.get("hint_entries")
+                        if isinstance(he_map_a, dict) and exact_hk_act in he_map_a and he_map_a[exact_hk_act]:
+                            hp_act.extend(list(he_map_a[exact_hk_act]))
+                    if hp_act:
+                        scoped_followup_hmacs = _hmac_pairs_to_map(hp_act)
+                        scoped_clear_hints.append(exact_hk_act)
+                        record_raw_phrase_hmacs_in_tx(con, space=eff_space, hmac_pairs=hp_act, now=now, session_fk="")
             if has_sessions_archive and (scoped_links or eff_purge != "linked"):
                 pending_hint_entries_sc: dict[str, list[list[object]]] = {}
                 if eff_purge == "linked" and scoped_canaries_by_hint:
@@ -5206,22 +5348,31 @@ def forget_scoped(
                         fh_s = _filter_erasure_canaries(hvals_s)
                         if hk_s and fh_s:
                             pending_hint_entries_sc[hk_s] = compute_canary_hmacs_in_tx(con, fh_s)
-                pending_whole_hmacs_sc: dict[str, list[list[object]]] = {}
-                for wsid_s, wcans_s in scoped_whole_link_canaries_by_sid.items():
-                    fw_s = _filter_erasure_canaries(wcans_s)
-                    if wsid_s and fw_s:
-                        pending_whole_hmacs_sc[wsid_s] = compute_canary_hmacs_in_tx(con, fw_s)
-                digit_vals_sc = [v for v in filt_scoped_canaries if len(v) >= 4 and any(ch.isdigit() for ch in v)]
-                digit_hmacs_sc = compute_canary_hmacs_in_tx(con, digit_vals_sc) if (eff_purge == "linked" and scoped_links and digit_vals_sc) else []
+                pending_whole_hmacs_sc: dict[str, list[list[object]]] = {
+                    wsid_s: compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(wcans_s))
+                    for wsid_s, wcans_s in scoped_whole_link_canaries_by_sid.items()
+                    if wsid_s
+                }
+                pending_digit_by_sid_sc: dict[str, list[list[object]]] = {}
+                if eff_purge == "linked":
+                    for dsid_s, dcans_s in scoped_digit_by_sid.items():
+                        d_only_s = [v for v in _filter_erasure_canaries(dcans_s) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                        if dsid_s and d_only_s:
+                            pending_digit_by_sid_sc[dsid_s] = compute_canary_hmacs_in_tx(con, d_only_s)
+                c_hmacs_sc = compute_canary_hmacs_in_tx(con, filt_scoped_canaries)
+                if scoped_followup_hmacs:
+                    for tc_sh, s_sh in scoped_followup_hmacs.items():
+                        for mac_sh in s_sh:
+                            c_hmacs_sc.append([tc_sh, mac_sh])
                 pending_sess_gen = add_pending_session_scrub_in_tx(
                     con,
-                    linked_refs=[_strip_ref_hmac(r) for r in scoped_links],
+                    linked_refs=list(scoped_links),
                     purge_mode=eff_purge,
-                    needs_substring_scan=(eff_purge == "matching" and bool(filt_scoped_canaries)),
-                    canary_hmacs=compute_canary_hmacs_in_tx(con, filt_scoped_canaries),
+                    needs_substring_scan=(eff_purge == "matching" and bool(filt_scoped_canaries or scoped_followup_hmacs)),
+                    canary_hmacs=c_hmacs_sc,
                     hint_entries=pending_hint_entries_sc or None,
                     whole_link_hmacs_by_sid=pending_whole_hmacs_sc or None,
-                    digit_echo_hmacs=digit_hmacs_sc,
+                    digit_echo_hmacs_by_sid=pending_digit_by_sid_sc or None,
                 )
         scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending scoped forget physical scrub")
         con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
@@ -5266,6 +5417,9 @@ def forget_scoped(
             has_unverifiable_trivial=scoped_any_trivial,
             hint_canaries_by_key=scoped_canaries_by_hint if eff_purge == "linked" else None,
             whole_link_canaries_by_sid=scoped_whole_link_canaries_by_sid or None,
+            digit_echo_canaries_by_sid=scoped_digit_by_sid or None,
+            followup_target_hmacs=scoped_followup_hmacs if cfg.scope in ("personal", "work") else None,
+            clear_hint_keys=scoped_clear_hints if cfg.scope in ("personal", "work") else (),
         )
         out["erasure_proof"] = proof
         out["physical_scrub_complete"] = bool(

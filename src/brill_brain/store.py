@@ -259,23 +259,16 @@ def record_erased_phrase_tombstones_in_tx(
             has_digit = any(ch.isdigit() for ch in t0)
             if not has_digit and not include_plain_single_words:
                 continue
-        # Cap sliding-window length at 16 tokens (for long paragraphs, anchor first 12 + last 12 tokens too).
-        windows: list[list[str]] = []
-        if len(toks) <= 16:
-            windows.append(toks)
-        else:
-            windows.append(toks[:12])
-            windows.append(toks[-12:])
-        for w in windows:
-            mac = compute_phrase_hmac(key_bytes, w)
-            con.execute(
-                """
-                INSERT OR IGNORE INTO erased_phrase_tombstones (space, session_fk, token_count, phrase_hmac, forgotten_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (space, clean_sfk, len(w), mac, now),
-            )
-            inserted += 1
+        # Always hash the FULL token sequence (never split long phrases into partial 12-word OR-anchors!).
+        mac = compute_phrase_hmac(key_bytes, toks)
+        con.execute(
+            """
+            INSERT OR IGNORE INTO erased_phrase_tombstones (space, session_fk, token_count, phrase_hmac, forgotten_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (space, clean_sfk, len(toks), mac, now),
+        )
+        inserted += 1
     return inserted
 
 
@@ -347,6 +340,61 @@ def make_unlinked_hint_key_ro(
     return "hk:" + hmac.new(key_bytes, b"hint:" + payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def _rekey_legacy_hint_name(con: sqlite3.Connection, raw_key: str) -> str:
+    """Convert a pre-HMAC legacy hint key (e.g. 'personal:topic:foo' or 'personal:id:k') to its 'hk:' HMAC key."""
+    if raw_key.startswith("hk:"):
+        return raw_key
+    parts = raw_key.split(":", 1)
+    if len(parts) != 2:
+        return make_unlinked_hint_key_in_tx(con, space="general", target_id=raw_key)
+    sp, rest = parts[0], parts[1]
+    if rest.startswith("id:"):
+        after_id = rest[3:]
+        if ":topic:" in after_id:
+            tid, top = after_id.rsplit(":topic:", 1)
+            return make_unlinked_hint_key_in_tx(con, space=sp, target_id=tid, topic=top)
+        return make_unlinked_hint_key_in_tx(con, space=sp, target_id=after_id)
+    if rest.startswith("topic:"):
+        return make_unlinked_hint_key_in_tx(con, space=sp, topic=rest[6:])
+    return make_unlinked_hint_key_in_tx(con, space=sp, target_id=rest)
+
+
+def migrate_legacy_unlinked_hints_in_tx(con: sqlite3.Connection) -> bool:
+    """Upgrade any pre-HMAC plaintext keys in maintenance_state['unlinked_forget_hints'] to 'hk:' HMAC keys."""
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'unlinked_forget_hints'").fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if not row or not row[0]:
+        return False
+    try:
+        parsed = json.loads(str(row[0]))
+    except ValueError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if all(str(k).startswith("hk:") for k in parsed):
+        return False
+    migrated: dict[str, list] = {}
+    for k, v in parsed.items():
+        ks = str(k)
+        new_k = _rekey_legacy_hint_name(con, ks)
+        if isinstance(v, list):
+            if new_k in migrated:
+                existing = {tuple(p) for p in migrated[new_k] if isinstance(p, (list, tuple)) and len(p) == 2}
+                for p in v:
+                    if isinstance(p, (list, tuple)) and len(p) == 2:
+                        existing.add((int(p[0]), str(p[1])))
+                migrated[new_k] = [[a, b] for a, b in sorted(existing)]
+            else:
+                migrated[new_k] = v
+    con.execute(
+        "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('unlinked_forget_hints', ?, ?)",
+        (json.dumps(migrated, sort_keys=True), utc_now()),
+    )
+    return True
+
+
 def save_unlinked_forget_hint(
     con: sqlite3.Connection,
     *,
@@ -363,6 +411,7 @@ def save_unlinked_forget_hint(
         return
     con.execute("BEGIN IMMEDIATE")
     ensure_maintenance_table(con)
+    migrated = migrate_legacy_unlinked_hints_in_tx(con)
     hints: dict[str, list] = {}
     row = con.execute("SELECT value FROM maintenance_state WHERE key = 'unlinked_forget_hints'").fetchone()
     if row and row[0]:
@@ -379,31 +428,57 @@ def save_unlinked_forget_hint(
     )
     con.commit()
     try:
+        if migrated:
+            con.execute("VACUUM")
         con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     except sqlite3.OperationalError:
         pass
 
 
 def get_unlinked_forget_hint(con: sqlite3.Connection, hint_key: str) -> list[list[object]]:
-    """Read keyed HMAC hint for a follow-up `matching` forget."""
+    """Read keyed HMAC hint for a follow-up `matching` forget (transparently matching pre-upgrade legacy keys too)."""
     try:
         row = con.execute("SELECT value FROM maintenance_state WHERE key = 'unlinked_forget_hints'").fetchone()
         if row and row[0]:
             parsed = json.loads(str(row[0]))
-            if isinstance(parsed, dict) and str(hint_key) in parsed:
-                val = parsed[str(hint_key)]
-                if isinstance(val, list):
-                    return val
+            if isinstance(parsed, dict):
+                if str(hint_key) in parsed and isinstance(parsed[str(hint_key)], list):
+                    return parsed[str(hint_key)]
+                # Check if any legacy plaintext key re-hashes to hint_key
+                key_bytes = read_vault_hmac_key(con)
+                if key_bytes is not None:
+                    for k, v in parsed.items():
+                        ks = str(k)
+                        if ks.startswith("hk:") or not isinstance(v, list):
+                            continue
+                        parts = ks.split(":", 1)
+                        if len(parts) != 2:
+                            continue
+                        sp, rest = parts[0], parts[1]
+                        if rest.startswith("id:"):
+                            after_id = rest[3:]
+                            if ":topic:" in after_id:
+                                tid, top = after_id.rsplit(":topic:", 1)
+                                cand = make_unlinked_hint_key_ro(con, space=sp, target_id=tid, topic=top)
+                            else:
+                                cand = make_unlinked_hint_key_ro(con, space=sp, target_id=after_id)
+                        elif rest.startswith("topic:"):
+                            cand = make_unlinked_hint_key_ro(con, space=sp, topic=rest[6:])
+                        else:
+                            cand = make_unlinked_hint_key_ro(con, space=sp, target_id=rest)
+                        if cand == hint_key:
+                            return v
     except (sqlite3.OperationalError, ValueError):
         pass
     return []
 
 
 def clear_unlinked_forget_hint(con: sqlite3.Connection, hint_key: str) -> None:
-    """Remove a consumed unlinked forget hint."""
+    """Remove a consumed unlinked forget hint (also migrating any legacy plaintext keys)."""
     try:
         con.execute("BEGIN IMMEDIATE")
         ensure_maintenance_table(con)
+        migrated = migrate_legacy_unlinked_hints_in_tx(con)
         row = con.execute("SELECT value FROM maintenance_state WHERE key = 'unlinked_forget_hints'").fetchone()
         if not row or not row[0]:
             con.commit()
@@ -420,6 +495,8 @@ def clear_unlinked_forget_hint(con: sqlite3.Connection, hint_key: str) -> None:
                 con.execute("DELETE FROM maintenance_state WHERE key = 'unlinked_forget_hints'")
         con.commit()
         try:
+            if migrated:
+                con.execute("VACUUM")
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.OperationalError:
             pass
@@ -490,7 +567,7 @@ def add_pending_session_scrub_in_tx(
     target_session_id: str | None = None,
     hint_entries: dict[str, list[list[object]]] | None = None,
     whole_link_hmacs_by_sid: dict[str, list[list[object]]] | None = None,
-    digit_echo_hmacs: list[list[object]] | tuple[list[object], ...] = (),
+    digit_echo_hmacs_by_sid: dict[str, list[list[object]]] | None = None,
 ) -> str:
     """Record durable content-free pending session scrub intent INSIDE the ledger forget transaction."""
     ensure_maintenance_table(con)
@@ -504,17 +581,20 @@ def add_pending_session_scrub_in_tx(
         if cp:
             clean_hints[str(hk)] = cp
     clean_whole_hmacs: dict[str, list[list[object]]] = {}
-    for wsid, wpairs in (whole_link_hmacs_by_sid or {}).items():
-        if not wsid:
-            continue
-        cpw = [[int(p[0]), str(p[1])] for p in wpairs if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")]
-        if cpw:
+    if whole_link_hmacs_by_sid is not None:
+        for wsid, wpairs in whole_link_hmacs_by_sid.items():
+            if not wsid:
+                continue
+            # Preserve empty [] entries too so trivial whole-session links NEVER inherit another session's matchers!
+            cpw = [[int(p[0]), str(p[1])] for p in (wpairs or ()) if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")]
             clean_whole_hmacs[str(wsid)] = cpw
-    clean_digit_hmacs = [
-        [int(p[0]), str(p[1])]
-        for p in digit_echo_hmacs
-        if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) >= 1 and str(p[1] or "")
-    ]
+    clean_digit_by_sid: dict[str, list[list[object]]] = {}
+    for dsid, dpairs in (digit_echo_hmacs_by_sid or {}).items():
+        if not dsid:
+            continue
+        cpd = [[int(p[0]), str(p[1])] for p in (dpairs or ()) if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) >= 1 and str(p[1] or "")]
+        if cpd:
+            clean_digit_by_sid[str(dsid)] = cpd
     entry: dict = {
         "gen": gen,
         "linked_refs": list(dict.fromkeys(linked_refs)),
@@ -529,8 +609,8 @@ def add_pending_session_scrub_in_tx(
         entry["hint_entries"] = clean_hints
     if clean_whole_hmacs:
         entry["whole_link_hmacs_by_sid"] = clean_whole_hmacs
-    if clean_digit_hmacs:
-        entry["digit_echo_hmacs"] = clean_digit_hmacs
+    if clean_digit_by_sid:
+        entry["digit_echo_hmacs_by_sid"] = clean_digit_by_sid
     items.append(entry)
     con.execute(
         "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('pending_session_scrub', ?, ?)",

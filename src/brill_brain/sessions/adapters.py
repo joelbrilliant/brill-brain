@@ -30,6 +30,18 @@ def contains_secret(text: str) -> bool:
     return _truth_contains_secret(text)
 
 
+def _extract_explicit_msg_id(mapping: Mapping[str, object], *fields: str) -> str:
+    """Return the first non-None, non-bool explicit message ID (preserving numeric 0 as '0')."""
+    for fld in fields:
+        val = mapping.get(fld)
+        if val is None or isinstance(val, bool):
+            continue
+        s = str(val).strip()
+        if s:
+            return s
+    return ""
+
+
 def _record_cwd(raw_val, observed: list[str], seen: set[str]) -> None:
     """Record a cleaned cwd, substituting UNSAFE_CWD_SENTINEL if secret-shaped so boundaries fail closed."""
     rc = str(raw_val or "").strip().rstrip("/")
@@ -445,7 +457,7 @@ def load_claude(descriptor: SessionDescriptor) -> list[RawMessage]:
             continue
         cleaned = clean_message_content(role, _joined(text_parts(msg.get("content"), {"text"})))
         if cleaned:
-            out.append(RawMessage(str(row.get("uuid") or ""), role, cleaned, parse_timestamp(row.get("timestamp"))))
+            out.append(RawMessage(_extract_explicit_msg_id(row, "uuid"), role, cleaned, parse_timestamp(row.get("timestamp"))))
     return out
 
 
@@ -508,7 +520,7 @@ def load_codex(descriptor: SessionDescriptor) -> list[RawMessage]:
             parts = [p for p in parts if not p.lstrip().startswith(CODEX_BOOTSTRAP_PREFIXES)]
         cleaned = clean_message_content(role, _joined(parts))
         if cleaned:
-            out.append(RawMessage(str(payload.get("id") or ""), role, cleaned, parse_timestamp(row.get("timestamp"))))
+            out.append(RawMessage(_extract_explicit_msg_id(payload, "id"), role, cleaned, parse_timestamp(row.get("timestamp"))))
     return out
 
 
@@ -570,7 +582,7 @@ def load_grok(descriptor: SessionDescriptor) -> list[RawMessage]:
         if cleaned:
             out.append(
                 RawMessage(
-                    str(row.get("id") or row.get("uuid") or ""),
+                    _extract_explicit_msg_id(row, "id", "uuid"),
                     role,
                     cleaned,
                     descriptor.started_at + line_no / 1000.0,
@@ -609,7 +621,8 @@ def _parse_workspace_uris(raw_val: object) -> tuple[str, ...]:
             return (UNSAFE_CWD_SENTINEL,)
         for item in loaded:
             if not isinstance(item, str):
-                continue
+                # Fail closed on malformed/unexpected workspace metadata objects so excluded URIs can never slip past!
+                return (UNSAFE_CWD_SENTINEL,)
             decoded = _decode_workspace_uri(item)
             _record_cwd(decoded, observed, seen)
     else:
@@ -665,7 +678,9 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
         session_id = folder.name
         if summaries is None:
             prev = known.get(str(path)) if known else None
-            if prev is not None and prev.adapter_version >= ADAPTER_VERSION:
+            # Workspace URI extraction became canonical in ADAPTER_VERSION 6; preserve previously verified
+            # Antigravity sessions across version upgrades when conversation_summaries.db is temporarily absent.
+            if prev is not None and prev.adapter_version >= 6:
                 descriptors.append(prev)
                 continue
             summary_title, observed_cwds = "", ()
