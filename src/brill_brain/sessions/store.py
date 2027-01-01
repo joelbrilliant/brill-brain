@@ -1503,14 +1503,19 @@ def reconcile_turn_tombstones(
 
 
 def _title_backed_by_turn(title: str, turn_content: str) -> bool:
-    """True ONLY when the entire title (minus trailing '...') matches whole Unicode word boundaries in turn_content."""
+    """True ONLY when the entire title matches whole Unicode word boundaries in turn_content (or is its exact '...' truncation prefix)."""
     t_norm = " ".join(wording.fold(str(title or "")).split())
     c_norm = " ".join(wording.fold(str(turn_content or "")).split())
     if not t_norm or not c_norm:
         return False
-    t_core = t_norm[:-3].rstrip() if t_norm.endswith("...") else t_norm
-    if not t_core:
-        return False
+    if t_norm.endswith("..."):
+        t_core = t_norm[:-3].rstrip()
+        if not t_core:
+            return False
+        if len(t_core) >= 20 and c_norm.startswith(t_core):
+            return True
+    else:
+        t_core = t_norm
     pre = r"(?<![^\W_])" if t_core[0].isalnum() else ""
     suf = r"(?![^\W_])" if t_core[-1].isalnum() else ""
     return bool(re.search(f"{pre}{re.escape(t_core)}{suf}", c_norm))
@@ -1560,12 +1565,11 @@ def _title_is_tombstoned_in_session(
     surviving = [messages[i] for i in range(len(messages)) if i not in suppressed_indices]
     if any(_title_backed_by_turn(title, s[2]) for s in surviving):
         return False
+    # Whenever any turn in this session is suppressed and the title cannot be proved to come verbatim
+    # from surviving dialogue, rebuild it from surviving dialogue (handles English modal collisions,
+    # short names, CJK/non-spaced scripts, and custom titles uniformly).
     if suppressed_indices:
-        hit_texts = [messages[i][2] for i in sorted(suppressed_indices)]
-        if any(_title_reflects_turn(title, ht) for ht in hit_texts):
-            return True
-        if _title_has_scrubbed_only_token(title, hit_texts, [s[2] for s in surviving]):
-            return True
+        return True
     title_th24 = _title_hmac24(title, hmac_key)
     for t in tombstones:
         if title_th24 and title_th24 in t.title_hashes:
@@ -1958,7 +1962,7 @@ def _purge_unpurged_session_turns_in_archive(
                                 discovered_updates.setdefault(tk, (set(), set(), set()))[1].add(_msg_key_h8(str(rm["msg_key"] or "")))
             title_bad = _title_is_tombstoned_in_session(title, tuples, sup_idx, s_tombs, hmac_key, sess_hmacs)
             disc_th: dict[str, set[str]] = {}
-            if title_bad and title:
+            if title_bad and title and title != f"{harness} session":
                 th24 = _title_hmac24(title, hmac_key)
                 if th24:
                     th_tk = next(iter(sup_by_tk.values()), None) or next(
@@ -2585,13 +2589,36 @@ def _validate_harness_slug(raw: str) -> str:
     return s
 
 
-def _validate_session_id(raw: str) -> str:
-    s = str(raw or "").strip()
+def _validate_session_id(raw: object) -> str:
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"invalid session_id {raw!r}")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError(f"invalid session_id {raw!r}")
+    s = str(raw).strip()
     if not s or len(s) > 200 or "#" in s or _CONTROL_CHAR_RE.search(s):
         raise ValueError(f"invalid session_id {raw!r}")
     if contains_secret(s):
         raise ValueError("session_id appears to contain a secret and was rejected")
     return s
+
+
+def _pick_explicit_session_id(row: dict, *, allow_id: bool, fallback: str) -> object:
+    """Return explicit session_id (or id on session-per-line rows), preserving numeric 0."""
+    fields = ("session_id", "id") if allow_id else ("session_id",)
+    for field in fields:
+        val = row.get(field)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, str):
+            if val.strip():
+                return val.strip()
+            continue
+        if isinstance(val, (int, float)):
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"invalid session_id {val!r}")
+            return str(val)
+        raise ValueError(f"invalid session_id {val!r}")
+    return fallback
 
 
 def _pick_explicit_jsonl_key(row: dict) -> object:
@@ -2650,7 +2677,11 @@ def _parse_jsonl_import_sessions(
 
     order: list[tuple[str, str]] = []
     buckets: dict[tuple[str, str], dict] = {}
-    fallback_sid = default_session_id or jsonl_path.stem or "imported-session"
+    fallback_sid = (
+        str(default_session_id).strip()
+        if (default_session_id is not None and not isinstance(default_session_id, bool) and str(default_session_id).strip())
+        else (jsonl_path.stem or "imported-session")
+    )
 
     def _ensure_bucket(harness: str, sid: str) -> dict:
         key = (harness, sid)
@@ -2706,7 +2737,7 @@ def _parse_jsonl_import_sessions(
                 )
 
             # For flat message-per-line JSONL, `id` is the message ID (NOT the session ID!).
-            raw_sid = (row.get("session_id") or row.get("id") or fallback_sid) if is_session_line else (row.get("session_id") or fallback_sid)
+            raw_sid = _pick_explicit_session_id(row, allow_id=is_session_line, fallback=fallback_sid)
             sid = _validate_session_id(raw_sid)
             bucket = _ensure_bucket(harness, sid)
             _ingest_cwds(bucket, row)
@@ -4382,6 +4413,9 @@ def scrub_sessions_for_forget(
                 or (canary_tok_seqs and _text_matches_canary_tokens(title, canary_tok_seqs))
                 or (has_target_hmacs and _text_hits_erased_phrase(title, eff_hmac_key, target_hmacs or {}))
             )
+            title_backed_by_survivor = any(
+                _title_backed_by_turn(title, str(rm["content"] or "")) for rm in rem_msgs
+            )
             title_derived_hit = any(_title_reflects_turn(title, str(mr["content"] or "")) for mr in hit_msgs)
             title_token_hit = False
             if hit_msgs and title and not (title_canary_hit or title_derived_hit):
@@ -4390,11 +4424,16 @@ def scrub_sessions_for_forget(
                     [str(mr["content"] or "") for mr in hit_msgs],
                     [str(mr["content"] or "") for mr in rem_msgs],
                 )
+            title_unbacked_on_scrub = bool(hit_msgs and title and not title_backed_by_survivor)
             should_scrub_title = (
-                title_derived_hit
-                or title_token_hit
+                title_unbacked_on_scrub
                 or title_whole_canary_hit
                 or (title_canary_hit and (mode == "matching" or (bool(hit_msgs) and not is_whole_link)))
+            )
+            title_matches_erased = bool(
+                title_whole_canary_hit
+                or title_canary_hit
+                or (title_unbacked_on_scrub and (title_derived_hit or title_token_hit))
             )
             if title_canary_hit and not should_scrub_title and mode == "linked":
                 unlinked_matches.append(sid)
@@ -4474,7 +4513,8 @@ def scrub_sessions_for_forget(
                 not is_shared_l
                 and should_scrub_title
                 and title
-                and not any(_title_backed_by_turn(title, str(rm["content"] or "")) for rm in rem_msgs)
+                and title != f"{harness} session"
+                and not title_backed_by_survivor
             ):
                 th24_s = _title_hmac24(title, eff_hmac_key)
                 if th24_s:
@@ -4495,7 +4535,7 @@ def scrub_sessions_for_forget(
                 # Remove the empty session row cleanly so 0 bytes remain on disk, WITHOUT adding sid to
                 # forgotten_sessions — future unrelated turns in this conversation can still sync cleanly!
                 title_scrubbed_session_ids.append(sid)
-                if should_scrub_title and title:
+                if title_matches_erased and title:
                     scrubbed_texts.append(title)
                     scrubbed_texts_by_session.append((sid, title))
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
@@ -4508,7 +4548,7 @@ def scrub_sessions_for_forget(
                 new_title = title
                 if should_scrub_title:
                     title_scrubbed_session_ids.append(sid)
-                    if title:
+                    if title_matches_erased and title:
                         scrubbed_texts.append(title)
                         scrubbed_texts_by_session.append((sid, title))
                     replacement = ""
@@ -4832,14 +4872,24 @@ def _check_ledger_lifecycle_suppression(
                 t for t in truth.phrase_tokens(query)
                 if len(t) >= 2 and t not in _SLOT_Q_NOISE
             ]
+            q_hyphen_kept = [
+                t for t in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", wording.fold(query))
+                if len(t) >= 2 and t not in _SLOT_Q_NOISE
+            ]
             q_bag_source = q_phrase_kept if q_phrase_kept else q_ordered_tokens
             bag_sources = [q_bag_source]
+            if q_hyphen_kept and q_hyphen_kept != q_bag_source:
+                bag_sources.append(q_hyphen_kept)
             inferred_leaves: list[str] = []
             if is_who_q and "name" not in q_bag_source:
                 bag_sources.append([*q_bag_source, "name"])
+                if q_hyphen_kept and q_hyphen_kept != q_bag_source and "name" not in q_hyphen_kept:
+                    bag_sources.append([*q_hyphen_kept, "name"])
                 inferred_leaves.append("name")
             if is_status_q and "status" not in q_bag_source:
                 bag_sources.append([*q_bag_source, "status"])
+                if q_hyphen_kept and q_hyphen_kept != q_bag_source and "status" not in q_hyphen_kept:
+                    bag_sources.append([*q_hyphen_kept, "status"])
                 inferred_leaves.append("status")
             leaf_candidates: list[str] = list(inferred_leaves)
             for qt_l in q_bag_source:
@@ -4878,7 +4928,7 @@ def _check_ledger_lifecycle_suppression(
                                         bsh = truth.normalize_content_hash("slotbag:" + "|".join(b_with_p))
                                         if bsh in tomb_subj_hashes:
                                             return True, set(), {}, hmac_key, hmacs_global, hmacs_by_session
-                # Contiguous 2..6-token `.`/`_` slot reconstruction for pre-v1 (50e7ef3) slot_tombstone_hash tombstones!
+                # Contiguous 2..6-token `.`/`_`/`-` slot reconstruction for pre-v1 (50e7ef3) slot_tombstone_hash tombstones!
                 # Also appends any generic leaf token found anywhere in the query (e.g. "What is the status of ...?").
                 n_s = len(src_toks)
                 for span_len in range(2, min(n_s, 6) + 1):
@@ -4896,8 +4946,11 @@ def _check_ledger_lifecycle_suppression(
                                     if cand_leaf not in bsp:
                                         spans_to_join.append([*bsp, cand_leaf])
                         for sp_cur in spans_to_join:
-                            for seps in _iter_product((".", "_"), repeat=len(sp_cur) - 1):
+                            sep_choices = (".", "_", "-") if len(sp_cur) <= 5 else (".", "_", "-")
+                            for seps in _iter_product(sep_choices, repeat=len(sp_cur) - 1):
                                 if "." not in seps:
+                                    continue
+                                if len(sp_cur) >= 6 and seps.count("-") > 2:
                                     continue
                                 joined = sp_cur[0] + "".join(sep + tok for sep, tok in zip(seps, sp_cur[1:]))
                                 cand_slots.add(joined)
@@ -4926,13 +4979,15 @@ def _check_ledger_lifecycle_suppression(
                             for pref in _SELF_SLOT_PREFIXES:
                                 cand_slots.add(f"{pref}.{ti}.{tj}")
                                 cand_slots.add(f"{pref}.{ti}_{tj}")
+                                cand_slots.add(f"{pref}.{ti}-{tj}")
                     for k in range(n_toks):
                         if k == i or k == j:
                             continue
                         for ti, tj, tk in _iter_product(per_tok_forms[i], per_tok_forms[j], per_tok_forms[k]):
-                            cand_slots.add(f"{ti}.{tj}.{tk}")
-                            cand_slots.add(f"{ti}.{tj}_{tk}")
-                            cand_slots.add(f"{ti}_{tj}.{tk}")
+                            for s1 in (".", "_", "-"):
+                                for s2 in (".", "_", "-"):
+                                    if "." in (s1, s2):
+                                        cand_slots.add(f"{ti}{s1}{tj}{s2}{tk}")
             quad_indices: set[tuple[int, int, int, int]] = set()
             for start_i in range(max(0, n_toks - 3)):
                 quad_indices.add((start_i, start_i + 1, start_i + 2, start_i + 3))
@@ -4942,10 +4997,10 @@ def _check_ledger_lifecycle_suppression(
                     quad_indices.add((b2, b2 + 1, b1, b1 + 1))
             for ia, ib, ic, id_ in quad_indices:
                 for a, b, c, d in _iter_product(per_tok_forms[ia], per_tok_forms[ib], per_tok_forms[ic], per_tok_forms[id_]):
-                    for s1 in (".", "_"):
-                        for s2 in (".", "_"):
-                            for s3 in (".", "_"):
-                                if "." in (s1, s2, s3):
+                    for s1 in (".", "_", "-"):
+                        for s2 in (".", "_", "-"):
+                            for s3 in (".", "_", "-"):
+                                if "." in (s1, s2, s3) and (s1, s2, s3).count("-") <= 2:
                                     cand_slots.add(f"{a}{s1}{b}{s2}{c}{s3}{d}")
             for dtok in cand_slots:
                 fsh = truth.fact_slot_tombstone_hash(dtok)
