@@ -605,9 +605,9 @@ def test_p1_fallback_3segment_slot_title_scrub_unicode_settle_inbox_and_idf_race
     assert rec_brunch["abstained"] is False
     assert "ObsidianVault99" not in json.dumps(rec_brunch)
 
-    # Non-Latin Unicode phrase tombstones block re-import and recall
+    # Non-Latin Unicode phrase tombstones block re-import and recall under matching forget
     ledger.remember(inst, key="trip.jp", value="東京タワー訪問記", space="personal", confirmed=True)
-    ledger.forget(inst, "trip.jp", space="personal")
+    ledger.forget(inst, "trip.jp", space="personal", purge_sessions="matching")
     j_uni = _write_jsonl(
         tmp_path / "uni.jsonl",
         [{"session_id": "jp1", "started_at": "2026-09-05T10:00:00Z", "messages": [{"role": "user", "content": "昨日の東京タワー訪問記について"}]}],

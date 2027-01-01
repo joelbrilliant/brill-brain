@@ -258,13 +258,14 @@ def fact_slot_tombstone_hash(fact_key: str | None) -> str | None:
 
 _PHRASE_TOK_RE = re.compile(
     r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]"
-    r"|[^\W_\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]+",
+    r"|\d+"
+    r"|[^\W_\d\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]+",
     re.UNICODE,
 )
 
 
 def phrase_tokens(text: str | None) -> list[str]:
-    """Normalize text to lowercase Unicode word/digit tokens (splitting CJK/unspaced scripts per char)."""
+    """Normalize text to lowercase Unicode word/digit tokens (splitting CJK chars and alpha/digit boundaries)."""
     if not text:
         return []
     return _PHRASE_TOK_RE.findall(str(text).casefold())

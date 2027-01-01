@@ -607,9 +607,12 @@ def _finalize_forget_everywhere(
                         if target_sid_override:
                             for pe in pending_before:
                                 pe_gen = str(pe.get("gen") or "")
+                                pe_m = str(pe.get("purge_mode") or "linked")
                                 if pe_gen and str(pe.get("target_session_id") or "") == target_sid_override:
-                                    # Clear matching/linked pending entries for THIS target session once scrubbed cleanly.
-                                    if mode == "matching" or str(pe.get("purge_mode") or "") != "matching":
+                                    # Only clear prior pending entries for THIS target session whose scope is covered by current mode!
+                                    if (mode == "matching" and pe_m in ("linked", "matching")) or (
+                                        mode == "linked" and pe_m == "linked"
+                                    ):
                                         clear_gens.add(pe_gen)
                         pending_entries_after = (
                             update_pending_session_scrub(rcon, clear_gens=clear_gens)
@@ -789,12 +792,55 @@ def _finalize_forget_everywhere(
         except sqlite3.OperationalError:
             sessions_scrub_ok = False
 
+        # Backfill any empty content_sha256 on mirrored brain.sqlite3 session tombstones from sessions.sqlite3.forgotten_messages
+        # (protects ledger-only backup restore when an unrelated import purged a locked turn before retry!).
+        backfill_turn_hashes: list[tuple[str, str, str]] = []
+        try:
+            from brill_brain.sessions.store import _connect_ro as _connect_sess_ro
+            from urllib.parse import unquote as _unquote
+
+            scon_bf = _connect_sess_ro(root)
+            if scon_bf is not None:
+                try:
+                    lcon_bf = connect_ro(root)
+                    try:
+                        empty_trows = lcon_bf.execute(
+                            "SELECT space, target_id FROM content_tombstones WHERE target_type = 'session' AND content_sha256 = '' AND target_id LIKE '%#key:%'"
+                        ).fetchall()
+                    finally:
+                        lcon_bf.close()
+                    for etr in empty_trows:
+                        tid_e = str(etr["target_id"] or "")
+                        if "#key:" not in tid_e:
+                            continue
+                        sid_e, enc_k = tid_e.split("#key:", 1)
+                        dec_k = _unquote(enc_k)
+                        fm_r = scon_bf.execute(
+                            "SELECT content_sha256 FROM forgotten_messages WHERE session_fk = ? AND msg_key = ? AND content_sha256 != ''",
+                            (sid_e, dec_k),
+                        ).fetchone()
+                        if fm_r and fm_r["content_sha256"]:
+                            backfill_turn_hashes.append((str(fm_r["content_sha256"]), str(etr["space"]), tid_e))
+                finally:
+                    scon_bf.close()
+        except sqlite3.Error:
+            pass
+
         # Mirror purged sessions & partial-turn tombstones (including keyed content_sha256!) to brain.sqlite3
         # and update pending_session_scrub state durably.
         rcon = connect_rw(root)
         try:
-            if purged_sids or forgotten_turns or extra_scrubbed or (mode == "matching" and canaries):
+            if purged_sids or forgotten_turns or extra_scrubbed or backfill_turn_hashes or (mode == "matching" and canaries):
                 rcon.execute("BEGIN IMMEDIATE")
+                for bf_hash, bf_sp, bf_tid in backfill_turn_hashes:
+                    rcon.execute(
+                        """
+                        UPDATE content_tombstones
+                        SET content_sha256 = ?
+                        WHERE space = ? AND target_type = 'session' AND target_id = ? AND content_sha256 = ''
+                        """,
+                        (bf_hash, bf_sp, bf_tid),
+                    )
                 for psid in dict.fromkeys(purged_sids):
                     rcon.execute(
                         """
@@ -830,7 +876,7 @@ def _finalize_forget_everywhere(
                         """,
                         (space, tid_full, tchash, reason_code, actor, now, space, tid_full),
                     )
-                if extra_scrubbed:
+                if extra_scrubbed and (mode == "matching" or bool(linked_refs) or bool(forgotten_turns)):
                     record_erased_phrase_tombstones_in_tx(
                         rcon,
                         space=space,
@@ -3314,8 +3360,6 @@ def _redact_fact_in_tx(
             """,
             (fspace, f"__hist__:{fkey}", eh, reason_code, actor, now),
         )
-    if phrase_vals:
-        record_erased_phrase_tombstones_in_tx(con, space=fspace, values=phrase_vals, now=now)
 
     # Collect EVERY associated source_id (current, history, overrides, AND prior write_log receipts including displaced inbox sources!)
     wl_sources: set[str] = set()
@@ -3431,8 +3475,6 @@ def _redact_record_in_tx(
             """,
             (rspace, f"__hist__:{rid}", eh, reason_code, actor, now),
         )
-    if phrase_vals_r:
-        record_erased_phrase_tombstones_in_tx(con, space=rspace, values=phrase_vals_r, now=now)
 
     wl_sources: set[str] = set()
     for wrow in con.execute(
@@ -3669,8 +3711,8 @@ def forget(
                         "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, reason_code, actor, forgotten_at) VALUES (?, 'fact', ?, ?, ?, ?, ?)",
                         (ov_sp, oid_c, ch_ov, reason_code, agent, now),
                     )
-                    if oval_c and oval_c != REDACTED_MARKER:
-                        record_erased_phrase_tombstones_in_tx(con, space=ov_sp, values=[oval_c], now=now)
+                    if oval_c and oval_c != REDACTED_MARKER and purge_mode == "matching":
+                        record_erased_phrase_tombstones_in_tx(con, space=ov_sp, values=[oval_c], now=now, include_plain_single_words=True)
                     con.execute(
                         "UPDATE fact_overrides SET value = ?, unit = '', quote = '', status = 'forgotten', updated_at = ?, updated_by = ? WHERE id = ?",
                         (REDACTED_MARKER, now, agent, oid_c),
@@ -3723,7 +3765,8 @@ def forget(
                                 "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at) VALUES (?, 'fact', ?, ?, NULL, ?, ?, ?)",
                                 (fh_sp, f"__hist__:{fh_fk}", ch_fh, reason_code, agent, now),
                             )
-                        record_erased_phrase_tombstones_in_tx(con, space=fh_sp, values=[ov_old], now=now)
+                        if purge_mode == "matching":
+                            record_erased_phrase_tombstones_in_tx(con, space=fh_sp, values=[ov_old], now=now, include_plain_single_words=True)
                         # If a 3-step chain (A -> session_val -> B) occurred, redact new_value on version - 1 too!
                         con.execute(
                             "UPDATE fact_history SET new_value = ? WHERE space = ? AND fact_key = ? AND version = ? AND new_value = ?",
@@ -3776,7 +3819,8 @@ def forget(
                                 "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at) VALUES (?, 'record', ?, ?, NULL, ?, ?, ?)",
                                 (rh_sp, f"__hist__:{rh_rid}", ch_rh, reason_code, agent, now),
                             )
-                        record_erased_phrase_tombstones_in_tx(con, space=rh_sp, values=[ob_old], now=now)
+                        if purge_mode == "matching":
+                            record_erased_phrase_tombstones_in_tx(con, space=rh_sp, values=[ob_old], now=now, include_plain_single_words=True)
                         for wrow in con.execute(
                             "SELECT seq, receipt_json FROM write_log WHERE space = ? AND target_type = 'record' AND target_id = ?",
                             (rh_sp, rh_rid),
@@ -3803,9 +3847,13 @@ def forget(
                         "UPDATE record_history SET old_title = ?, old_body = ?, reason = ? WHERE id = ?",
                         (REDACTED_MARKER, REDACTED_MARKER, REDACTED_MARKER, int(rhr["id"])),
                     )
-                    # If the surviving live record kept a custom title carried over from the erased session version,
-                    # reset its title to derive from its clean surviving body and re-sync FTS5!
+                    # Scrub any subsequent record_history rows that inherited the erased custom title,
+                    # and reset live records.title + search_fts if still carrying that title!
                     if ot_old and ot_old != REDACTED_MARKER:
+                        con.execute(
+                            "UPDATE record_history SET old_title = ? WHERE space = ? AND record_id = ? AND old_title = ?",
+                            (REDACTED_MARKER, rh_sp, rh_rid, ot_old),
+                        )
                         live_rec_r = con.execute("SELECT * FROM records WHERE id = ?", (rh_rid,)).fetchone()
                         if live_rec_r is not None and str(live_rec_r["status"]) != "forgotten" and str(live_rec_r["title"] or "") == ot_old:
                             clean_title = _one_line(str(live_rec_r["body"] or ""))
@@ -3829,12 +3877,6 @@ def forget(
             sess_pending_gen: str | None = None
             eff_sess_purge = purge_mode
             if cfg.scope in ("personal", "work"):
-                prior_for_sid = [
-                    pe for pe in list_pending_session_scrubs(con)
-                    if str(pe.get("target_session_id") or "") == sid
-                ]
-                if eff_sess_purge == "linked" and any(str(pe.get("purge_mode") or "") == "matching" for pe in prior_for_sid):
-                    eff_sess_purge = "matching"
                 if (Path(instance_dir).expanduser().resolve() / "sessions.sqlite3").is_file():
                     sess_pending_gen = add_pending_session_scrub_in_tx(
                         con,
@@ -3844,13 +3886,13 @@ def forget(
                         canary_hmacs=compute_canary_hmacs_in_tx(con, _filter_erasure_canaries([*sess_canaries, *cascaded_canaries])),
                         target_session_id=sid,
                     )
-            if sess_canaries:
+            if sess_canaries and eff_sess_purge == "matching":
                 record_erased_phrase_tombstones_in_tx(
                     con,
                     space=sess_space,
                     values=sess_canaries,
                     now=now,
-                    include_plain_single_words=(eff_sess_purge == "matching"),
+                    include_plain_single_words=True,
                 )
             if cascaded_any_ledger:
                 ledger_scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending session-cascade ledger physical scrub")
@@ -4031,6 +4073,7 @@ def forget(
                 finally:
                     rcon.close()
         except sqlite3.OperationalError as exc:
+            sess_override["physical_scrub_complete"] = False
             warning = (
                 "session tombstoned in ledger; reads hidden and sessions_query blocked until "
                 f"sessions.sqlite3 purge completes ({exc})"
@@ -4120,6 +4163,14 @@ def forget(
                         actor=agent,
                         now=now,
                     )
+                if (purge_mode == "matching" or bool(linked_refs)) and raw_canaries:
+                    record_erased_phrase_tombstones_in_tx(
+                        con,
+                        space=fspace,
+                        values=_filter_erasure_canaries(raw_canaries),
+                        now=now,
+                        include_plain_single_words=(purge_mode == "matching"),
+                    )
                 if has_sessions_archive and (linked_refs or purge_mode != "linked"):
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
@@ -4195,6 +4246,14 @@ def forget(
                         reason_code=reason_code,
                         actor=agent,
                         now=now,
+                    )
+                if (purge_mode == "matching" or bool(linked_refs)) and raw_canaries:
+                    record_erased_phrase_tombstones_in_tx(
+                        con,
+                        space=rspace,
+                        values=_filter_erasure_canaries(raw_canaries),
+                        now=now,
+                        include_plain_single_words=(purge_mode == "matching"),
                     )
                 if has_sessions_archive and (linked_refs or purge_mode != "linked"):
                     pending_sess_gen = add_pending_session_scrub_in_tx(
@@ -4500,8 +4559,6 @@ def forget_scoped(
                 "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, reason_code, actor, forgotten_at) VALUES (?, 'fact', ?, ?, ?, ?, ?)",
                 (eff_space, oid, chash, reason_code, actor, now),
             )
-            if oval_s and oval_s != REDACTED_MARKER:
-                record_erased_phrase_tombstones_in_tx(con, space=eff_space, values=[oval_s], now=now)
             con.execute(
                 "UPDATE fact_overrides SET value = ?, unit = '', quote = '', status = 'forgotten', updated_at = ?, updated_by = ? WHERE id = ?",
                 (REDACTED_MARKER, now, actor, oid),
@@ -4690,6 +4747,14 @@ def forget_scoped(
                     reason_code=reason_code,
                     actor=actor,
                     now=now,
+                )
+            if (eff_purge == "matching" or bool(scoped_links)) and scoped_canaries:
+                record_erased_phrase_tombstones_in_tx(
+                    con,
+                    space=eff_space,
+                    values=_filter_erasure_canaries(scoped_canaries),
+                    now=now,
+                    include_plain_single_words=(eff_purge == "matching"),
                 )
             if has_sessions_archive and (scoped_links or eff_purge != "linked"):
                 pending_sess_gen = add_pending_session_scrub_in_tx(

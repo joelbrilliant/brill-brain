@@ -229,21 +229,35 @@ def _text_matches_turn_hashes(
 
 
 def _dedupe_raw_messages(msgs: list[RawMessage]) -> list[RawMessage]:
-    """Guarantee every message in a single session has a strictly unique msg_key."""
-    used: set[str] = set()
-    out: list[RawMessage] = []
+    """Guarantee every message in a single session has a strictly unique, order-independent msg_key."""
+    norm_bases: list[str] = []
+    counts: dict[str, int] = {}
     for m in msgs:
         base = str(m.message_key or "").strip()
         if not base:
             base = "h:" + hashlib.sha256(f"{m.role}:{m.content}".encode("utf-8")).hexdigest()[:16]
         elif len(base) > 128:
             base = f"{base[:111]}:{hashlib.sha256(base.encode('utf-8')).hexdigest()[:16]}"
-        cand = base
+        norm_bases.append(base)
+        counts[base] = counts.get(base, 0) + 1
+
+    used: set[str] = set()
+    out: list[RawMessage] = []
+    for m, base in zip(msgs, norm_bases):
+        # Duplicate explicit IDs are disambiguated by content hash (order-independent across reversed re-imports!).
+        if counts[base] > 1 and not base.startswith("h:"):
+            ch = hashlib.sha256(f"{m.role}:{m.content}".encode("utf-8")).hexdigest()[:12]
+            suf_c = f"~{ch}"
+            trimmed_c = base[: 128 - len(suf_c)] if len(base) + len(suf_c) > 128 else base
+            cand_base = f"{trimmed_c}{suf_c}"
+        else:
+            cand_base = base
+        cand = cand_base
         if cand in used:
             occ = 2
             while True:
                 suf = f"~{occ}"
-                trimmed = base[: 128 - len(suf)] if len(base) + len(suf) > 128 else base
+                trimmed = cand_base[: 128 - len(suf)] if len(cand_base) + len(suf) > 128 else cand_base
                 cand = f"{trimmed}{suf}"
                 if cand not in used:
                     break
@@ -825,31 +839,15 @@ def _sanitize_msg_key(
     content: str,
     used_keys: set[str] | None = None,
 ) -> str:
-    """Return a secret-free, session-unique message key (collision-safe past 128 chars and on duplicate IDs)."""
+    """Return a secret-free normalized message key (collision disambiguation runs order-independently in _dedupe_raw_messages)."""
     raw = str(raw_key or "").strip() if raw_key is not None else ""
     if raw:
         if contains_secret(raw):
-            base = "k:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-        elif len(raw) > 128:
-            base = f"{raw[:111]}:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
-        else:
-            base = raw
-    else:
-        base = "h:" + hashlib.sha256(f"{role}:{content}".encode("utf-8")).hexdigest()[:16]
-    if used_keys is None:
-        return base
-    cand = base
-    if cand in used_keys:
-        occ = 2
-        while True:
-            suf = f"~{occ}"
-            trimmed = base[: 128 - len(suf)] if len(base) + len(suf) > 128 else base
-            cand = f"{trimmed}{suf}"
-            if cand not in used_keys:
-                break
-            occ += 1
-    used_keys.add(cand)
-    return cand
+            return "k:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        if len(raw) > 128:
+            return f"{raw[:111]}:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
+        return raw
+    return "h:" + hashlib.sha256(f"{role}:{content}".encode("utf-8")).hexdigest()[:16]
 
 
 def _extract_import_text(raw_content: object) -> str | None:
@@ -1415,6 +1413,32 @@ def search_sessions(
 
     grouped: dict[str, dict] = {}
     dense_grouped: dict[str, dict] = {}
+    _hidden_turn_cache: dict[str, list[str]] = {}
+
+    def _safe_search_title(sid_t: str, harness_t: str, raw_t: str, fallback_c: str) -> str:
+        t_str = str(raw_t or "")
+        bad = bool(
+            _text_hits_erased_phrase(t_str, hmac_key, hmacs_by_len)
+            or _text_matches_turn_hashes(t_str, hmac_key, suppressed_turn_hashes)
+        )
+        if not bad and sid_t in suppressed_turns and t_str:
+            if sid_t not in _hidden_turn_cache:
+                tkeys = suppressed_turns[sid_t]
+                if tkeys:
+                    ph_h = ",".join("?" for _ in tkeys)
+                    hrows = con.execute(
+                        f"SELECT content FROM messages WHERE session_fk = ? AND msg_key IN ({ph_h})",
+                        (sid_t, *sorted(tkeys)),
+                    ).fetchall()
+                    _hidden_turn_cache[sid_t] = [str(hr["content"] or "") for hr in hrows]
+                else:
+                    _hidden_turn_cache[sid_t] = []
+            if any(_title_reflects_turn(t_str, hc) for hc in _hidden_turn_cache[sid_t]):
+                bad = True
+        if not bad:
+            return t_str
+        return safe_title_line(single_line(fallback_c), fallback=f"{harness_t} session")
+
     try:
         if groups:
             passes: list[tuple[bool, bool]] = [(True, True), (True, False)]
@@ -1459,7 +1483,8 @@ def search_sessions(
                     eff_ts = msg_ts if msg_ts > 0.0 else sess_ts
                     if max_timestamp is not None and eff_ts > 0.0 and eff_ts > max_timestamp:
                         continue
-                    combined = f"{r['title'] or ''} {raw_c}"
+                    eff_title = _safe_search_title(sid, str(r["harness"] or "import"), str(r["title"] or ""), raw_c)
+                    combined = f"{eff_title} {raw_c}"
                     lit_groups = sum(1 for lit, _syns in groups if _match_terms_in(combined, lit))
                     syn_groups = sum(
                         1
@@ -1482,7 +1507,7 @@ def search_sessions(
                             "id": f"{sid}#{r['seq']}",
                             "session_id": sid,
                             "harness": r["harness"],
-                            "title": r["title"],
+                            "title": eff_title,
                             "date": dt,
                             "excerpts": [],
                             "_score_key": score_key,
@@ -1608,13 +1633,14 @@ def search_sessions(
                             continue
                         sr = sess_meta[sid]
                         dt = _format_session_date(eff_ts)
+                        eff_dtitle = _safe_search_title(sid, str(sr["harness"] or "import"), str(sr["title"] or ""), content)
                         dentry = dense_grouped.get(sid)
                         if dentry is None:
                             dentry = {
                                 "id": f"{sid}#{seq_num}",
                                 "session_id": sid,
                                 "harness": sr["harness"],
-                                "title": sr["title"],
+                                "title": eff_dtitle,
                                 "date": dt,
                                 "excerpts": [],
                                 "_dense_score": sim_val,
@@ -1915,26 +1941,30 @@ def scan_sessions_decoded_for_canaries(
     matched_ids: list[str] = []
     seen_ids: set[str] = set()
     try:
-        for sr in con.execute("SELECT id, title FROM sessions").fetchall():
-            t = str(sr["title"] or "")
-            if (matchers and any(rx.search(t) for rx in matchers)) or (
-                has_hmacs and _text_hits_erased_phrase(t, hmac_key, canary_hmacs or {})
-            ):
-                hits += 1
-                sid = str(sr["id"])
-                if sid not in seen_ids:
-                    seen_ids.add(sid)
-                    matched_ids.append(sid)
-        for mr in con.execute("SELECT session_fk, seq, content FROM messages").fetchall():
-            c = str(mr["content"] or "")
-            if (matchers and any(rx.search(c) for rx in matchers)) or (
-                has_hmacs and _text_hits_erased_phrase(c, hmac_key, canary_hmacs or {})
-            ):
-                hits += 1
-                tid = f"{mr['session_fk']}#{mr['seq']}"
-                if tid not in seen_ids:
-                    seen_ids.add(tid)
-                    matched_ids.append(tid)
+        for sr in con.execute("SELECT id, title, cwd FROM sessions").fetchall():
+            for field_val in (str(sr["id"] or ""), str(sr["title"] or ""), str(sr["cwd"] or "")):
+                if not field_val:
+                    continue
+                if (matchers and any(rx.search(field_val) for rx in matchers)) or (
+                    has_hmacs and _text_hits_erased_phrase(field_val, hmac_key, canary_hmacs or {})
+                ):
+                    hits += 1
+                    sid = str(sr["id"])
+                    if sid not in seen_ids:
+                        seen_ids.add(sid)
+                        matched_ids.append(sid)
+        for mr in con.execute("SELECT session_fk, seq, msg_key, content FROM messages").fetchall():
+            for field_val in (str(mr["msg_key"] or ""), str(mr["content"] or "")):
+                if not field_val:
+                    continue
+                if (matchers and any(rx.search(field_val) for rx in matchers)) or (
+                    has_hmacs and _text_hits_erased_phrase(field_val, hmac_key, canary_hmacs or {})
+                ):
+                    hits += 1
+                    tid = f"{mr['session_fk']}#{mr['seq']}"
+                    if tid not in seen_ids:
+                        seen_ids.add(tid)
+                        matched_ids.append(tid)
     finally:
         con.close()
     return hits, matched_ids
@@ -2404,33 +2434,39 @@ def _check_ledger_lifecycle_suppression(
             for pr in con.execute(f"SELECT id FROM projects WHERE {sp_clause}", sp_params).fetchall():
                 proj_ids.add(str(pr[0]))
             cand_slots: set[str] = set(q_dotted)
-            # Construct 2-, 3-, and 4-segment candidate dotted/underscored slots from raw + singularized query tokens
-            # (e.g. "sprint sponsorship account manager" -> "sprint.sponsorship.account_manager").
+            # Construct 2-, 3-, and 4-segment candidate dotted/underscored slots across independent per-token
+            # raw/singular variants (e.g. "sales sponsorship accounts manager" -> "sales.sponsorship.account_manager").
+            from itertools import product as _iter_product
+
             raw_small = q_ordered_tokens[:8]
-            sing_small = [t[:-1] if (len(t) > 3 and t.endswith("s") and not t.endswith("ss")) else t for t in raw_small]
-            token_variants = [raw_small] if sing_small == raw_small else [raw_small, sing_small]
-            for toks_small in token_variants:
-                n_toks = len(toks_small)
-                for i in range(n_toks):
-                    if has_first_person:
+            per_tok_forms = [
+                (t, t[:-1]) if (len(t) > 3 and t.endswith("s") and not t.endswith("ss")) else (t,)
+                for t in raw_small
+            ]
+            n_toks = len(raw_small)
+            for i in range(n_toks):
+                if has_first_person:
+                    for ti in per_tok_forms[i]:
                         for pref in _SELF_SLOT_PREFIXES:
-                            cand_slots.add(f"{pref}.{toks_small[i]}")
-                    for j in range(n_toks):
-                        if i == j:
-                            continue
-                        cand_slots.add(f"{toks_small[i]}.{toks_small[j]}")
+                            cand_slots.add(f"{pref}.{ti}")
+                for j in range(n_toks):
+                    if i == j:
+                        continue
+                    for ti, tj in _iter_product(per_tok_forms[i], per_tok_forms[j]):
+                        cand_slots.add(f"{ti}.{tj}")
                         if has_first_person:
                             for pref in _SELF_SLOT_PREFIXES:
-                                cand_slots.add(f"{pref}.{toks_small[i]}.{toks_small[j]}")
-                                cand_slots.add(f"{pref}.{toks_small[i]}_{toks_small[j]}")
-                        for k in range(n_toks):
-                            if k == i or k == j:
-                                continue
-                            cand_slots.add(f"{toks_small[i]}.{toks_small[j]}.{toks_small[k]}")
-                            cand_slots.add(f"{toks_small[i]}.{toks_small[j]}_{toks_small[k]}")
-                            cand_slots.add(f"{toks_small[i]}_{toks_small[j]}.{toks_small[k]}")
-                for start_i in range(max(0, n_toks - 3)):
-                    a, b, c, d = toks_small[start_i : start_i + 4]
+                                cand_slots.add(f"{pref}.{ti}.{tj}")
+                                cand_slots.add(f"{pref}.{ti}_{tj}")
+                    for k in range(n_toks):
+                        if k == i or k == j:
+                            continue
+                        for ti, tj, tk in _iter_product(per_tok_forms[i], per_tok_forms[j], per_tok_forms[k]):
+                            cand_slots.add(f"{ti}.{tj}.{tk}")
+                            cand_slots.add(f"{ti}.{tj}_{tk}")
+                            cand_slots.add(f"{ti}_{tj}.{tk}")
+            for start_i in range(max(0, n_toks - 3)):
+                for a, b, c, d in _iter_product(*per_tok_forms[start_i : start_i + 4]):
                     for s1 in (".", "_"):
                         for s2 in (".", "_"):
                             for s3 in (".", "_"):

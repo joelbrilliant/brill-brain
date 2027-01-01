@@ -2326,8 +2326,13 @@ def plan_edit_apply(
             st_c = item["after"]
             if item["entity"] == "fact":
                 fk_c = str(st_c["key"])
-                in_batch_f = (st_c["space"], fk_c.lower()) in plan_forgotten_facts
-                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=True)
+                in_batch_f = (
+                    (st_c["space"], fk_c.lower()) in plan_forgotten_facts
+                    or (st_c["space"], st_c["project_id"], fk_c.lower()) in plan_forgotten_slots
+                )
+                _sh1, cutoff_f = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=True)
+                _sh2, cutoff_r = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=False)
+                cutoff_iso = max((c for c in (cutoff_f, cutoff_r) if c), default=None)
                 if st_c.get("valid_from"):
                     vf_ts = parse_iso_utc(st_c["valid_from"])
                     if vf_ts is not None:
@@ -2366,7 +2371,10 @@ def plan_edit_apply(
                     "SELECT status, epistemic, observed_at, created_at FROM facts WHERE space = ? AND key = ?",
                     (item["space"], item["key"]),
                 ).fetchone()
-                in_batch_uf = (item["space"], item["key"].lower()) in plan_forgotten_facts
+                in_batch_uf = (
+                    (item["space"], item["key"].lower()) in plan_forgotten_facts
+                    or (item["space"], st_u["project_id"], item["key"].lower()) in plan_forgotten_slots
+                )
                 is_settling_fp = bool(
                     live_fp is not None
                     and (str(live_fp["status"]) == "inbox" or str(live_fp["epistemic"]) != "settled")
@@ -2380,7 +2388,9 @@ def plan_edit_apply(
                         vf_ts = parse_iso_utc(st_u["valid_from"])
                         if vf_ts is not None and vf_ts <= plan_now_ts:
                             raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates same-batch deletion")
-                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
+                _sh1, cutoff_f = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
+                _sh2, cutoff_r = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=False)
+                cutoff_iso = max((c for c in (cutoff_f, cutoff_r) if c), default=None)
                 if cutoff_iso:
                     co_ts = parse_iso_utc(cutoff_iso)
                     if st_u.get("valid_from"):
@@ -2853,8 +2863,13 @@ def commit_edit_apply(
             st_c = item["after"]
             if item["entity"] == "fact":
                 fk_c = str(st_c["key"])
-                in_batch_cf = (st_c["space"], fk_c.lower()) in same_batch_forgotten_facts
-                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=True)
+                in_batch_cf = (
+                    (st_c["space"], fk_c.lower()) in same_batch_forgotten_facts
+                    or (st_c["space"], st_c["project_id"], fk_c.lower()) in same_batch_forgotten_slots
+                )
+                _sh1, cutoff_f = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=True)
+                _sh2, cutoff_r = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=False)
+                cutoff_iso = max((c for c in (cutoff_f, cutoff_r) if c), default=None)
                 if st_c.get("valid_from"):
                     vf_ts = parse_iso_utc(st_c["valid_from"])
                     if vf_ts is not None:
@@ -2892,7 +2907,10 @@ def commit_edit_apply(
                 if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_u["value"])):
                     raise EditConflictError(f"fact {item['space']}:{item['key']} contains forgotten content in space {item['space']!r}")
                 live_f = locked_fact_rows[(item["space"], item["key"])]
-                in_batch_uf = (item["space"], item["key"].lower()) in same_batch_forgotten_facts
+                in_batch_uf = (
+                    (item["space"], item["key"].lower()) in same_batch_forgotten_facts
+                    or (item["space"], st_u["project_id"], item["key"].lower()) in same_batch_forgotten_slots
+                )
                 is_settling_f = bool(
                     (str(live_f["status"]) == "inbox" or str(live_f["epistemic"]) != "settled")
                     and str(st_u["status"]) != "inbox"
@@ -2905,7 +2923,9 @@ def commit_edit_apply(
                         vf_ts = parse_iso_utc(st_u["valid_from"])
                         if vf_ts is not None and vf_ts <= commit_now_ts:
                             raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates same-batch deletion")
-                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
+                _sh1, cutoff_f = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
+                _sh2, cutoff_r = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=False)
+                cutoff_iso = max((c for c in (cutoff_f, cutoff_r) if c), default=None)
                 if cutoff_iso:
                     co_ts = parse_iso_utc(cutoff_iso)
                     if st_u.get("valid_from"):
@@ -3385,8 +3405,6 @@ def commit_edit_apply(
                         """,
                         (sp, f"__hist__:{fkey}", eh, forget_reason_code, clean_actor, now),
                     )
-                if phrase_vals_f:
-                    record_erased_phrase_tombstones_in_tx(con, space=sp, values=phrase_vals_f, now=now)
                 con.execute(
                     """
                     INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
@@ -3527,8 +3545,6 @@ def commit_edit_apply(
                         """,
                         (sp, f"__hist__:{rid}", eh, forget_reason_code, clean_actor, now),
                     )
-                if phrase_vals_r:
-                    record_erased_phrase_tombstones_in_tx(con, space=sp, values=phrase_vals_r, now=now)
                 wl_sources_r: set[str] = set()
                 for wrow in con.execute(
                     "SELECT receipt_json FROM write_log WHERE space = ? AND target_type = 'record' AND target_id = ?",
@@ -3608,6 +3624,14 @@ def commit_edit_apply(
                         reason_code=forget_reason_code,
                         actor=clean_actor,
                         now=now,
+                    )
+                if (purge_mode == "matching" or bool(forget_links)) and forget_canaries:
+                    record_erased_phrase_tombstones_in_tx(
+                        con,
+                        space=forget_space,
+                        values=_filter_erasure_canaries(forget_canaries),
+                        now=now,
+                        include_plain_single_words=(purge_mode == "matching"),
                     )
                 if has_sessions_archive and (forget_links or purge_mode != "linked"):
                     pending_sess_gen = add_pending_session_scrub_in_tx(
