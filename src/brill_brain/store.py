@@ -237,7 +237,7 @@ def slot_stem_token_macs_in_tx(con: sqlite3.Connection, slot: str | None) -> str
     if not clean or not is_single_valued_slot(clean) or "." not in clean:
         return None
     stem, leaf = clean.rsplit(".", 1)
-    if normalize_slot_bag_token(leaf) not in _GENERIC_SLOT_LEAVES:
+    if leaf.lower() not in _GENERIC_SLOT_LEAVES and normalize_slot_bag_token(leaf) not in _GENERIC_SLOT_LEAVES:
         return None
     parts = sorted({normalize_slot_bag_token(p) for p in re.split(r"[._-]+", stem) if len(p) >= 2})
     if len(parts) < 3:

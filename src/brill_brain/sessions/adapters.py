@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlparse
 from brill_brain.truth import _SECRET_RES as SECRET_PATTERNS, contains_secret as _truth_contains_secret
 
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
-ADAPTER_VERSION = 7  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
+ADAPTER_VERSION = 8  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
 UNSAFE_CWD_SENTINEL = "<redacted-cwd>"
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
