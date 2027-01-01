@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 from pathlib import Path
 
-from brill_brain import doctor, ledger, search, store
+_SRC = Path(__file__).resolve().parents[1] / "src"
+if _SRC.is_dir() and str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+from brill_brain import doctor, human_md, ledger, preview, search, store  # noqa: E402
 
 
 def main() -> None:
@@ -30,7 +35,7 @@ def main() -> None:
             inst,
             key="cloud.dashboard_2fa",
             value="Authenticator app enabled for all admins",
-            project="security",
+            project="work",
             confirmed=True,
             agent="antigravity",
         )
@@ -38,38 +43,43 @@ def main() -> None:
             inst,
             key="cloud.primary_region",
             value="ap-southeast-2 (Sydney)",
-            project="infra",
+            project="work",
             confirmed=True,
             agent="antigravity",
         )
         ledger.checkpoint(
             inst,
-            project="infra",
+            project="work",
             summary="Migrated staging database to PostgreSQL 17 with nightly checksummed snapshots.",
             next_step="Promote migration script to production after load test.",
             where="~/Projects/acme-infra",
             agent="codex",
         )
 
-        print("=== 2. Populated Deterministic TOC ===")
-        print(search.build_toc(inst))
+        print("=== 2. Verifiable Silence vs Anchored Recall (auto_turn) ===")
+        silent = preview.preview_instance(inst, "Write a Python regex to parse ISO timestamps", mode="auto_turn", scope="work")
+        print("Utility prompt:", preview.preview_text(silent))
+        hit = preview.preview_instance(inst, "What is our dashboard 2FA setup?", mode="auto_turn", scope="work")
+        print("Memory prompt: ", preview.preview_text(hit))
 
         print("=== 3. Zero-Model Synonym Search ('dashboard MFA' -> finds 'cloud.dashboard_2fa') ===")
-        res = search.search(inst, "dashboard MFA")
+        res = search.search(inst, "dashboard MFA", space="work")
         print(json.dumps(res, indent=2))
 
         print("=== 4. Compact Wildcard Fact Lookup ('cloud.*') ===")
-        print(json.dumps(search.fact_get(inst, "cloud.*"), indent=2))
+        print(json.dumps(search.fact_get(inst, "cloud.*", space="work"), indent=2))
 
-        print("=== 5. Supersede Fact with History ===")
+        print("=== 5. Supersede Fact with History & Generated OVERVIEW.md ===")
         corr = ledger.correct(
             inst,
             "cloud.dashboard_2fa",
             "Hardware FIDO2 key required for admins",
+            space="work",
             reason="Q1 security upgrade",
             confirmed=True,
         )
         print(json.dumps(corr, indent=2))
+        print(human_md.render_overview_md(inst))
 
         print("=== 6. Doctor Smoke Check ===")
         print(json.dumps(doctor.run_doctor(inst, smoke=True), indent=2))

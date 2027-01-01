@@ -11,7 +11,7 @@
 # - Zero network calls required once downloaded.
 #
 # Usage:
-#   sh install-brill-brain-0.1.1.sh [--yes] [--principal NAME] [--name NAME]
+#   sh install-brill-brain-<version>.sh [--yes] [--principal NAME] [--name NAME]
 #                                   [--dir FOLDER] [--timezone ZONE]
 #                                   [--no-connect] [--import-sessions]
 set -eu

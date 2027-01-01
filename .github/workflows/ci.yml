@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies (core has zero runtime deps)
+        run: python -m pip install --upgrade pip pytest
+      - name: Run unit and integration test suite
+        env:
+          PYTHONPATH: src
+        run: pytest -q
+      - name: Run privacy and repo hygiene check
+        run: python tools/hygiene_check.py
+      - name: Run fictional Acme quickstart directly from checkout
+        run: python examples/acme_quickstart.py > /dev/null
+      - name: Build offline release bundle and test clean-HOME stranger install
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT=$(mktemp -d)
+          STRANGER=$(mktemp -d)
+          trap 'rm -rf "$OUT" "$STRANGER"' EXIT
+          python tools/bundle.py --out "$OUT"
+          python tools/hygiene_check.py --wheel "$OUT"/brill_brain-*.whl --installer "$OUT"/install-brill-brain-*.sh
+          export HOME="$STRANGER/home"
+          mkdir -p "$HOME/.local/bin"
+          export PATH="$HOME/.local/bin:$PATH"
+          cd "$OUT"
+          if command -v shasum >/dev/null 2>&1; then shasum -a 256 -c SHA256SUMS; else sha256sum -c SHA256SUMS; fi
+          sh install-brill-brain-*.sh --yes --principal "Alex Rivera" --no-connect
+          brill-brain --version
+          brill-brain remember --key "cloud.dashboard_2fa" --value "Authenticator app enabled" --project work --confirmed --instance "$HOME/Brains/alex-ledger"
+          brill-brain recall "What is our dashboard 2FA setup?" --space work --instance "$HOME/Brains/alex-ledger" | grep -q "Authenticator app enabled"
+          brill-brain preview "Write a Python regex to parse ISO timestamps" --space work --instance "$HOME/Brains/alex-ledger" | grep -q "Nothing would load"
+          brill-brain doctor --smoke --instance "$HOME/Brains/alex-ledger"
