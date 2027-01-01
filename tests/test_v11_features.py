@@ -1243,6 +1243,7 @@ def test_v11_pass4_late_archive_swap_short_symbol_feedback_and_stale_adapter_inv
         "\n".join([
             json.dumps({"session_id": "s1", "cwd": "/Personal/home", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "kestrel billing queue nats jetstream"}]}),
             json.dumps({"session_id": "s2", "cwd": "/Work/secret", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "m2", "role": "user", "content": "quartz signing keys secret work project"}]}),
+            json.dumps({"session_id": "s3", "cwd": "/Personal/home", "started_at": "2027-01-01T10:10:00Z", "messages": [{"id": "m3", "role": "user", "content": "bramble rainwater pump october council rates"}]}),
         ]) + "\n",
         encoding="utf-8",
     )
@@ -1282,6 +1283,42 @@ def test_v11_pass4_late_archive_swap_short_symbol_feedback_and_stale_adapter_inv
     assert emb._load_vault_adapter(vkey) is not None
     toml_ex.write_text(orig_toml + '\nexclude_cwd_prefixes = ["/Work"]\n', encoding="utf-8")
     assert emb._load_vault_adapter(vkey) is None
+
+    # 4. P1: Snapshot-restore mismatch — train with /Work excluded, snapshot sessions.sqlite3, remove exclusion,
+    # retrain (creating weights with /Work), then restore exclusion + snapshot -> digest mismatch rejects stale weights!
+    adapter.record_session_feedback(v_ex, "rental property rainwater", "import:s3")
+    adapter.train_vault_potion_adapter(v_ex, model_spec=str(model_dir), l2=0.05, epochs=15)
+    snap_db = v_ex / "snap_excluded_sessions.sqlite3"
+    shutil.copy2(v_ex / "sessions.sqlite3", snap_db)
+    assert emb._load_vault_adapter(vkey) is not None
+
+    # Remove exclusion & retrain (new adapter file with different digest containing /Work!)
+    toml_ex.write_text(orig_toml, encoding="utf-8")
+    adapter.train_vault_potion_adapter(v_ex, model_spec=str(model_dir), l2=0.02, epochs=25)
+    assert emb._load_vault_adapter(vkey) is not None
+
+    # Restore exclusion + older sessions.sqlite3 snapshot -> digest no longer matches adapter file!
+    toml_ex.write_text(orig_toml + '\nexclude_cwd_prefixes = ["/Work"]\n', encoding="utf-8")
+    shutil.copy2(snap_db, v_ex / "sessions.sqlite3")
+    fresh_emb = semantic.PotionEmbedder(str(model_dir))
+    assert fresh_emb._load_vault_adapter(vkey) is None
+
+    # 5. P1: Exclusion added right before metadata commit (after os.replace) MUST abort and unlink adapter!
+    toml_ex.write_text(orig_toml, encoding="utf-8")
+    orig_bind = adapter._workspace_binding_json
+    hit_bind = {"done": False}
+
+    def _bind_with_late_excl(policy, digest):
+        if not hit_bind["done"]:
+            hit_bind["done"] = True
+            toml_ex.write_text(orig_toml + '\nexclude_cwd_prefixes = ["/Work"]\n', encoding="utf-8")
+        return orig_bind(policy, digest)
+
+    monkeypatch.setattr(adapter, "_workspace_binding_json", _bind_with_late_excl)
+    with pytest.raises(adapter.StoreError, match="changed during adapter metadata commit"):
+        adapter.train_vault_potion_adapter(v_ex, model_spec=str(model_dir), l2=0.05, epochs=10)
+    monkeypatch.setattr(adapter, "_workspace_binding_json", orig_bind)
+    assert not (v_ex / adapter.ADAPTER_FILENAME).exists()
 
 
 

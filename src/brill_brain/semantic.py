@@ -365,14 +365,15 @@ class PotionEmbedder:
         self._adapter_cache: dict[str, tuple[int, int, Any]] = {}
         self._cache_epoch = 0
 
-    def _adapter_workspace_valid(self, vault_dir: Path) -> bool:
-        """Verify `potion_adapter.npy` still matches the vault's live workspace boundary configuration."""
+    def _adapter_workspace_valid(self, vault_dir: Path, adapter_sha256: str) -> bool:
+        """Verify `potion_adapter.npy` digest still matches the vault's live workspace boundary configuration."""
         try:
             from brill_brain.config import load_config
 
             cfg = load_config(vault_dir)
             cur_sig = json.dumps(
                 {
+                    "adapter_sha256": str(adapter_sha256),
                     "scope": str(getattr(cfg, "scope", "shared") or "shared"),
                     "include": list(cfg.sessions.include_cwd_prefixes or ()),
                     "exclude": list(cfg.sessions.exclude_cwd_prefixes or ()),
@@ -437,7 +438,11 @@ class PotionEmbedder:
                 cached = adapter_cache.get(vault_dir_raw)
         if cached is not None and cached[0] == cache_key_meta:
             return cached[1]
-        if not self._adapter_workspace_valid(vault_dir):
+        try:
+            adapter_sha256 = hashlib.sha256(adapter_file.read_bytes()).hexdigest()
+        except OSError:
+            return None
+        if not self._adapter_workspace_valid(vault_dir, adapter_sha256):
             if adapter_cache is not None:
                 with self._lock:
                     adapter_cache.pop(vault_dir_raw, None)

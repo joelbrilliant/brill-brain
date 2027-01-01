@@ -58,14 +58,24 @@ ADAPTER_WS_SIG_KEY = "potion_adapter_ws_sig"
 MAX_FEEDBACK_QUERY_CHARS = 2000
 
 
-def _workspace_policy_json(root: Path) -> str:
-    """Canonical JSON fingerprint of the vault's workspace boundary policy."""
+def _workspace_policy_dict(root: Path) -> dict[str, Any]:
+    """Canonical dict fingerprint of the vault's workspace boundary policy."""
     cfg = load_config(root)
+    return {
+        "scope": str(getattr(cfg, "scope", "shared") or "shared"),
+        "include": list(cfg.sessions.include_cwd_prefixes or ()),
+        "exclude": list(cfg.sessions.exclude_cwd_prefixes or ()),
+    }
+
+
+def _workspace_binding_json(policy: dict[str, Any], adapter_sha256: str) -> str:
+    """Bind a vault's training-time workspace policy to the exact SHA-256 digest of `potion_adapter.npy`."""
     return json.dumps(
         {
-            "scope": str(getattr(cfg, "scope", "shared") or "shared"),
-            "include": list(cfg.sessions.include_cwd_prefixes or ()),
-            "exclude": list(cfg.sessions.exclude_cwd_prefixes or ()),
+            "adapter_sha256": str(adapter_sha256),
+            "scope": str(policy.get("scope") or "shared"),
+            "include": list(policy.get("include") or ()),
+            "exclude": list(policy.get("exclude") or ()),
         },
         sort_keys=True,
     )
@@ -481,6 +491,7 @@ def train_vault_potion_adapter(
             raise StoreError("cannot train potion adapter while pending session erasure scrubs remain")
         epoch_before = _vault_erase_epoch(root, lcon, scon)
         toml_before_train = _brain_toml_bytes(root)
+        ws_policy_snapshot = _workspace_policy_dict(root)
         live_sessions = _live_session_texts_from_con(
             root,
             scon,
@@ -624,6 +635,7 @@ def train_vault_potion_adapter(
         with tmp_path.open("wb") as fh:
             np.save(fh, W, allow_pickle=False)
         os.chmod(tmp_path, 0o600)
+        adapter_sha256 = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
         epoch_pub = _fresh_vault_erase_epoch(root)
         if epoch_pub != epoch_before or _brain_toml_bytes(root) != toml_before_train:
             remove_vault_potion_adapter(root)
@@ -643,12 +655,17 @@ def train_vault_potion_adapter(
             raise StoreError(
                 "vault erasure, session, or workspace state changed during adapter publish; retry adapt"
             )
-        ws_sig_json = _workspace_policy_json(root)
+        ws_sig_json = _workspace_binding_json(ws_policy_snapshot, adapter_sha256)
         scon_c.execute(
             "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES (?, ?, ?)",
             (ADAPTER_WS_SIG_KEY, ws_sig_json, utc_now()),
         )
         scon_c.commit()
+        if _brain_toml_bytes(root) != toml_before_train:
+            remove_vault_potion_adapter(root)
+            raise StoreError(
+                "vault workspace configuration changed during adapter metadata commit; retry adapt"
+            )
         adapter_bytes = out_path.stat().st_size
     finally:
         try:
