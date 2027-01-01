@@ -181,7 +181,10 @@ def test_h1_h2_session_tombstone_survives_backup_restore_and_cli_audit(tmp_path:
     restored = tmp_path / "restored"
     restored.mkdir()
     with tarfile.open(bk["bundle"], "r:gz") as tar:
-        tar.extractall(restored)
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(restored, filter="data")
+        else:
+            tar.extractall(restored)
 
     sync_sessions(restored, roots=roots)
     assert sessions_status(restored)["sessions"] == 0
