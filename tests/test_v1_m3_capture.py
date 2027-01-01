@@ -214,6 +214,7 @@ def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
                 "messages": [
                     {"id": "u1", "role": "user", "content": "Unrelated grocery list: buy oats and apples."},
                     {"id": "u2", "role": "user", "content": "Remember that our backup server is in Sydney."},
+                    {"id": "u3", "role": "user", "content": "I booked the Brisbane flight from my office."},
                 ],
             }),
             json.dumps({
@@ -229,7 +230,7 @@ def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
     )
     import_sessions_jsonl(d, j)
 
-    # P0-1: Stale source_location pointing to unrelated turn MUST be rejected (never link/delete unrelated turn!)
+    # P0-1: Stale source_location (including bag-of-words overlap!) MUST be rejected (require contiguous quote/claim match!)
     stale = capture.capture_turn(
         d,
         "Remember that our backup server is in Sydney.",
@@ -238,6 +239,15 @@ def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
     )
     assert stale["captured"] is False
     assert stale["reason"] == "source_mismatch"
+
+    bag_overlap = capture.capture_turn(
+        d,
+        "Remember that our office is in Brisbane.",
+        space="personal",
+        source_location="import:s1#3",
+    )
+    assert bag_overlap["captured"] is False
+    assert bag_overlap["reason"] == "source_mismatch"
 
     # P1-2: Capturing identical text from two distinct sessions creates TWO distinct records with independent links!
     c_s1 = capture.capture_turn(
@@ -282,7 +292,7 @@ def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
     ledger.forget(d, c_cid["id"], space="personal")
     retry_cid = capture.capture_turn(
         d,
-        "Remember that our print vendor is Snap Brisbane.",
+        "Remember that our print vendor is Snap Brisbane!",
         space="personal",
         change_id="cap-cid-forget-1",
     )
@@ -290,7 +300,7 @@ def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
     assert retry_cid["reason"] == "tombstoned_replay"
     assert retry_cid["receipt_text"] == ""
 
-    # P1-3b: Reusing a fact's --change-id MUST NOT return a receipt telling the user to forget that fact!
+    # P1-3b: Reusing a fact's OR a settled note's --change-id MUST return change_id_conflict (never instruct deleting it!)
     ledger.remember(d, key="ops.region", value="ap-southeast-2", space="personal", confirmed=True, change_id="fact-cid-99")
     reuse = capture.capture_turn(
         d,
@@ -301,6 +311,24 @@ def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
     assert reuse["captured"] is False
     assert reuse["reason"] == "change_id_conflict"
     assert "ops.region" not in reuse["receipt_text"]
+
+    settled_note = ledger.remember(
+        d,
+        "Always confirm deploy windows with operations.",
+        kind="note",
+        space="personal",
+        confirmed=True,
+        change_id="settled-note-cid-99",
+    )
+    reuse_settled = capture.capture_turn(
+        d,
+        "Remember that we archive invoices every Friday.",
+        space="personal",
+        change_id="settled-note-cid-99",
+    )
+    assert reuse_settled["captured"] is False
+    assert reuse_settled["reason"] == "change_id_conflict"
+    assert settled_note["id"] not in reuse_settled["receipt_text"]
 
     # P0-2: Forget with --everywhere, then append erased sentence after a fresh cue -> erased text MUST NOT be stored!
     c_er = capture.capture_turn(d, "Remember that our secret cabin road is Wattlebridge.", space="personal")

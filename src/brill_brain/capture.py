@@ -8,7 +8,6 @@ verified `#key:` session turn link, deterministic idempotency, and a concise rec
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -167,21 +166,17 @@ def _make_title(claim: str) -> str:
 
 
 def _turn_backs_capture(turn_content: str, quote: str, claim: str) -> bool:
-    """Verify a linked session turn actually contains the captured quote or claim before linking."""
-    turn_toks = _norm_tokens(turn_content)
-    if not turn_toks:
+    """Require an exact contiguous whole-token quote or claim match inside the linked session turn."""
+    turn_norm = " ".join(_norm_tokens(turn_content))
+    if not turn_norm:
         return False
-    turn_norm = " ".join(turn_toks)
+    padded_turn = f" {turn_norm} "
     quote_norm = " ".join(_norm_tokens(quote))
     claim_norm = " ".join(_norm_tokens(claim))
-    if (quote_norm and quote_norm in turn_norm) or (claim_norm and claim_norm in turn_norm):
-        return True
-    claim_content = [t for t in _norm_tokens(claim) if t not in _STOPWORDS]
-    if not claim_content:
-        return False
-    turn_set = set(turn_toks)
-    overlap = sum(1 for t in claim_content if t in turn_set) / len(claim_content)
-    return overlap >= 0.85
+    return bool(
+        (quote_norm and f" {quote_norm} " in padded_turn)
+        or (claim_norm and f" {claim_norm} " in padded_turn)
+    )
 
 
 def _hits_tombstones(instance_dir: Path, space: str, texts: tuple[str, ...]) -> bool:
@@ -224,36 +219,44 @@ def _hits_tombstones(instance_dir: Path, space: str, texts: tuple[str, ...]) -> 
         con.close()
 
 
-def _check_existing_change_id(instance_dir: Path, change_id: str) -> str | None:
-    """Inspect existing idempotency_keys for `change_id`.
+def _check_existing_change_id(
+    instance_dir: Path,
+    change_id: str,
+    expected_space: str,
+    expected_claim: str,
+) -> str | None:
+    """Validate `change_id` against `write_log` and live `records`.
 
     Returns:
-      - None if unseen or points to a still-live non-forgotten record
-      - 'change_id_conflict' if change_id belongs to a non-record entity (e.g. a fact)
-      - 'tombstoned_replay' if the previously captured record was forgotten/deleted
+      - None if unseen or points to the exact same still-live tentative inbox capture
+      - 'change_id_conflict' if change_id belongs to another space, a non-record, a settled record, or a different claim
+      - 'tombstoned_replay' if the previously captured record was forgotten or removed
     """
     con = store.connect_ro(instance_dir)
     try:
         row = con.execute(
-            "SELECT op, result_json FROM idempotency_keys WHERE change_id = ?",
+            "SELECT space, target_type, target_id FROM write_log WHERE change_id = ?",
             (change_id,),
         ).fetchone()
         if row is None:
             return None
-        try:
-            prev = json.loads(str(row["result_json"] or "{}"))
-        except ValueError:
+        if str(row["space"] or "") != expected_space or str(row["target_type"] or "") != "record":
             return "change_id_conflict"
-        if not isinstance(prev, dict) or str(prev.get("entity") or "") != "record":
-            return "change_id_conflict"
-        rid = str(prev.get("id") or "")
+        rid = str(row["target_id"] or "")
         if not rid:
             return "change_id_conflict"
-        rrow = con.execute("SELECT status FROM records WHERE id = ?", (rid,)).fetchone()
+        rrow = con.execute(
+            "SELECT status, epistemic, body FROM records WHERE id = ?",
+            (rid,),
+        ).fetchone()
         if rrow is None or str(rrow["status"] or "") == "forgotten":
             return "tombstoned_replay"
-        return None
-    except sqlite3.OperationalError:
+        if (
+            str(rrow["status"] or "") != "inbox"
+            or str(rrow["epistemic"] or "") != "tentative"
+            or str(rrow["body"] or "") != expected_claim
+        ):
+            return "change_id_conflict"
         return None
     finally:
         con.close()
@@ -306,8 +309,7 @@ def extract_capture_candidate(
                 return None, "secret_rejected"
             if _is_memory_echo(cand_seg, claim, recalled_texts):
                 return None, "memory_echo"
-            if not claim.endswith("."):
-                claim = f"{claim}."
+            claim = claim.rstrip(".!") + "."
             return (
                 CaptureCandidate(
                     cue=cue_name,
@@ -423,9 +425,9 @@ def capture_turn(
             "receipt_text": "",
         }
 
-    # Verify any existing change_id points to a live record (never a fact or forgotten record!).
+    # Verify any existing change_id points to the exact same live tentative inbox record (never a fact, settled note, or forgotten record!).
     if eff_change_id:
-        cid_problem = _check_existing_change_id(root, eff_change_id)
+        cid_problem = _check_existing_change_id(root, eff_change_id, eff_space_tag, cand.claim)
         if cid_problem is not None:
             return {
                 "captured": False,
@@ -490,13 +492,27 @@ def capture_turn(
     rec_id = str(res["id"])
     res_space = str(res.get("space") or eff_space_tag)
     res_proj = str(res.get("project_id") or project)
-    res_status = str(res.get("record_status") or "inbox")
-    if res_status == "forgotten":
+    con_chk = store.connect_ro(root)
+    try:
+        live_r = con_chk.execute(
+            "SELECT status, epistemic, body FROM records WHERE id = ?",
+            (rec_id,),
+        ).fetchone()
+    finally:
+        con_chk.close()
+    if live_r is None or str(live_r["status"] or "") == "forgotten":
         return {
             "captured": False,
             "reason": "tombstoned_replay",
             "receipt_text": "",
         }
+    if str(live_r["status"] or "") != "inbox" or str(live_r["epistemic"] or "") != "tentative":
+        return {
+            "captured": False,
+            "reason": "change_id_conflict",
+            "receipt_text": "",
+        }
+    res_status = str(live_r["status"])
     receipt_text = (
         f"Saved to inbox ({rec_id}, {res_space}/{res_proj}, {eff_kind}): "
         f"{cand.title} (forget: brill-brain forget {rec_id})"
