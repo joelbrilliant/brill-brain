@@ -244,6 +244,20 @@ def _parse_key_spec_title_hashes(encoded_key_spec: str) -> frozenset[str]:
     return frozenset(out)
 
 
+def _parse_key_spec_erased_seqs(encoded_key_spec: str) -> frozenset[int]:
+    """Parse durable `|seq:<n,...>` erased 1-based sequence tags from `#key:` target specs."""
+    raw = str(encoded_key_spec or "")
+    out: set[int] = set()
+    for tag in raw.split("|")[1:]:
+        t = tag.strip()
+        if t.startswith("seq:"):
+            for sq in t[4:].split(","):
+                sq_c = sq.strip()
+                if sq_c.isdigit() and int(sq_c) >= 1:
+                    out.add(int(sq_c))
+    return frozenset(out)
+
+
 def _title_hmac24(title: str | None, hmac_key: bytes | None) -> str:
     """Compute a 96-bit keyed (or legacy normalized) digest exclusively for scrubbed session titles."""
     s = " ".join(str(title or "").strip().split())
@@ -265,6 +279,7 @@ def format_turn_tombstone_target_id(
     sib_h8s: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
     from_h8s: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
     title_hashes: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
+    erased_seqs: tuple[int, ...] | list[int] | set[int] | frozenset[int] = (),
 ) -> str:
     """Format the ONE canonical content_tombstones.target_id for a forgotten session turn (zero plaintext metadata)."""
     base = f"{sid}#key:{quote(orig_mk, safe=':_-.')}"
@@ -280,6 +295,9 @@ def format_turn_tombstone_target_id(
     fr_s = sorted({str(x).strip() for x in from_h8s if str(x).strip()})
     if fr_s:
         tags.append("from:" + ",".join(fr_s))
+    sq_s = sorted({int(x) for x in erased_seqs if isinstance(x, int) and not isinstance(x, bool) and int(x) >= 1})
+    if sq_s:
+        tags.append("seq:" + ",".join(str(x) for x in sq_s))
     th_s = sorted({str(x).strip() for x in title_hashes if str(x).strip()})
     if th_s:
         tags.append("th:" + ",".join(th_s))
@@ -350,6 +368,7 @@ class TurnTombstone:
     from_h8s: frozenset[str] = frozenset()
     allow_h12_fallback: bool = False
     title_hashes: frozenset[str] = frozenset()
+    erased_seqs: frozenset[int] = frozenset()
     title_only: bool = False
 
 
@@ -913,6 +932,7 @@ def _load_session_turn_tombstones_from_con(
         froms: set[str],
         forgotten_at: str = "",
         title_hashes: set[str] | frozenset[str] = frozenset(),
+        erased_seqs: set[int] | frozenset[int] = frozenset(),
     ) -> None:
         s_map = acc.setdefault(sid, {})
         if tk not in s_map:
@@ -924,6 +944,7 @@ def _load_session_turn_tombstones_from_con(
                 "sibs": set(sibs),
                 "froms": set(froms),
                 "title_hashes": set(title_hashes),
+                "erased_seqs": set(erased_seqs),
                 "forgotten_ats": ({forgotten_at} if forgotten_at else set()),
                 "has_h12": bool(spec is not None and spec[1]),
             }
@@ -938,6 +959,7 @@ def _load_session_turn_tombstones_from_con(
             ent["sibs"].update(sibs)
             ent["froms"].update(froms)
             ent["title_hashes"].update(title_hashes)
+            ent["erased_seqs"].update(erased_seqs)
             if forgotten_at:
                 ent["forgotten_ats"].add(forgotten_at)
 
@@ -958,6 +980,7 @@ def _load_session_turn_tombstones_from_con(
                 continue
             spec_k, _hm, sib_k, from_k, alias_k = _parse_key_spec_meta(key_part)
             th_k = frozenset() if is_shared_vault else _parse_key_spec_title_hashes(key_part)
+            sq_k = _parse_key_spec_erased_seqs(key_part)
             if not spec_k[0]:
                 continue
             # Migrate legacy Pass-15 (`a4a99ba`) `#key:__scrubbed_title__|th:...` title-only tombstones cleanly
@@ -985,6 +1008,7 @@ def _load_session_turn_tombstones_from_con(
                 set(from_k),
                 fgt_at,
                 title_hashes=th_k,
+                erased_seqs=sq_k,
             )
         elif "#title|" in tid:
             sid_t, title_part = tid.split("#title|", 1)
@@ -1373,6 +1397,7 @@ def _load_session_turn_tombstones_from_con(
                     and s_map[tk]["spec"][1]
                 ),
                 title_hashes=frozenset(s_map[tk]["title_hashes"]),
+                erased_seqs=frozenset(s_map[tk]["erased_seqs"]),
                 title_only=False,
             )
             for tk in acc_order.get(sid, ())
@@ -1414,7 +1439,23 @@ def reconcile_turn_tombstones(
     if not body_tombs:
         return suppressed_indices, discovered_updates, suppressed_by_tomb_key, satisfied_tkeys
 
-    # Step 1: Exact primary_spec or discovered alias_h16s (or legacy from_h8s) match
+    def _has_unprotected_content_match_elsewhere(t_chk: TurnTombstone, skip_idx: int) -> bool:
+        if not t_chk.hashes:
+            return False
+        th_set = set(t_chk.hashes)
+        for j, (mk_j, _r_j, c_j) in enumerate(messages):
+            if j == skip_idx or j in suppressed_indices:
+                continue
+            if t_chk.sib_h8s and _msg_key_h8(mk_j) in t_chk.sib_h8s:
+                continue
+            if _text_matches_turn_hashes(c_j, hmac_key, th_set):
+                return True
+        return False
+
+    # Step 1a: Direct primary_spec / alias / from_h8 match WITH matching content hash (or trivial scalar with no hashes).
+    # Step 1b: Key-only direct match (for in-place edits of unique IDs) ONLY when the tombstone is still unsatisfied
+    #          AND no other unprotected message in this session literally matches t.hashes (prevents v0.3.6 line-number
+    #          keys like '2' from colliding with an unrelated JSONL message ID '2' while '1' holds the erased turn!).
     for idx, (mk, role, content) in enumerate(messages):
         mk_h16 = _msg_key_h16(mk)
         mk_h8 = _msg_key_h8(mk)
@@ -1424,11 +1465,37 @@ def reconcile_turn_tombstones(
                 or (mk_h16 in t.alias_h16s)
                 or (mk_h8 in t.from_h8s)
             )
-            if direct_hit:
-                suppressed_indices.add(idx)
-                satisfied_tkeys.add(t.tomb_key)
-                if idx not in suppressed_by_tomb_key:
-                    suppressed_by_tomb_key[idx] = t.tomb_key
+            if not direct_hit:
+                continue
+            if t.hashes and not _text_matches_turn_hashes(content, hmac_key, set(t.hashes)):
+                continue
+            suppressed_indices.add(idx)
+            satisfied_tkeys.add(t.tomb_key)
+            if idx not in suppressed_by_tomb_key:
+                suppressed_by_tomb_key[idx] = t.tomb_key
+
+    for idx, (mk, role, content) in enumerate(messages):
+        if idx in suppressed_indices:
+            continue
+        mk_h16 = _msg_key_h16(mk)
+        mk_h8 = _msg_key_h8(mk)
+        for t in body_tombs:
+            if t.tomb_key in satisfied_tkeys:
+                continue
+            key_match = bool(
+                t.primary_spec is not None
+                and _turn_matches_key_specs(mk, role, content, {t.primary_spec})
+                and not t.alias_h16s
+            )
+            alias_match = bool((mk_h16 in t.alias_h16s) or (mk_h8 in t.from_h8s))
+            if not (key_match or alias_match):
+                continue
+            if t.hashes and _has_unprotected_content_match_elsewhere(t, idx):
+                continue
+            suppressed_indices.add(idx)
+            satisfied_tkeys.add(t.tomb_key)
+            if idx not in suppressed_by_tomb_key:
+                suppressed_by_tomb_key[idx] = t.tomb_key
 
     # Step 2: Bounded 1-turn content-hash AND original `@h12` fallback for UNSATISFIED tombstones
     for t in body_tombs:
@@ -1823,8 +1890,9 @@ def _assign_stable_seqs_in_tx(
     kept_indexed: list[tuple[int, RawMessage]],
     *,
     had_guards: bool,
+    reserved_seqs: set[int] | frozenset[int] = frozenset(),
 ) -> list[tuple[int, RawMessage]]:
-    """Preserve original 1-based seq numbers across tombstoned turn drops so pre-v1 bare #seq refs never shift onto later turns."""
+    """Preserve original 1-based seq numbers across tombstoned turn drops and backup restores so pre-v1 bare #seq refs never shift onto later turns."""
     if not kept_indexed:
         return []
     prev_by_mkey: dict[str, int] = {}
@@ -1855,6 +1923,9 @@ def _assign_stable_seqs_in_tx(
                 if rc_s is not None:
                     prev_s = rc_s
         eff_seq = max(orig_seq, prev_s, last_seq + 1)
+        if reserved_seqs:
+            while eff_seq in reserved_seqs:
+                eff_seq += 1
         out.append((eff_seq, m))
         last_seq = eff_seq
     return out
@@ -1869,12 +1940,12 @@ def _filter_incoming_messages_against_tombstones(
     live_hmac_key: bytes | None,
     live_hmacs: dict[int, set[str]],
     now: str,
-) -> tuple[list[tuple[int, RawMessage]], dict[str, tuple[set[str], set[str], set[str]]]]:
-    """Unified turn-identity reconciliation for incoming sync/import messages; preserves original 1-based seqs and persists discovered updates."""
+) -> tuple[list[tuple[int, RawMessage]], dict[str, tuple[set[str], set[str], set[str]]], set[int]]:
+    """Unified turn-identity reconciliation for incoming sync/import messages; preserves original 1-based seqs and returns unsatisfied erased seq slots."""
     if not msgs:
-        return [], {}
+        return [], {}, set()
     if not tombstones and not live_hmacs:
-        return [(idx + 1, m) for idx, m in enumerate(msgs)], {}
+        return [(idx + 1, m) for idx, m in enumerate(msgs)], {}, set()
     # If an upgraded legacy tombstone (`a2c8931`/`c728d56`) still has empty hashes after ledger-only restore,
     # recover its hash from an explicitly protected surviving sibling in `msgs` ONLY when `@h12` also matches
     # (so an edited sibling `b:Y` can NEVER pollute `t.hashes` with `H(Y)`!).
@@ -1905,12 +1976,13 @@ def _filter_incoming_messages_against_tombstones(
                     from_h8s=t.from_h8s,
                     allow_h12_fallback=t.allow_h12_fallback,
                     title_hashes=t.title_hashes,
+                    erased_seqs=t.erased_seqs,
                 )
                 recovered_updates.setdefault(t.tomb_key, (set(), set(), set()))[2].update(rec_hs)
         eff_tombstones.append(t)
 
     tuples = [(m.message_key, m.role, m.content) for m in msgs]
-    sup_idx, discovered_updates, sup_by_tk, _sat = reconcile_turn_tombstones(tuples, eff_tombstones, live_hmac_key)
+    sup_idx, discovered_updates, sup_by_tk, sat_tkeys = reconcile_turn_tombstones(tuples, eff_tombstones, live_hmac_key)
     for tk_r, (al_r, sb_r, hs_r) in recovered_updates.items():
         slot = discovered_updates.setdefault(tk_r, (set(), set(), set()))
         slot[0].update(al_r)
@@ -1921,6 +1993,12 @@ def _filter_incoming_messages_against_tombstones(
             sup_idx.add(idx)
     remaining_indexed = [(idx + 1, m) for idx, m in enumerate(msgs) if idx not in sup_idx]
     remaining_msgs = [m for _orig_seq, m in remaining_indexed]
+    unsatisfied_erased_seqs = {
+        sq
+        for t in eff_tombstones
+        if (not t.title_only) and t.tomb_key not in sat_tkeys
+        for sq in t.erased_seqs
+    }
     tomb_by_tk = {t.tomb_key: t for t in eff_tombstones}
     if sup_idx:
         for idx_s in sorted(sup_idx):
@@ -1940,7 +2018,7 @@ def _filter_incoming_messages_against_tombstones(
                         discovered_updates.setdefault(tk, (set(), set(), set()))[1].add(_msg_key_h8(rm.message_key))
     if discovered_updates:
         _save_reconciled_tombstones_in_tx(con, sid=sid, updates=discovered_updates, now=now)
-    return remaining_indexed, discovered_updates
+    return remaining_indexed, discovered_updates, unsatisfied_erased_seqs
 
 
 def _purge_unpurged_session_turns_in_archive(
@@ -2508,7 +2586,7 @@ def sync_sessions(
             live_tombs = list(live_tombstones_by_sid.get(full_id, []))
             live_hmacs = _merge_session_hmacs(full_id, live_hmacs_g, live_hmacs_s)
             before_cnt = len(kept)
-            kept_indexed, filt_disc = _filter_incoming_messages_against_tombstones(
+            kept_indexed, filt_disc, missing_erased_seqs = _filter_incoming_messages_against_tombstones(
                 con,
                 sid=full_id,
                 msgs=kept,
@@ -2528,7 +2606,9 @@ def sync_sessions(
                 else:
                     safe_title = _safe_title(desc, kept_msgs)
 
-            stable_indexed = _assign_stable_seqs_in_tx(con, full_id, kept_indexed, had_guards=had_guards)
+            stable_indexed = _assign_stable_seqs_in_tx(
+                con, full_id, kept_indexed, had_guards=had_guards, reserved_seqs=missing_erased_seqs
+            )
             con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
             con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
             if not stable_indexed and had_guards:
@@ -3086,7 +3166,7 @@ def import_sessions_jsonl(
             live_tombs = live_tombstones_by_sid.get(full_id, [])
             live_hmacs = _merge_session_hmacs(full_id, live_hmacs_g, live_hmacs_s)
             before_cnt = len(kept)
-            kept_indexed, filt_disc = _filter_incoming_messages_against_tombstones(
+            kept_indexed, filt_disc, missing_erased_seqs = _filter_incoming_messages_against_tombstones(
                 con,
                 sid=full_id,
                 msgs=kept,
@@ -3112,7 +3192,9 @@ def import_sessions_jsonl(
                     safe_title = safe_title_line(fallback_t, fallback=f"{harness} session")
 
             was_existing = full_id in existing
-            stable_indexed = _assign_stable_seqs_in_tx(con, full_id, kept_indexed, had_guards=had_imp_guards)
+            stable_indexed = _assign_stable_seqs_in_tx(
+                con, full_id, kept_indexed, had_guards=had_imp_guards, reserved_seqs=missing_erased_seqs
+            )
             con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
             con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
             con.execute(
@@ -4269,6 +4351,7 @@ def scrub_sessions_for_forget(
     tombstone_updates: list[tuple[str, str, str | None, list[str], list[str], list[str]]] = []
     # Each item: (sid, tomb_key, th24)
     scrubbed_title_updates: list[tuple[str, str, str]] = []
+    scrubbed_seq_updates: list[tuple[str, str, int]] = []
     legacy_positional_unverified = False
     unlinked_matches: list[str] = []
     scrubbed_texts: list[str] = []
@@ -4564,6 +4647,8 @@ def scrub_sessions_for_forget(
                 tombstone_updates.append(
                     (sid, tk, h12_tk, sorted(all_hashes_tk), sorted(aliases_tk), sorted(sibs_tk))
                 )
+                if tk and int(mr["seq"]) >= 1:
+                    scrubbed_seq_updates.append((sid, tk, int(mr["seq"])))
                 turns_scrubbed += 1
 
             # Persist dedicated scrubbed-title HMAC (`|th:` on turn row, or `#title|th:` when no turn was hit)
@@ -4654,6 +4739,7 @@ def scrub_sessions_for_forget(
         "title_scrubbed_session_ids": sorted(set(title_scrubbed_session_ids)),
         "tombstone_updates": tombstone_updates,
         "scrubbed_title_updates": scrubbed_title_updates,
+        "scrubbed_seq_updates": scrubbed_seq_updates,
         "legacy_positional_unverified": legacy_positional_unverified,
         "unlinked_session_matches": unlinked_matches,
         "scrubbed_texts": scrubbed_texts,

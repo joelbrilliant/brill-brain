@@ -668,13 +668,15 @@ def _upsert_session_turn_tombstone_in_tx(
     add_sib_h8s: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     add_from_h8s: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
     add_title_hashes: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
+    add_erased_seqs: list[int] | tuple[int, ...] | set[int] | frozenset[int] = (),
     reason_code: str,
     actor: str,
     now: str,
     insert_if_missing: bool = True,
 ) -> None:
-    """Upsert ONE canonical content_tombstones row per (space, sid, orig_mk), merging hashes, |akh:, |sib:, and |th: in place."""
+    """Upsert ONE canonical content_tombstones row per (space, sid, orig_mk), merging hashes, |akh:, |sib:, |seq:, and |th: in place."""
     from brill_brain.sessions.store import (
+        _parse_key_spec_erased_seqs as _parse_sess_erased_seqs,
         _parse_key_spec_meta as _parse_sess_meta,
         _parse_key_spec_title_hashes as _parse_sess_title_hashes,
         _split_tomb_hashes as _split_sess_hashes,
@@ -702,6 +704,9 @@ def _upsert_session_turn_tombstone_in_tx(
     merged_sibs: set[str] = {str(x).strip() for x in add_sib_h8s if str(x).strip()}
     merged_froms: set[str] = {str(x).strip() for x in add_from_h8s if str(x).strip()}
     merged_title_hashes: set[str] = {str(x).strip() for x in add_title_hashes if str(x).strip()}
+    merged_erased_seqs: set[int] = {
+        int(x) for x in add_erased_seqs if isinstance(x, int) and not isinstance(x, bool) and int(x) >= 1
+    }
 
     for er in ex_rows:
         etid = str(er["target_id"] or "")
@@ -714,6 +719,7 @@ def _upsert_session_turn_tombstone_in_tx(
             merged_froms.update(efrom)
             merged_aliases.update(ealias)
             merged_title_hashes.update(_parse_sess_title_hashes(ekey_part))
+            merged_erased_seqs.update(_parse_sess_erased_seqs(ekey_part))
         for h_item in _split_sess_hashes(str(er["content_sha256"] or "")):
             if h_item not in merged_hashes:
                 merged_hashes.append(h_item)
@@ -731,6 +737,7 @@ def _upsert_session_turn_tombstone_in_tx(
         sib_h8s=merged_sibs,
         from_h8s=merged_froms,
         title_hashes=merged_title_hashes,
+        erased_seqs=merged_erased_seqs,
     )
     new_ch = ",".join(merged_hashes)
 
@@ -963,6 +970,7 @@ def _finalize_forget_everywhere(
         purged_sids: list[str] = []
         tombstone_updates: list[tuple[str, str, str | None, list[str], list[str], list[str]]] = []
         scrubbed_title_updates: list[tuple[str, str, str]] = []
+        scrubbed_seq_updates: list[tuple[str, str, int]] = []
         extra_scrubbed_all: list[str] = []
         extra_scrubbed_matching: list[str] = []
         retry_hints_to_save: dict[str, list[list[object]]] = {}
@@ -986,6 +994,7 @@ def _finalize_forget_everywhere(
                 purged_sids = list(sres.get("purged_session_ids") or [])
                 tombstone_updates.extend(sres.get("tombstone_updates") or ())
                 scrubbed_title_updates.extend(sres.get("scrubbed_title_updates") or ())
+                scrubbed_seq_updates.extend(sres.get("scrubbed_seq_updates") or ())
                 unlinked_session_matches = list(sres.get("unlinked_session_matches") or [])
                 extra_scrubbed_all = list(sres.get("scrubbed_texts") or [])
                 remaining_messages = int(sres.get("remaining_messages", 0))
@@ -1076,6 +1085,7 @@ def _finalize_forget_everywhere(
                         purged_sids.extend(pres.get("purged_session_ids") or ())
                         tombstone_updates.extend(pres.get("tombstone_updates") or ())
                         scrubbed_title_updates.extend(pres.get("scrubbed_title_updates") or ())
+                        scrubbed_seq_updates.extend(pres.get("scrubbed_seq_updates") or ())
                         extra_scrubbed_all.extend(pres.get("scrubbed_texts") or ())
                         extra_scrubbed_matching.extend(pres.get("scrubbed_texts") or ())
                         remaining_messages = int(pres.get("remaining_messages", 0))
@@ -1151,6 +1161,7 @@ def _finalize_forget_everywhere(
                         purged_sids.extend(pres.get("purged_session_ids") or ())
                         tombstone_updates.extend(pres.get("tombstone_updates") or ())
                         scrubbed_title_updates.extend(pres.get("scrubbed_title_updates") or ())
+                        scrubbed_seq_updates.extend(pres.get("scrubbed_seq_updates") or ())
                         p_unlinked = list(pres.get("unlinked_session_matches") or ())
                         unlinked_session_matches.extend(p_unlinked)
                         extra_scrubbed_all.extend(pres.get("scrubbed_texts") or ())
@@ -1208,6 +1219,7 @@ def _finalize_forget_everywhere(
                 purged_sids.extend(sres.get("purged_session_ids") or ())
                 tombstone_updates.extend(sres.get("tombstone_updates") or ())
                 scrubbed_title_updates.extend(sres.get("scrubbed_title_updates") or ())
+                scrubbed_seq_updates.extend(sres.get("scrubbed_seq_updates") or ())
                 scrubbed_turn_set = set(scrubbed_turn_ids)
                 purged_sids_set = set(purged_sids)
                 title_scrubbed_sids_set = set(sres.get("title_scrubbed_session_ids") or ())
@@ -1324,6 +1336,7 @@ def _finalize_forget_everywhere(
                 purged_sids
                 or tombstone_updates
                 or scrubbed_title_updates
+                or scrubbed_seq_updates
                 or recon_mirror_updates
                 or recon_th_mirror
                 or matching_phrase_vals
@@ -1381,6 +1394,19 @@ def _finalize_forget_everywhere(
                             now=now,
                             insert_if_missing=False,
                         )
+                for sq_sid, sq_tk, sq_val in scrubbed_seq_updates:
+                    _upsert_session_turn_tombstone_in_tx(
+                        rcon,
+                        space=space,
+                        sid=sq_sid,
+                        orig_mk=sq_tk,
+                        h12=None,
+                        add_erased_seqs=[sq_val],
+                        reason_code=reason_code,
+                        actor=actor,
+                        now=now,
+                        insert_if_missing=False,
+                    )
                 for m_sid, m_tk, m_hashes, m_aliases, m_sibs in recon_mirror_updates:
                     _upsert_session_turn_tombstone_in_tx(
                         rcon,
