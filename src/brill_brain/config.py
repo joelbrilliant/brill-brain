@@ -66,6 +66,12 @@ class SemanticConfig:
 
 
 @dataclass(frozen=True)
+class CaptureConfig:
+    """Opt-in zero-LLM explicit-cue capture into tentative inbox (default OFF)."""
+    enabled: bool = False
+
+
+@dataclass(frozen=True)
 class BrainConfig:
     name: str
     principal: str
@@ -76,6 +82,7 @@ class BrainConfig:
     local_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
     generic_stoplist: frozenset[str] = frozenset()
     semantic: SemanticConfig = field(default_factory=SemanticConfig)
+    capture: CaptureConfig = field(default_factory=CaptureConfig)
 
 
 @dataclass(frozen=True)
@@ -422,6 +429,12 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
         top_k=top_k,
     )
 
+    cap = raw.get("capture") if isinstance(raw.get("capture"), dict) else {}
+    cap_enabled_raw = cap.get("enabled", False)
+    if not isinstance(cap_enabled_raw, bool):
+        raise ConfigError(f"{path}: capture.enabled must be a boolean")
+    capture_cfg = CaptureConfig(enabled=cap_enabled_raw)
+
     return BrainConfig(
         name=name,
         principal=principal,
@@ -432,6 +445,7 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
         local_aliases=aliases,
         generic_stoplist=stoplist,
         semantic=semantic_cfg,
+        capture=capture_cfg,
     )
 
 

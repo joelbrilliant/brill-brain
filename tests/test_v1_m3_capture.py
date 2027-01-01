@@ -1,0 +1,198 @@
+"""Tests for Milestone 3 opt-in zero-LLM Capture-with-Receipt."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from brill_brain import capture, config, ledger, search, store
+from brill_brain.sessions.store import get_session, import_sessions_jsonl
+
+
+def test_capture_config_defaults_off_and_rejects_non_bool(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="cap-cfg", scope="personal")
+    cfg = config.load_config(d)
+    assert cfg.capture.enabled is False
+
+    # Hook mode stays strictly silent while [capture] enabled = false
+    res = capture.capture_turn(d, "Remember that our staging database runs on port 5439.", require_opt_in=True)
+    assert res["captured"] is False
+    assert res["reason"] == "capture_disabled"
+    assert res["receipt_text"] == ""
+
+    toml_p = d / "brain.toml"
+    base = toml_p.read_text(encoding="utf-8")
+    toml_p.write_text(base + '\n[capture]\nenabled = "yes"\n', encoding="utf-8")
+    with pytest.raises(config.ConfigError, match="capture.enabled"):
+        config.load_config(d)
+
+    toml_p.write_text(base + "\n[capture]\nenabled = true\n", encoding="utf-8")
+    assert config.load_config(d).capture.enabled is True
+    res_on = capture.capture_turn(d, "Remember that our staging database runs on port 5439.", require_opt_in=True)
+    assert res_on["captured"] is True
+    assert res_on["status"] == "inbox"
+    assert res_on["epistemic"] == "tentative"
+    assert "Saved to inbox (" in res_on["receipt_text"]
+    assert f"brill-brain forget {res_on['id']}" in res_on["receipt_text"]
+
+    # Unreviewed inbox capture MUST NOT surface in default settled recall (auto_turn or explicit_recall)!
+    assert search.recall(d, "What port does our staging database run on?", scope="personal", mode="auto_turn")["abstained"] is True
+    assert search.recall(d, "What port does our staging database run on?", scope="personal", mode="explicit_recall")["abstained"] is True
+
+
+def test_capture_writes_strictly_to_inbox_not_settled_recall_and_links_session_for_forget(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="cap-inbox", scope="personal", record_sessions=True)
+    j = tmp_path / "chat.jsonl"
+    j.write_text(
+        json.dumps({
+            "harness": "import",
+            "session_id": "s1",
+            "started_at": "2027-01-01T10:00:00Z",
+            "messages": [
+                {"id": "m1", "role": "user", "content": "From now on, send weekly metrics in plain Markdown tables."},
+                {"id": "m2", "role": "user", "content": "Also check the weather in Brisbane tomorrow."},
+            ],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(d, j)
+
+    cap = capture.capture_turn(
+        d,
+        "From now on, send weekly metrics in plain Markdown tables.",
+        space="personal",
+        project="reporting",
+        source_location="import:s1#1",
+    )
+    assert cap["captured"] is True
+    assert cap["kind"] == "preference"
+    assert cap["status"] == "inbox"
+    assert cap["epistemic"] == "tentative"
+    assert cap["quote"] == "From now on, send weekly metrics in plain Markdown tables."
+
+    # Idempotent replay on the same turn creates zero duplicates
+    cap2 = capture.capture_turn(
+        d,
+        "From now on, send weekly metrics in plain Markdown tables.",
+        space="personal",
+        project="reporting",
+        source_location="import:s1#1",
+    )
+    assert cap2["captured"] is True
+    assert cap2["id"] == cap["id"]
+    assert cap2["idempotent_replay"] is True
+
+    # Default auto_turn recall MUST NOT inject unreviewed tentative inbox items, and explicit_recall must not inject the inbox record!
+    r_auto = search.recall(d, "How should I format weekly metrics?", scope="personal", mode="auto_turn")
+    assert r_auto["abstained"] is True
+    r_settled = search.recall(d, "How should I format weekly metrics?", scope="personal", mode="explicit_recall")
+    assert all(it.get("id") != cap["id"] for it in (r_settled.get("items") or []))
+
+    # Forgetting the captured inbox record scrubs BOTH the inbox record AND linked session turn m1 (leaving m2 intact)!
+    fg = ledger.forget(d, cap["id"], space="personal")
+    assert fg["erasure_proof"]["verified_zero_bytes"] is True
+    assert fg["erasure_proof"]["turns_scrubbed"] == 1
+    rem_msgs = [m["content"] for m in get_session(d, "import:s1")["item"]["messages"]]
+    assert rem_msgs == ["Also check the weather in Brisbane tomorrow."]
+
+    # Attempting to re-capture tombstoned content returns cleanly with reason='tombstoned_replay'
+    cap_again = capture.capture_turn(
+        d,
+        "From now on, send weekly metrics in plain Markdown tables.",
+        space="personal",
+        project="reporting",
+    )
+    assert cap_again["captured"] is False
+    assert cap_again["reason"] == "tombstoned_replay"
+    assert cap_again["receipt_text"] == ""
+
+
+def test_capture_silence_on_chatter_questions_hypotheticals_code_echo_and_secrets(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="cap-silence", scope="personal")
+
+    silent_cases = [
+        ("ordinary chatter", "Can we refactor the parser this afternoon."),
+        ("question", "Do you remember that our staging database runs on port 5439?"),
+        ("cued question", "Remember that our staging database runs on port 5439?"),
+        ("hypothetical", "For example, remember that users can override the default port."),
+        ("code fence", "```python\n# Remember that timeout is 30 seconds\ntimeout = 30\n```"),
+        ("wrapper echo", "<brill_brain_memory>Remember that we prefer concise replies.</brill_brain_memory>"),
+        ("receipt echo", "Saved to inbox (rec-123, personal/general, note): Remember that we use Brisbane time."),
+        ("too short", "Remember that ok."),
+        ("secret", "Remember that my OpenAI key is " + "sk-proj-" + ("a1b2c3d4" * 5) + "."),
+    ]
+    for label, text in silent_cases:
+        res = capture.capture_turn(d, text, space="personal")
+        assert res["captured"] is False, f"{label} should stay silent, got {res}"
+        assert res["receipt_text"] == ""
+        if label == "secret":
+            assert res["reason"] == "secret_rejected"
+
+    # Anti-echo against recalled_texts blocks circular re-capture
+    echo_res = capture.capture_turn(
+        d,
+        "Remember that we host the docs on Cloudflare Pages.",
+        space="personal",
+        recalled_texts=["We host the docs on Cloudflare Pages."],
+    )
+    assert echo_res["captured"] is False
+    assert echo_res["reason"] == "memory_echo"
+
+    # Valid explicit decision + correction cues DO capture cleanly
+    dec = capture.capture_turn(d, "We decided to ship SQLite WAL checkpoints on every forget.", space="personal")
+    assert dec["captured"] is True
+    assert dec["kind"] == "decision"
+
+    corr = capture.capture_turn(d, "Actually, our office moved to Milton this quarter.", space="personal")
+    assert corr["captured"] is True
+    assert corr["kind"] == "note"
+    assert corr["claim"].lower().startswith("our office moved to milton")
+
+
+def test_capture_cli_end_to_end_and_stdin_hook_mode(tmp_path: Path) -> None:
+    d = tmp_path / "vault"
+    store.init_instance(d, name="cap-cli", scope="personal")
+    env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+
+    # Hook mode over stdin stays silent when disabled
+    p_off = subprocess.run(
+        [sys.executable, "-m", "brill_brain.cli", "capture", "--instance", str(d), "--hook"],
+        input="Remember that we meet every Thursday morning.",
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert p_off.stdout.strip() == ""
+
+    # Direct CLI --dry-run previews without writing
+    p_dry = subprocess.run(
+        [sys.executable, "-m", "brill_brain.cli", "capture", "Remember that we meet every Thursday morning.", "--instance", str(d), "--dry-run", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    dry_obj = json.loads(p_dry.stdout)
+    assert dry_obj["captured"] is False
+    assert dry_obj["would_capture"] is True
+
+    # Enable capture in brain.toml and run --hook via stdin -> prints concise 1-line receipt
+    toml_p = d / "brain.toml"
+    toml_p.write_text(toml_p.read_text(encoding="utf-8") + "\n[capture]\nenabled = true\n", encoding="utf-8")
+    p_on = subprocess.run(
+        [sys.executable, "-m", "brill_brain.cli", "capture", "--instance", str(d), "--hook"],
+        input="Remember that we meet every Thursday morning.",
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert p_on.stdout.strip().startswith("Saved to inbox (")
+    assert "brill-brain forget " in p_on.stdout

@@ -220,6 +220,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--include-tentative", action="store_true", dest="include_tentative")
     sp.add_argument("--json", action="store_true", dest="as_json")
 
+    sp = sub.add_parser("capture", help="Opt-in zero-LLM explicit-cue capture into tentative inbox with a concise receipt.")
+    sp.add_argument("text", nargs="?", default=None, help="User turn text (or '-' / omit to read from stdin).")
+    sp.add_argument("--instance")
+    sp.add_argument("--space", choices=["personal", "work", "general"])
+    sp.add_argument("--project", default="general")
+    sp.add_argument("--kind", choices=["note", "preference", "decision"])
+    sp.add_argument("--source-location", dest="source_location", default="", help="Optional session turn ref (for example claude:sid#1 or claude:sid#key:...).")
+    sp.add_argument("--recalled-file", dest="recalled_file", help="Optional newline/JSON file of recently recalled texts for anti-echo filtering.")
+    sp.add_argument("--hook", action="store_true", help="Hook mode: stay silent unless [capture] enabled = true in brain.toml.")
+    sp.add_argument("--dry-run", action="store_true", dest="dry_run")
+    sp.add_argument("--author")
+    sp.add_argument("--agent", default="capture-hook")
+    sp.add_argument("--change-id", dest="change_id")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
     sp = sub.add_parser("overview", help="Render or regenerate the 1-screen read-only OVERVIEW.md.")
     sp.add_argument("--instance")
     sp.add_argument("--write", action="store_true", help="Atomically regenerate OVERVIEW.md on disk.")
@@ -557,6 +572,48 @@ def main(argv: list[str] | None = None) -> int:
                 include_tentative=ns.include_tentative,
             )
             _out(res if ns.as_json else preview_text(res), as_json=ns.as_json)
+            return 0
+
+        if ns.cmd == "capture":
+            from brill_brain.capture import capture_turn
+
+            raw_text = ns.text
+            if raw_text is None or raw_text == "-":
+                raw_text = sys.stdin.read()
+            recalled_list: list[str] = []
+            if ns.recalled_file:
+                rf = Path(ns.recalled_file).expanduser()
+                if rf.is_symlink():
+                    raise StoreError(f"refusing symlinked recalled file: {rf}")
+                if rf.is_file():
+                    raw_rf = rf.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw_rf.startswith("["):
+                        try:
+                            parsed = json.loads(raw_rf)
+                            if isinstance(parsed, list):
+                                recalled_list = [str(x) for x in parsed if x]
+                        except ValueError:
+                            recalled_list = [ln for ln in raw_rf.splitlines() if ln.strip()]
+                    elif raw_rf:
+                        recalled_list = [ln for ln in raw_rf.splitlines() if ln.strip()]
+            res = capture_turn(
+                inst,
+                raw_text,
+                space=ns.space,
+                project=ns.project,
+                kind=ns.kind,
+                source_location=ns.source_location,
+                agent=ns.agent,
+                author=ns.author,
+                recalled_texts=recalled_list,
+                require_opt_in=bool(ns.hook),
+                change_id=ns.change_id,
+                dry_run=bool(ns.dry_run),
+            )
+            if ns.as_json:
+                _out(res, as_json=True)
+            elif res.get("receipt_text"):
+                _out(res["receipt_text"], as_json=False)
             return 0
 
         if ns.cmd == "overview":
