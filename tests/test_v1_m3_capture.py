@@ -196,3 +196,205 @@ def test_capture_cli_end_to_end_and_stdin_hook_mode(tmp_path: Path) -> None:
     )
     assert p_on.stdout.strip().startswith("Saved to inbox (")
     assert "brill-brain forget " in p_on.stdout
+
+
+def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
+    """Covers Chad's M3 review findings: stale source_location, erased quote re-entry, cross-session dedupe,
+    post-forget idempotent retry, fact change_id reuse, trailing recalled echo, source_location secret,
+    question+followup / multiline hypothetical / tilde fence, and offline wheel packaging."""
+    d = tmp_path / "vault"
+    store.init_instance(d, name="cap-hard", scope="personal", record_sessions=True)
+    j = tmp_path / "sess.jsonl"
+    j.write_text(
+        "\n".join([
+            json.dumps({
+                "harness": "import",
+                "session_id": "s1",
+                "started_at": "2027-01-01T10:00:00Z",
+                "messages": [
+                    {"id": "u1", "role": "user", "content": "Unrelated grocery list: buy oats and apples."},
+                    {"id": "u2", "role": "user", "content": "Remember that our backup server is in Sydney."},
+                ],
+            }),
+            json.dumps({
+                "harness": "import",
+                "session_id": "s2",
+                "started_at": "2027-01-01T11:00:00Z",
+                "messages": [
+                    {"id": "v1", "role": "user", "content": "Remember that our backup server is in Sydney."},
+                ],
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(d, j)
+
+    # P0-1: Stale source_location pointing to unrelated turn MUST be rejected (never link/delete unrelated turn!)
+    stale = capture.capture_turn(
+        d,
+        "Remember that our backup server is in Sydney.",
+        space="personal",
+        source_location="import:s1#1",
+    )
+    assert stale["captured"] is False
+    assert stale["reason"] == "source_mismatch"
+
+    # P1-2: Capturing identical text from two distinct sessions creates TWO distinct records with independent links!
+    c_s1 = capture.capture_turn(
+        d,
+        "Remember that our backup server is in Sydney.",
+        space="personal",
+        source_location="import:s1#2",
+    )
+    c_s2 = capture.capture_turn(
+        d,
+        "Remember that our backup server is in Sydney.",
+        space="personal",
+        source_location="import:s2#1",
+    )
+    assert c_s1["captured"] is True and c_s2["captured"] is True
+    assert c_s1["id"] != c_s2["id"]
+    fg_s2 = ledger.forget(d, c_s2["id"], space="personal")
+    assert fg_s2["erasure_proof"]["turns_scrubbed"] == 1
+    assert get_session(d, "import:s2")["found"] is False
+    # Session s1's turn #2 MUST remain untouched!
+    s1_msgs = [m["content"] for m in get_session(d, "import:s1")["item"]["messages"]]
+    assert "Remember that our backup server is in Sydney." in s1_msgs
+
+    # P1-3a: Retrying a forgotten capture (both linked and explicit change_id) MUST return tombstoned/stale (never success!)
+    retry_s2 = capture.capture_turn(
+        d,
+        "Remember that our backup server is in Sydney.",
+        space="personal",
+        source_location="import:s2#1",
+    )
+    assert retry_s2["captured"] is False
+    assert retry_s2["reason"] in ("stale_source_location", "tombstoned_replay")
+    assert retry_s2["receipt_text"] == ""
+
+    c_cid = capture.capture_turn(
+        d,
+        "Remember that our print vendor is Snap Brisbane.",
+        space="personal",
+        change_id="cap-cid-forget-1",
+    )
+    assert c_cid["captured"] is True
+    ledger.forget(d, c_cid["id"], space="personal")
+    retry_cid = capture.capture_turn(
+        d,
+        "Remember that our print vendor is Snap Brisbane.",
+        space="personal",
+        change_id="cap-cid-forget-1",
+    )
+    assert retry_cid["captured"] is False
+    assert retry_cid["reason"] == "tombstoned_replay"
+    assert retry_cid["receipt_text"] == ""
+
+    # P1-3b: Reusing a fact's --change-id MUST NOT return a receipt telling the user to forget that fact!
+    ledger.remember(d, key="ops.region", value="ap-southeast-2", space="personal", confirmed=True, change_id="fact-cid-99")
+    reuse = capture.capture_turn(
+        d,
+        "Remember that we archive invoices every Friday.",
+        space="personal",
+        change_id="fact-cid-99",
+    )
+    assert reuse["captured"] is False
+    assert reuse["reason"] == "change_id_conflict"
+    assert "ops.region" not in reuse["receipt_text"]
+
+    # P0-2: Forget with --everywhere, then append erased sentence after a fresh cue -> erased text MUST NOT be stored!
+    c_er = capture.capture_turn(d, "Remember that our secret cabin road is Wattlebridge.", space="personal")
+    assert c_er["captured"] is True
+    fg_er = ledger.forget(d, c_er["id"], space="personal", purge_sessions="matching")
+    assert fg_er["erasure_proof"]["verified_zero_bytes"] is True
+
+    c_mix = capture.capture_turn(
+        d,
+        "Remember that we deploy on Thursdays. Remember that our secret cabin road is Wattlebridge.",
+        space="personal",
+    )
+    assert c_mix["captured"] is True
+    assert "Wattlebridge" not in c_mix["quote"]
+    assert b"Wattlebridge" not in (d / "brain.sqlite3").read_bytes()
+
+    # Same-sentence erased note phrase is blocked completely!
+    c_same = capture.capture_turn(
+        d,
+        "Remember that we deploy on Thursdays and our secret cabin road is Wattlebridge.",
+        space="personal",
+    )
+    assert c_same["captured"] is False
+    assert c_same["reason"] == "tombstoned_replay"
+
+    # Erased single-value fact with --everywhere also blocks re-entry inside any new capture sentence!
+    ledger.remember(d, key="depot.name", value="KestrelRidge", space="personal", confirmed=True)
+    assert ledger.forget(d, "depot.name", space="personal", purge_sessions="matching")["erasure_proof"]["verified_zero_bytes"] is True
+    c_fact_er = capture.capture_turn(
+        d,
+        "Remember that KestrelRidge is our fallback depot.",
+        space="personal",
+    )
+    assert c_fact_er["captured"] is False
+    assert c_fact_er["reason"] == "tombstoned_replay"
+
+    # P1-4: Appended recalled text after fresh cue MUST NOT persist in quote (and same-sentence echo is blocked)!
+    c_echo_split = capture.capture_turn(
+        d,
+        "Remember that we use Valkey for caching. We host docs on Cloudflare Pages.",
+        space="personal",
+        recalled_texts=["We host docs on Cloudflare Pages."],
+    )
+    assert c_echo_split["captured"] is True
+    assert "Cloudflare Pages" not in c_echo_split["quote"]
+
+    c_echo_same = capture.capture_turn(
+        d,
+        "Remember that we use Valkey because we host docs on Cloudflare Pages.",
+        space="personal",
+        recalled_texts=["We host docs on Cloudflare Pages."],
+    )
+    assert c_echo_same["captured"] is False
+    assert c_echo_same["reason"] == "memory_echo"
+
+    # P1-5: Secret inside --source-location is rejected!
+    sec_loc = capture.capture_turn(
+        d,
+        "Remember that our build runner is Buildkite.",
+        space="personal",
+        source_location="https://example.com/?token=" + "sk-proj-" + ("z9y8x7w6" * 5),
+    )
+    assert sec_loc["captured"] is False
+    assert sec_loc["reason"] == "secret_rejected"
+
+    # P1-6: Question + trailing sentence, multiline hypothetical, and tilde-fenced code stay silent!
+    for tricky in (
+        "Remember that we meet Thursday morning? Thanks.",
+        "For example:\nRemember that we meet Thursday morning.",
+        "~~~markdown\nRemember that we meet Thursday morning.\n~~~",
+    ):
+        r_tr = capture.capture_turn(d, tricky, space="personal")
+        assert r_tr["captured"] is False, f"unexpectedly captured {tricky!r}: {r_tr}"
+
+    # P1-7: Offline release wheel includes capture.py and passes hygiene_check.scan_wheel!
+    repo_root = Path(__file__).resolve().parents[1]
+    tools_dir = repo_root / "tools"
+    sys.path.insert(0, str(tools_dir))
+    try:
+        import bundle  # type: ignore[import-not-found]
+        import hygiene_check  # type: ignore[import-not-found]
+
+        whl = bundle.build_wheel_pure(repo_root, tmp_path / "dist")
+        checked, findings = hygiene_check.scan_wheel(whl, [])
+        assert checked > 0
+        assert findings == [], f"wheel hygiene findings: {findings}"
+        proc = subprocess.run(
+            [sys.executable, "-m", "brill_brain.cli", "capture", "Remember that offline wheels include capture.", "--instance", str(d), "--dry-run", "--json"],
+            capture_output=True,
+            text=True,
+            env={"PYTHONPATH": str(whl)},
+            check=True,
+        )
+        assert json.loads(proc.stdout)["would_capture"] is True
+    finally:
+        if str(tools_dir) in sys.path:
+            sys.path.remove(str(tools_dir))

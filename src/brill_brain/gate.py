@@ -527,6 +527,7 @@ class AdmittedItem:
     is_disputed: bool = False
     pred_coverage: float = 0.0
     exact_slot_or_addr: bool = False
+    veto_exempt: bool = False
     matched_pred_idf: float = 0.0
     contradicts_focus: bool = False
     subdomain_tokens: frozenset[str] = field(default_factory=frozenset)
@@ -2902,6 +2903,7 @@ def _evaluate_candidate(
                         is_disputed=(cand.status == "disputed"),
                         pred_coverage=1.0,
                         exact_slot_or_addr=True,
+                        veto_exempt=True,
                         matched_pred_idf=4.0,
                         subdomain_tokens=surfaces.subdomain_tokens,
                     ),
@@ -3463,6 +3465,11 @@ def _evaluate_candidate(
                 is_disputed=(cand.status == "disputed"),
                 pred_coverage=pred_coverage,
                 exact_slot_or_addr=bool(
+                    literal_addr_hit is not None
+                    or (exact_phrase_hit is not None and not contradicts_focus)
+                    or exact_slot_leaf_hit
+                ),
+                veto_exempt=bool(
                     literal_addr_hit is not None
                     or (exact_phrase_hit is not None and not contradicts_focus)
                 ),
@@ -4710,8 +4717,8 @@ def evaluate_vault_recall(
             assert hook_params is not None
             tau_veto, _tau_rescue, _hook_top_k = hook_params
             if admitted:
-                protected = [a for a in admitted if a.is_standing or a.exact_slot_or_addr]
-                verifiable = [a for a in admitted if not (a.is_standing or a.exact_slot_or_addr)]
+                protected = [a for a in admitted if a.is_standing or a.veto_exempt]
+                verifiable = [a for a in admitted if not (a.is_standing or a.veto_exempt)]
                 if verifiable:
                     v_scores = active_hook.verify_candidates(q, [_candidate_doc_text(a.candidate) for a in verifiable])
                     kept: list[AdmittedItem] = []

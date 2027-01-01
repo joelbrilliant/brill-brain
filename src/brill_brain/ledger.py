@@ -2321,9 +2321,9 @@ def remember(
 
         eff_source_location, linked_turn_content = resolve_session_turn_ref_with_content(instance_dir, source_location)
 
-    # Shared commit-barrier checks across remember(): secrets on ALL fields (including unit), untrusted taint, and standing provenance/kind.
+    # Shared commit-barrier checks across remember(): secrets on ALL fields (including unit and source_location), untrusted taint, and standing provenance/kind.
     raw_triggers = tuple(triggers or ())
-    for candidate_text in (text, value, unit, title, source_text, next_step, owner, due_date, *tags, *keys, *raw_triggers):
+    for candidate_text in (text, value, unit, title, source_text, source_location, next_step, owner, due_date, *tags, *keys, *raw_triggers):
         if contains_secret(candidate_text):
             raise LedgerError("ERR_SECRET_REJECTED: secret material is not permitted in memory")
     if eff_source_type == "untrusted_external" and (kind in POLICY_KINDS or bool(standing)):
@@ -2674,7 +2674,7 @@ def remember(
         if clean_rid:
             existing = con.execute(
                 """
-                SELECT r.*, s.author AS source_author, s.content AS source_content
+                SELECT r.*, s.author AS source_author, s.content AS source_content, s.location AS source_location
                 FROM records r JOIN sources s ON s.id = r.source_id
                 WHERE lower(r.id) = lower(?)
                 """,
@@ -2724,16 +2724,28 @@ def remember(
                 raise LedgerError(str(exc)) from exc
         trig_json = json.dumps(trig_list)
 
+        eff_loc_rec = eff_source_location
+        if linked_turn_content and "#key:" in eff_loc_rec and "|hmac:" not in eff_loc_rec and not is_trivial_scalar_value(linked_turn_content):
+            from brill_brain.sessions.store import _turn_trim_hash16
+
+            th_r = make_tombstone_content_hash_in_tx(con, linked_turn_content)
+            if th_r.startswith("hmac:"):
+                eff_loc_rec = f"{eff_loc_rec}|{th_r}"
+            if "|pt:" not in eff_loc_rec:
+                pt16_r = _turn_trim_hash16(linked_turn_content, read_vault_hmac_key(con))
+                if pt16_r:
+                    eff_loc_rec = f"{eff_loc_rec}|pt:{pt16_r}"
+
         if not clean_rid:
             existing = con.execute(
                 """
-                SELECT r.*, s.author AS source_author, s.content AS source_content
+                SELECT r.*, s.author AS source_author, s.content AS source_content, s.location AS source_location
                 FROM records r JOIN sources s ON s.id = r.source_id
                 WHERE r.space = ? AND r.kind = ? AND r.project_id = ? AND r.title = ? AND r.body = ?
                   AND r.status = ? AND r.confidence = ? AND r.next_step = ? AND r.due_date = ? AND r.owner = ?
                   AND r.standing = ? AND COALESCE(r.triggers_json, '[]') = ?
                   AND COALESCE(r.subject, '') = ? AND COALESCE(r.valid_from, '') = ? AND COALESCE(r.expires_at, '') = ?
-                  AND s.content = ? AND s.author = ?
+                  AND s.content = ? AND s.author = ? AND COALESCE(s.location, '') = ?
                   AND r.status != 'forgotten'
                 ORDER BY r.updated_at DESC LIMIT 1
                 """,
@@ -2742,7 +2754,7 @@ def remember(
                     next_step.strip(), due_date.strip(), owner.strip(),
                     int(eff_standing), trig_json,
                     (norm_subj or ""), (vf_iso or ""), (ex_iso or ""),
-                    src_body, src_author,
+                    src_body, src_author, eff_loc_rec,
                 ),
             ).fetchone()
 
@@ -2766,6 +2778,10 @@ def remember(
             and str(existing["expires_at"] or "") == (ex_iso or "")
             and existing["source_content"] == src_body
             and existing["source_author"] == src_author
+            and (
+                clean_rid is not None
+                or str(existing["source_location"] or "") == eff_loc_rec
+            )
         ):
             last = con.execute(
                 "SELECT seq, change_id FROM write_log WHERE target_type = 'record' AND target_id = ? ORDER BY seq DESC LIMIT 1",
@@ -2800,17 +2816,6 @@ def remember(
             if other_standing >= MAX_STANDING_PER_VAULT:
                 raise LedgerError(f"ERR_STANDING_CAP: at most {MAX_STANDING_PER_VAULT} standing constraints per space")
 
-        eff_loc_rec = eff_source_location
-        if linked_turn_content and "#key:" in eff_loc_rec and "|hmac:" not in eff_loc_rec and not is_trivial_scalar_value(linked_turn_content):
-            from brill_brain.sessions.store import _turn_trim_hash16
-
-            th_r = make_tombstone_content_hash_in_tx(con, linked_turn_content)
-            if th_r.startswith("hmac:"):
-                eff_loc_rec = f"{eff_loc_rec}|{th_r}"
-            if "|pt:" not in eff_loc_rec:
-                pt16_r = _turn_trim_hash16(linked_turn_content, read_vault_hmac_key(con))
-                if pt16_r:
-                    eff_loc_rec = f"{eff_loc_rec}|pt:{pt16_r}"
         rid = existing["id"] if (clean_rid and existing is not None) else (clean_rid or _opaque_record_id(kind))
         src_id = _unique_source_id()
         _insert_source(

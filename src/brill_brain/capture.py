@@ -2,18 +2,20 @@
 
 Never calls an LLM, never promotes to settled recall automatically, never captures
 secrets, questions, hypotheticals, code blocks, tombstoned content, or echoed memory.
-Every capture writes strictly into tentative `inbox` with the exact original quote,
-optional `#key:` session turn link, deterministic idempotency, and a concise receipt.
+Every capture writes strictly into tentative `inbox` with the exact matched quote,
+verified `#key:` session turn link, deterministic idempotency, and a concise receipt.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Literal
 
-from brill_brain import ledger, truth
+from brill_brain import ledger, store, truth
 from brill_brain.config import load_config
 from brill_brain.ledger import LedgerError
 from brill_brain.truth import Space
@@ -25,9 +27,9 @@ _MIN_CLAIM_CHARS = 10
 _MAX_CLAIM_CHARS = 600
 _MAX_TITLE_CHARS = 72
 
-_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_FENCED_CODE_RE = re.compile(r"(?:```.*?```|~~~.*?~~~)", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-_SENTENCE_SPLIT_RE = re.compile(r"(?:\n+|(?<=[.!])\s+)")
+_SENTENCE_SPLIT_RE = re.compile(r"(?:\n+|(?<=[.!?])\s+)")
 
 _ECHO_MARKERS: tuple[str, ...] = (
     "<brill_brain_memory",
@@ -49,11 +51,12 @@ _QUESTION_PREFIX_RE = re.compile(
 )
 
 _HYPOTHETICAL_RE = re.compile(
-    r"\b(?:for\s+example|e\.g\.|suppose\s+that|pretend\s+that|imagine\s+that|hypothetically|if\s+someone\s+says)\b",
+    r"\b(?:for\s+example|for\s+instance|example\s*:|e\.g\.|suppose(?:\s+that)?|"
+    r"pretend(?:\s+that)?|imagine(?:\s+that)?|hypothetically|if\s+someone\s+says)\b",
     re.IGNORECASE,
 )
 
-_CUE_PATTERNS: tuple[tuple[str, CaptureKind, re.Pattern[str], bool], ...] = (
+_CUE_PATTERNS: tuple[tuple[str, CaptureKind, re.Pattern[str]], ...] = (
     (
         "explicit_remember",
         "note",
@@ -62,7 +65,6 @@ _CUE_PATTERNS: tuple[tuple[str, CaptureKind, re.Pattern[str], bool], ...] = (
             r"save\s+this\s*:|don['’]t\s+forget(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?)\s+(.+)$",
             re.IGNORECASE,
         ),
-        False,
     ),
     (
         "explicit_preference",
@@ -72,7 +74,6 @@ _CUE_PATTERNS: tuple[tuple[str, CaptureKind, re.Pattern[str], bool], ...] = (
             r"always\s+remember\s+to\s+)(.+)$",
             re.IGNORECASE,
         ),
-        False,
     ),
     (
         "explicit_preference",
@@ -81,7 +82,6 @@ _CUE_PATTERNS: tuple[tuple[str, CaptureKind, re.Pattern[str], bool], ...] = (
             r"^(i\s+prefer\s+(?:to\s+|that\s+)?.+)$",
             re.IGNORECASE,
         ),
-        True,
     ),
     (
         "explicit_decision",
@@ -90,7 +90,6 @@ _CUE_PATTERNS: tuple[tuple[str, CaptureKind, re.Pattern[str], bool], ...] = (
             r"^(?:we\s+decided(?:\s+to|\s+that)?\s+|decision\s*:\s*|let['’]s\s+lock\s+in(?:\s+that)?\s+)(.+)$",
             re.IGNORECASE,
         ),
-        False,
     ),
     (
         "explicit_correction",
@@ -99,7 +98,6 @@ _CUE_PATTERNS: tuple[tuple[str, CaptureKind, re.Pattern[str], bool], ...] = (
             r"^(?:correction\s*:\s*)(.+)$",
             re.IGNORECASE,
         ),
-        False,
     ),
     (
         "explicit_correction",
@@ -108,7 +106,6 @@ _CUE_PATTERNS: tuple[tuple[str, CaptureKind, re.Pattern[str], bool], ...] = (
             r"^actually\s*,\s*((?:my|our|the|we|i)\s+.+)$",
             re.IGNORECASE,
         ),
-        True,
     ),
 )
 
@@ -132,21 +129,23 @@ def _norm_tokens(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", str(text or "").casefold())
 
 
-def _is_memory_echo(raw_text: str, claim: str, recalled_texts: Iterable[str]) -> bool:
-    low = raw_text.casefold()
+def _is_memory_echo(seg_text: str, claim: str, recalled_texts: Iterable[str]) -> bool:
+    low = seg_text.casefold()
     if any(m in low for m in _ECHO_MARKERS):
         return True
     claim_toks = _norm_tokens(claim)
+    seg_toks = _norm_tokens(seg_text)
     if not claim_toks:
         return True
     claim_norm = " ".join(claim_toks)
+    seg_norm = " ".join(seg_toks)
     claim_set = set(claim_toks)
     for rec in recalled_texts:
         r_toks = _norm_tokens(str(rec or ""))
         if not r_toks:
             continue
         r_norm = " ".join(r_toks)
-        if claim_norm in r_norm or r_norm in claim_norm:
+        if claim_norm in r_norm or (len(r_toks) >= 2 and (r_norm in claim_norm or r_norm in seg_norm)):
             return True
         r_set = set(r_toks)
         inter = len(claim_set & r_set)
@@ -165,6 +164,99 @@ def _make_title(claim: str) -> str:
     cut = clean[: _MAX_TITLE_CHARS - 3].rsplit(" ", 1)[0].strip()
     base = cut if len(cut) >= 24 else clean[: _MAX_TITLE_CHARS - 3].strip()
     return base[0].upper() + base[1:] + "..."
+
+
+def _turn_backs_capture(turn_content: str, quote: str, claim: str) -> bool:
+    """Verify a linked session turn actually contains the captured quote or claim before linking."""
+    turn_toks = _norm_tokens(turn_content)
+    if not turn_toks:
+        return False
+    turn_norm = " ".join(turn_toks)
+    quote_norm = " ".join(_norm_tokens(quote))
+    claim_norm = " ".join(_norm_tokens(claim))
+    if (quote_norm and quote_norm in turn_norm) or (claim_norm and claim_norm in turn_norm):
+        return True
+    claim_content = [t for t in _norm_tokens(claim) if t not in _STOPWORDS]
+    if not claim_content:
+        return False
+    turn_set = set(turn_toks)
+    overlap = sum(1 for t in claim_content if t in turn_set) / len(claim_content)
+    return overlap >= 0.85
+
+
+def _hits_tombstones(instance_dir: Path, space: str, texts: tuple[str, ...]) -> bool:
+    """Return True if any candidate claim/quote matches active content_tombstones or erased_phrase_tombstones."""
+    from brill_brain.sessions.store import _text_hits_erased_phrase
+
+    con = store.connect_ro(instance_dir)
+    try:
+        for txt in texts:
+            if not txt:
+                continue
+            cands = store.tombstone_content_hashes_for_lookup(con, txt)
+            if cands:
+                ph = ",".join("?" for _ in cands)
+                if con.execute(
+                    f"SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({ph}) LIMIT 1",
+                    (space, *cands),
+                ).fetchone() is not None:
+                    return True
+        hmac_key = store.read_vault_hmac_key(con)
+        if hmac_key is not None:
+            try:
+                rows = con.execute(
+                    "SELECT token_count, phrase_hmac FROM erased_phrase_tombstones WHERE space = ?",
+                    (space,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            if rows:
+                hmac_map: dict[int, set[str]] = {}
+                for tc, hm in rows:
+                    if int(tc or 0) != 0 and hm:
+                        hmac_map.setdefault(int(tc), set()).add(str(hm))
+                if hmac_map:
+                    for txt in texts:
+                        if txt and _text_hits_erased_phrase(txt, hmac_key, hmac_map):
+                            return True
+        return False
+    finally:
+        con.close()
+
+
+def _check_existing_change_id(instance_dir: Path, change_id: str) -> str | None:
+    """Inspect existing idempotency_keys for `change_id`.
+
+    Returns:
+      - None if unseen or points to a still-live non-forgotten record
+      - 'change_id_conflict' if change_id belongs to a non-record entity (e.g. a fact)
+      - 'tombstoned_replay' if the previously captured record was forgotten/deleted
+    """
+    con = store.connect_ro(instance_dir)
+    try:
+        row = con.execute(
+            "SELECT op, result_json FROM idempotency_keys WHERE change_id = ?",
+            (change_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            prev = json.loads(str(row["result_json"] or "{}"))
+        except ValueError:
+            return "change_id_conflict"
+        if not isinstance(prev, dict) or str(prev.get("entity") or "") != "record":
+            return "change_id_conflict"
+        rid = str(prev.get("id") or "")
+        if not rid:
+            return "change_id_conflict"
+        rrow = con.execute("SELECT status FROM records WHERE id = ?", (rid,)).fetchone()
+        if rrow is None or str(rrow["status"] or "") == "forgotten":
+            return "tombstoned_replay"
+        return None
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        con.close()
 
 
 def extract_capture_candidate(
@@ -186,34 +278,33 @@ def extract_capture_candidate(
     stripped = _FENCED_CODE_RE.sub(" ", raw).strip()
     if not stripped:
         return None, "no_cue"
+    if _HYPOTHETICAL_RE.search(stripped):
+        return None, "no_cue"
 
-    # Split into sentence-like chunks outside code fences; require an explicit cue at sentence start.
+    # Split into sentence-like chunks outside code fences; keep ONLY the matched sentence as quote.
     for seg in _SENTENCE_SPLIT_RE.split(stripped):
         cand_seg = seg.strip().lstrip("-*•> ").strip()
         if not cand_seg or cand_seg.endswith("?"):
             continue
         if _QUESTION_PREFIX_RE.match(cand_seg):
             continue
-        if _HYPOTHETICAL_RE.search(cand_seg):
-            continue
-        # Do not match cues quoted inside double quotes
         if (cand_seg.startswith('"') and cand_seg.endswith('"')) or (cand_seg.startswith("“") and cand_seg.endswith("”")):
             continue
-        for cue_name, kind, rx, _keep_full in _CUE_PATTERNS:
+        for cue_name, kind, rx in _CUE_PATTERNS:
             m = rx.match(cand_seg)
             if not m:
                 continue
             claim = " ".join(m.group(1).split()).strip().strip('"\' ')
             if len(claim) < _MIN_CLAIM_CHARS or len(claim) > _MAX_CLAIM_CHARS:
                 continue
-            if claim.endswith("?"):
+            if "?" in claim:
                 continue
             content_toks = [t for t in _norm_tokens(_INLINE_CODE_RE.sub(" ", claim)) if t not in _STOPWORDS]
             if len(content_toks) < 2:
                 continue
             if truth.contains_secret(claim):
                 return None, "secret_rejected"
-            if _is_memory_echo(raw, claim, recalled_texts):
+            if _is_memory_echo(cand_seg, claim, recalled_texts):
                 return None, "memory_echo"
             if not claim.endswith("."):
                 claim = f"{claim}."
@@ -223,7 +314,7 @@ def extract_capture_candidate(
                     kind=kind,
                     claim=claim,
                     title=_make_title(claim),
-                    quote=raw,
+                    quote=cand_seg,
                 ),
                 "matched",
             )
@@ -251,7 +342,8 @@ def capture_turn(
     - When `require_opt_in=True` (for turn hooks), stays silent unless `[capture] enabled = true` in `brain.toml`.
     - Writes strictly with `epistemic='tentative'` (`status='inbox'`) so unreviewed captures never pollute settled recall.
     """
-    cfg = load_config(instance_dir)
+    root = Path(instance_dir).expanduser().resolve()
+    cfg = load_config(root)
     if require_opt_in and not cfg.capture.enabled:
         return {
             "captured": False,
@@ -265,6 +357,14 @@ def capture_turn(
             "receipt_text": "",
         }
 
+    clean_loc = str(source_location or "").strip()
+    if clean_loc and truth.contains_secret(clean_loc):
+        return {
+            "captured": False,
+            "reason": "secret_rejected",
+            "receipt_text": "",
+        }
+
     cand, reason = extract_capture_candidate(text, recalled_texts=recalled_texts)
     if cand is None:
         return {
@@ -274,16 +374,64 @@ def capture_turn(
         }
 
     eff_kind: CaptureKind = kind or cand.kind
-    clean_loc = str(source_location or "").strip()
-    eff_source_kind = "session" if (clean_loc and ":" in clean_loc) else "user"
-    eff_space_tag = space or (cfg.scope if cfg.scope in ("personal", "work") else "general")
+    con_sp = store.connect_ro(root)
+    try:
+        eff_space_tag: str = ledger.resolve_space(con_sp, cfg, project_id=project, explicit_space=space)
+    finally:
+        con_sp.close()
+
+    # Verify any session turn reference actually resolves to a turn whose text backs this capture!
+    from brill_brain.sessions.store import _SESSION_REF_RE, resolve_session_turn_ref_with_content
+
+    is_session_ref = bool(clean_loc and "://" not in clean_loc and _SESSION_REF_RE.match(clean_loc))
+    if is_session_ref:
+        eff_source_kind = "session"
+    elif clean_loc.startswith(("http://", "https://")):
+        eff_source_kind = "web"
+    elif clean_loc.startswith("file://"):
+        eff_source_kind = "file"
+    else:
+        eff_source_kind = "user"
+    resolved_loc = clean_loc
+    if is_session_ref:
+        resolved_loc, turn_content = resolve_session_turn_ref_with_content(root, clean_loc)
+        if not turn_content:
+            return {
+                "captured": False,
+                "reason": "stale_source_location",
+                "receipt_text": "",
+            }
+        if not _turn_backs_capture(turn_content, cand.quote, cand.claim):
+            return {
+                "captured": False,
+                "reason": "source_mismatch",
+                "receipt_text": "",
+            }
 
     eff_change_id = change_id
-    if not eff_change_id and clean_loc:
+    if not eff_change_id and resolved_loc:
         digest = hashlib.sha256(
-            f"{eff_space_tag}|{project}|{eff_kind}|{clean_loc}|{cand.claim.casefold()}".encode("utf-8")
+            f"{eff_space_tag}|{project}|{eff_kind}|{resolved_loc}|{cand.claim.casefold()}".encode("utf-8")
         ).hexdigest()[:20]
         eff_change_id = f"cap-{digest}"
+
+    # Check active tombstones (content + erased phrases) BEFORE idempotency or writes!
+    if _hits_tombstones(root, eff_space_tag, (cand.claim, cand.quote)):
+        return {
+            "captured": False,
+            "reason": "tombstoned_replay",
+            "receipt_text": "",
+        }
+
+    # Verify any existing change_id points to a live record (never a fact or forgotten record!).
+    if eff_change_id:
+        cid_problem = _check_existing_change_id(root, eff_change_id)
+        if cid_problem is not None:
+            return {
+                "captured": False,
+                "reason": cid_problem,
+                "receipt_text": "",
+            }
 
     if dry_run:
         return {
@@ -295,13 +443,13 @@ def capture_turn(
             "title": cand.title,
             "claim": cand.claim,
             "quote": cand.quote,
-            "source_location": clean_loc,
+            "source_location": resolved_loc,
             "receipt_text": f"Would save to inbox ({eff_space_tag}/{project}, {eff_kind}): {cand.title}",
         }
 
     try:
         res = ledger.remember(
-            instance_dir,
+            root,
             cand.claim,
             kind=eff_kind,
             project=project,
@@ -310,7 +458,7 @@ def capture_turn(
             source_text=cand.quote,
             source_kind=eff_source_kind,
             source_type="user_direct",
-            source_location=clean_loc,
+            source_location=resolved_loc,
             confirmed=False,
             epistemic="tentative",
             author=author,
@@ -333,10 +481,22 @@ def capture_turn(
             }
         raise
 
+    if str(res.get("entity") or "") != "record":
+        return {
+            "captured": False,
+            "reason": "change_id_conflict",
+            "receipt_text": "",
+        }
     rec_id = str(res["id"])
     res_space = str(res.get("space") or eff_space_tag)
     res_proj = str(res.get("project_id") or project)
     res_status = str(res.get("record_status") or "inbox")
+    if res_status == "forgotten":
+        return {
+            "captured": False,
+            "reason": "tombstoned_replay",
+            "receipt_text": "",
+        }
     receipt_text = (
         f"Saved to inbox ({rec_id}, {res_space}/{res_proj}, {eff_kind}): "
         f"{cand.title} (forget: brill-brain forget {rec_id})"
@@ -354,7 +514,7 @@ def capture_turn(
         "title": cand.title,
         "claim": cand.claim,
         "quote": cand.quote,
-        "source_location": clean_loc,
+        "source_location": resolved_loc,
         "idempotent_replay": bool(res.get("idempotent_replay", False)),
         "receipt_text": receipt_text,
     }

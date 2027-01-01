@@ -552,12 +552,31 @@ def test_v1_m2_exact_slot_leaf_not_veto_exempt_while_literal_addr_is_protected(t
     assert r_leaf["abstained"] is True
     assert spy_veto.verify_calls == 1
 
-    # Explicit literal address ('app.region') stays protected as exact_slot_or_addr=True
+    # Explicit literal address ('app.region') stays protected as veto_exempt=True
     spy_exact = SpySemanticHook(default_score=-8.0, tau_veto=-0.5)
     r_addr = search.recall(d, "What is app.region?", scope="work", mode="explicit_recall", semantic_hook=spy_exact)
     assert r_addr["abstained"] is False
     assert "ap-southeast-2" in r_addr["injected_text"]
     assert spy_exact.verify_calls == 0
+
+
+def test_v1_m2_no_non_ml_regression_on_fact_slot_vs_prose_note(tmp_path: Path) -> None:
+    """Chad M2 P1 #1: tightening verifier veto_exempt MUST NOT regress deterministic non-ML recall for atlas.port=5432."""
+    d = tmp_path / "vault"
+    store.init_instance(d, name="m2-port", scope="work")
+    ledger.remember(d, key="atlas.port", value="5432", project="atlas", space="work", confirmed=True)
+    ledger.remember(
+        d,
+        "Check the default port for Atlas before launch.",
+        kind="note",
+        project="atlas",
+        space="work",
+        confirmed=True,
+    )
+    for mode in ("auto_turn", "explicit_recall"):
+        res = search.recall(d, "What is the default port for Atlas?", scope="work", mode=mode)
+        assert res["abstained"] is False, f"{mode} unexpectedly abstained"
+        assert "5432" in res["injected_text"], f"{mode} lost atlas.port=5432: {res['injected_text']}"
 
 
 def test_embedder_cache_invalidates_across_fact_override_expiry() -> None:

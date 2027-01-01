@@ -27,6 +27,7 @@ _WHEEL = re.compile(r"^(?P<dist>[A-Za-z0-9_]+)-(?P<version>[0-9][^-]*)-py3-none-
 # Untracked files (such as stray .sqlite3 files or scratch artefacts) are never packaged.
 PACKAGE_ALLOWLIST = (
     "brill_brain/__init__.py",
+    "brill_brain/capture.py",
     "brill_brain/cli.py",
     "brill_brain/config.py",
     "brill_brain/connect.py",
