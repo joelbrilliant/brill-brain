@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -495,6 +496,8 @@ def sync_sessions(
         totals = sessions_status(instance_dir)
     finally:
         con.close()
+    if purged_any or purged_excluded or purged_during_loop or indexed_sessions:
+        _invalidate_session_semantic_cache(instance_dir)
 
     return {
         "status": "synced",
@@ -834,6 +837,8 @@ def import_sessions_jsonl(
         totals = sessions_status(instance_dir)
     finally:
         con.close()
+    if purged_any or purged_excluded or purged_during_loop or sessions_imported:
+        _invalidate_session_semantic_cache(instance_dir)
 
     return {
         "status": "imported",
@@ -908,17 +913,62 @@ def _match_terms_in(text: str, terms: tuple[str, ...]) -> bool:
     return any(f" {p} " in folded for t in terms if (p := wording.phrase(t)))
 
 
-def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> list[dict]:
+_SESSION_DENSE_MAX_TURNS = 25000
+_SESSION_RRF_K = 60.0
+
+
+def _resolve_session_semantic_hook(instance_dir: str | Path, semantic_hook):
+    """Return an embedder-capable semantic hook if explicitly passed or enabled in brain.toml (zero ML when disabled)."""
+    if semantic_hook is not None:
+        return semantic_hook if (hasattr(semantic_hook, "has_embedder") and semantic_hook.has_embedder()) else None
+    cfg = load_config(instance_dir)
+    if not cfg.semantic.enabled or cfg.semantic.embedder == "none":
+        return None
+    from brill_brain.semantic import load_semantic_hook
+
+    hook = load_semantic_hook(cfg.semantic)
+    return hook if (hook is not None and hook.has_embedder()) else None
+
+
+def _invalidate_session_semantic_cache(instance_dir: str | Path) -> None:
+    """Purge any cached session embeddings for this vault immediately upon forget/exclusion."""
+    import sys
+
+    mod = sys.modules.get("brill_brain.semantic")
+    if mod is not None and hasattr(mod, "clear_semantic_cache"):
+        vkey = f"sessions:{Path(instance_dir).expanduser().resolve()}"
+        mod.clear_semantic_cache(vkey)
+
+
+def _make_dense_excerpt(text: str, max_chars: int = 240) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max(1, max_chars - 3)].rstrip() + "..."
+
+
+def search_sessions(
+    instance_dir: str | Path,
+    query: str,
+    *,
+    limit: int = 5,
+    semantic_hook=None,
+) -> list[dict]:
     # B1: verify ledger tombstones first (fails closed if brain.sqlite3 is inaccessible)
     suppressed = _ledger_forgotten_sessions(instance_dir)
     con = _connect_ro(instance_dir)
     if con is None:
         return []
-    groups = wording.query_groups(query, max_groups=6)
+    clean_query = str(query or "").strip()
+    if not clean_query:
+        con.close()
+        return []
+    groups = wording.query_groups(clean_query, max_groups=6)
     if not groups:
-        raw = [w for w in wording.words(query) if len(w) >= 2][:6]
+        raw = [w for w in wording.words(clean_query) if len(w) >= 2][:6]
         groups = [((w,), ()) for w in raw]
-    if not groups:
+    hook = _resolve_session_semantic_hook(instance_dir, semantic_hook)
+    if not groups and hook is None:
         con.close()
         return []
 
@@ -933,77 +983,221 @@ def search_sessions(instance_dir: str | Path, query: str, *, limit: int = 5) -> 
         return (" AND " if req_all else " OR ").join(clauses)
 
     grouped: dict[str, dict] = {}
+    dense_grouped: dict[str, dict] = {}
     try:
-        passes: list[tuple[bool, bool]] = [(True, True), (True, False)]
-        if len(groups) > 1:
-            passes.append((False, False))
-        fetch_cap = max(limit * 8, 32)
-        for req_all, lit_only in passes:
-            expr = _expr(req_all, literal_only=lit_only)
-            if not expr:
-                continue
-            try:
-                rows = con.execute(
-                    """
-                    SELECT m.session_fk, m.seq, m.role, m.content AS raw_content,
-                           snippet(messages_fts, 3, '[', ']', '...', 28) AS text,
-                           bm25(messages_fts) AS rank,
-                           s.title, s.harness, s.updated_at
-                    FROM messages_fts m
-                    JOIN sessions s ON s.id = m.session_fk
-                    WHERE messages_fts MATCH ?
-                    ORDER BY rank LIMIT ?
-                    """,
-                    (expr, fetch_cap),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
-            for r in rows:
-                sid = r["session_fk"]
+        if groups:
+            passes: list[tuple[bool, bool]] = [(True, True), (True, False)]
+            if len(groups) > 1:
+                passes.append((False, False))
+            fetch_cap = max(limit * 8, 32)
+            for req_all, lit_only in passes:
+                expr = _expr(req_all, literal_only=lit_only)
+                if not expr:
+                    continue
+                try:
+                    rows = con.execute(
+                        """
+                        SELECT m.session_fk, m.seq, m.role, m.content AS raw_content,
+                               snippet(messages_fts, 3, '[', ']', '...', 28) AS text,
+                               bm25(messages_fts) AS rank,
+                               s.title, s.harness, s.updated_at
+                        FROM messages_fts m
+                        JOIN sessions s ON s.id = m.session_fk
+                        WHERE messages_fts MATCH ?
+                        ORDER BY rank LIMIT ?
+                        """,
+                        (expr, fetch_cap),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+                for r in rows:
+                    sid = r["session_fk"]
+                    if sid in suppressed:
+                        continue
+                    combined = f"{r['title'] or ''} {r['raw_content'] or ''}"
+                    lit_groups = sum(1 for lit, _syns in groups if _match_terms_in(combined, lit))
+                    syn_groups = sum(
+                        1
+                        for lit, syns in groups
+                        if not _match_terms_in(combined, lit) and _match_terms_in(combined, syns)
+                    )
+                    matched_groups = lit_groups + syn_groups
+                    bm25_pos = max(0.0, -float(r["rank"]))
+                    updated_ts = float(r["updated_at"] or 0.0)
+                    score_key = (
+                        1 if matched_groups >= len(groups) else 0,
+                        matched_groups,
+                        lit_groups,
+                        bm25_pos,
+                        updated_ts,
+                    )
+                    entry = grouped.get(sid)
+                    if entry is None:
+                        dt = datetime.fromtimestamp(updated_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                        entry = {
+                            "id": f"{sid}#{r['seq']}",
+                            "session_id": sid,
+                            "harness": r["harness"],
+                            "title": r["title"],
+                            "date": dt,
+                            "excerpts": [],
+                            "_score_key": score_key,
+                            "_seen_seq": set(),
+                        }
+                        grouped[sid] = entry
+                    elif score_key > entry["_score_key"]:
+                        entry["_score_key"] = score_key
+                        entry["id"] = f"{sid}#{r['seq']}"
+                    seq_num = int(r["seq"])
+                    if seq_num not in entry["_seen_seq"] and len(entry["excerpts"]) < 3:
+                        entry["_seen_seq"].add(seq_num)
+                        entry["excerpts"].append({"n": seq_num, "role": r["role"], "text": r["text"]})
+
+        # Optional opt-in dense ranking (e.g. 31 MB local potion-base-8M), strictly post-tombstones!
+        if hook is not None:
+            meta_rows = con.execute(
+                "SELECT id, harness, title, updated_at, fingerprint FROM sessions ORDER BY updated_at DESC"
+            ).fetchall()
+            sess_meta: dict[str, sqlite3.Row] = {}
+            fp_hasher = hashlib.sha256()
+            for sr in meta_rows:
+                sid = str(sr["id"])
                 if sid in suppressed:
                     continue
-                combined = f"{r['title'] or ''} {r['raw_content'] or ''}"
-                lit_groups = sum(1 for lit, _syns in groups if _match_terms_in(combined, lit))
-                syn_groups = sum(1 for lit, syns in groups if not _match_terms_in(combined, lit) and _match_terms_in(combined, syns))
-                matched_groups = lit_groups + syn_groups
-                bm25_pos = max(0.0, -float(r["rank"]))
-                updated_ts = float(r["updated_at"] or 0.0)
-                score_key = (
-                    1 if matched_groups >= len(groups) else 0,
-                    matched_groups,
-                    lit_groups,
-                    bm25_pos,
-                    updated_ts,
-                )
-                entry = grouped.get(sid)
-                if entry is None:
-                    dt = datetime.fromtimestamp(updated_ts, tz=timezone.utc).strftime("%Y-%m-%d")
-                    entry = {
-                        "id": f"{sid}#{r['seq']}",
-                        "session_id": sid,
-                        "harness": r["harness"],
-                        "title": r["title"],
-                        "date": dt,
-                        "excerpts": [],
-                        "_score_key": score_key,
-                        "_seen_seq": set(),
-                    }
-                    grouped[sid] = entry
-                elif score_key > entry["_score_key"]:
-                    entry["_score_key"] = score_key
-                    entry["id"] = f"{sid}#{r['seq']}"
-                seq_num = int(r["seq"])
-                if seq_num not in entry["_seen_seq"] and len(entry["excerpts"]) < 3:
-                    entry["_seen_seq"].add(seq_num)
-                    entry["excerpts"].append({"n": seq_num, "role": r["role"], "text": r["text"]})
+                sess_meta[sid] = sr
+                fp_hasher.update(sid.encode("utf-8"))
+                fp_hasher.update(b":")
+                fp_hasher.update(str(sr["fingerprint"]).encode("utf-8"))
+                fp_hasher.update(b"\n")
+
+            if sess_meta:
+                msg_rows = con.execute(
+                    """
+                    SELECT m.id, m.session_fk, m.seq, m.role, m.content
+                    FROM messages m
+                    JOIN sessions s ON s.id = m.session_fk
+                    ORDER BY s.updated_at DESC, m.seq ASC
+                    LIMIT ?
+                    """,
+                    (_SESSION_DENSE_MAX_TURNS,),
+                ).fetchall()
+                items: list[tuple[str, str]] = []
+                msg_lookup: dict[str, tuple[str, int, str, str]] = {}
+                max_msg_id = 0
+                for mr in msg_rows:
+                    sid = str(mr["session_fk"])
+                    if sid not in sess_meta:
+                        continue
+                    mid = int(mr["id"])
+                    if mid > max_msg_id:
+                        max_msg_id = mid
+                    key = f"{sid}#{mr['seq']}"
+                    content = str(mr["content"] or "")
+                    items.append((key, content))
+                    msg_lookup[key] = (sid, int(mr["seq"]), str(mr["role"]), content)
+
+                if items:
+                    vkey = f"sessions:{Path(instance_dir).expanduser().resolve()}"
+                    rev_tag = f"{fp_hasher.hexdigest()[:20]}:{len(items)}:{max_msg_id}"
+                    dense_top_k = min(len(items), max(limit * 24, 96))
+                    if hasattr(hook, "rank_candidates_scored"):
+                        scored = hook.rank_candidates_scored(
+                            vkey, max_msg_id, clean_query, items, dense_top_k, cache_tag=rev_tag
+                        )
+                    else:
+                        rids = hook.rank_candidates(vkey, max_msg_id, clean_query, items, dense_top_k)
+                        scored = [(cid, 1.0 / (idx + 1)) for idx, cid in enumerate(rids)]
+
+                    for turn_key, sim in scored:
+                        if isinstance(sim, bool) or not isinstance(sim, (int, float)) or not math.isfinite(float(sim)):
+                            raise ValueError(f"semantic embedder returned non-finite score: {sim!r}")
+                        info = msg_lookup.get(turn_key)
+                        if info is None:
+                            continue
+                        sid, seq_num, role, content = info
+                        if sid in suppressed or sid not in sess_meta:
+                            continue
+                        sr = sess_meta[sid]
+                        updated_ts = float(sr["updated_at"] or 0.0)
+                        dentry = dense_grouped.get(sid)
+                        if dentry is None:
+                            dt = datetime.fromtimestamp(updated_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                            dentry = {
+                                "id": f"{sid}#{seq_num}",
+                                "session_id": sid,
+                                "harness": sr["harness"],
+                                "title": sr["title"],
+                                "date": dt,
+                                "excerpts": [],
+                                "_dense_score": float(sim),
+                                "_updated_ts": updated_ts,
+                                "_seen_seq": set(),
+                            }
+                            dense_grouped[sid] = dentry
+                        elif float(sim) > dentry["_dense_score"]:
+                            dentry["_dense_score"] = float(sim)
+                            dentry["id"] = f"{sid}#{seq_num}"
+                        if seq_num not in dentry["_seen_seq"] and len(dentry["excerpts"]) < 3:
+                            dentry["_seen_seq"].add(seq_num)
+                            dentry["excerpts"].append(
+                                {"n": seq_num, "role": role, "text": _make_dense_excerpt(content)}
+                            )
     finally:
         con.close()
 
-    ranked = sorted(grouped.values(), key=lambda e: e["_score_key"], reverse=True)[:limit]
-    return [
-        {k: v for k, v in item.items() if not k.startswith("_")}
-        for item in ranked
-    ]
+    if not dense_grouped:
+        ranked = sorted(grouped.values(), key=lambda e: e["_score_key"], reverse=True)[:limit]
+        return [
+            {k: v for k, v in item.items() if not k.startswith("_")}
+            for item in ranked
+        ]
+
+    # Parameter-free Reciprocal Rank Fusion (RRF, k=60) combining lexical FTS5 + dense best-turn rankings.
+    fts_order = sorted(grouped.values(), key=lambda e: e["_score_key"], reverse=True)
+    dense_order = sorted(
+        dense_grouped.values(),
+        key=lambda e: (e["_dense_score"], e["_updated_ts"]),
+        reverse=True,
+    )
+    fts_rank = {e["session_id"]: idx + 1 for idx, e in enumerate(fts_order)}
+    dense_rank = {e["session_id"]: idx + 1 for idx, e in enumerate(dense_order)}
+
+    merged: list[tuple[tuple[float, float, float], dict]] = []
+    for sid in set(fts_rank) | set(dense_rank):
+        r_fts = fts_rank.get(sid)
+        r_dense = dense_rank.get(sid)
+        rrf = (1.0 / (_SESSION_RRF_K + r_fts) if r_fts is not None else 0.0) + (
+            1.0 / (_SESSION_RRF_K + r_dense) if r_dense is not None else 0.0
+        )
+        f_ent = grouped.get(sid)
+        d_ent = dense_grouped.get(sid)
+        primary = f_ent if (f_ent is not None and (r_dense is None or (r_fts is not None and r_fts <= r_dense))) else d_ent
+        assert primary is not None
+        # Merge up to 3 distinct excerpts, preserving the best snippet from whichever path ranked higher.
+        excerpts = list(primary["excerpts"])
+        seen_seq = {int(ex["n"]) for ex in excerpts}
+        other = d_ent if primary is f_ent else f_ent
+        if other is not None:
+            for ex in other["excerpts"]:
+                if len(excerpts) >= 3:
+                    break
+                if int(ex["n"]) not in seen_seq:
+                    seen_seq.add(int(ex["n"]))
+                    excerpts.append(ex)
+        out_item = {
+            "id": primary["id"],
+            "session_id": sid,
+            "harness": primary["harness"],
+            "title": primary["title"],
+            "date": primary["date"],
+            "excerpts": excerpts,
+        }
+        dense_tie = d_ent["_dense_score"] if d_ent is not None else -1.0
+        ts_tie = d_ent["_updated_ts"] if d_ent is not None else (f_ent["_score_key"][-1] if f_ent is not None else 0.0)
+        merged.append(((rrf, dense_tie, ts_tie), out_item))
+
+    merged.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in merged[:limit]]
 
 
 def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int = 100) -> dict:
@@ -1046,6 +1240,7 @@ def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float 
         physical_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
     finally:
         con.close()
+    _invalidate_session_semantic_cache(instance_dir)
     return {
         "status": "forgotten",
         "id": sid,

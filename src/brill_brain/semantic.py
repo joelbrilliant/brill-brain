@@ -55,6 +55,27 @@ class SemanticHook(Protocol):
         top_k: int,
     ) -> list[str]: ...
 
+    def rank_candidates_scored(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+        *,
+        cache_tag: str | None = None,
+    ) -> list[tuple[str, float]]:
+        if self._embedder is None:
+            return []
+        if hasattr(self._embedder, "rank_scored"):
+            return self._embedder.rank_scored(vault_key, write_seq, query, items, top_k, cache_tag=cache_tag)
+        ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
+        return [(cid, 1.0 / (idx + 1)) for idx, cid in enumerate(ranked_ids)]
+
+    def clear_vault_cache(self, vault_key: str | None = None) -> None:
+        if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):
+            self._embedder.clear_vault_cache(vault_key)
+
     def verify_candidates(
         self,
         query: str,
@@ -85,6 +106,27 @@ class NoOpSemanticHook:
         top_k: int,
     ) -> list[str]:
         return []
+
+    def rank_candidates_scored(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+        *,
+        cache_tag: str | None = None,
+    ) -> list[tuple[str, float]]:
+        if self._embedder is None:
+            return []
+        if hasattr(self._embedder, "rank_scored"):
+            return self._embedder.rank_scored(vault_key, write_seq, query, items, top_k, cache_tag=cache_tag)
+        ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
+        return [(cid, 1.0 / (idx + 1)) for idx, cid in enumerate(ranked_ids)]
+
+    def clear_vault_cache(self, vault_key: str | None = None) -> None:
+        if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):
+            self._embedder.clear_vault_cache(vault_key)
 
     def verify_candidates(
         self,
@@ -330,19 +372,22 @@ class PotionEmbedder:
                     out[idx] = vec / norm
         return out
 
-    def rank(
+    def rank_scored(
         self,
         vault_key: str,
         write_seq: int,
         query: str,
         items: list[tuple[str, str]],
         top_k: int,
-    ) -> list[str]:
+        *,
+        cache_tag: str | None = None,
+    ) -> list[tuple[str, float]]:
         if not items or top_k <= 0:
             return []
         np = self._np
         ids = [it[0] for it in items]
-        ckey = (vault_key, write_seq, _items_cache_digest(items))
+        digest = cache_tag if cache_tag is not None else _items_cache_digest(items)
+        ckey = (vault_key, write_seq, digest)
         with self._lock:
             cached = self._cache.get(ckey)
         if cached is not None and cached[0] == ids:
@@ -356,7 +401,25 @@ class PotionEmbedder:
         qv = self._encode_one(query)
         sims = mat @ qv
         order = np.argsort(-sims)[:top_k]
-        return [ids[int(i)] for i in order]
+        return [(ids[int(i)], float(sims[int(i)])) for i in order]
+
+    def rank(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+    ) -> list[str]:
+        return [cid for cid, _ in self.rank_scored(vault_key, write_seq, query, items, top_k)]
+
+    def clear_vault_cache(self, vault_key: str | None = None) -> None:
+        with self._lock:
+            if vault_key is None:
+                self._cache.clear()
+            else:
+                for k in [key for key in self._cache if key[0] == vault_key]:
+                    self._cache.pop(k, None)
 
 
 class OllamaEmbedder:
@@ -403,18 +466,21 @@ class OllamaEmbedder:
             normed.append([x / mag for x in vec] if mag > 1e-12 else vec)
         return normed
 
-    def rank(
+    def rank_scored(
         self,
         vault_key: str,
         write_seq: int,
         query: str,
         items: list[tuple[str, str]],
         top_k: int,
-    ) -> list[str]:
+        *,
+        cache_tag: str | None = None,
+    ) -> list[tuple[str, float]]:
         if not items or top_k <= 0:
             return []
         ids = [it[0] for it in items]
-        ckey = (vault_key, write_seq, _items_cache_digest(items))
+        digest = cache_tag if cache_tag is not None else _items_cache_digest(items)
+        ckey = (vault_key, write_seq, digest)
         with self._lock:
             cached = self._cache.get(ckey)
         if cached is not None and cached[0] == ids:
@@ -434,7 +500,25 @@ class OllamaEmbedder:
             for cid, d_vec in zip(ids, doc_vecs)
         ]
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [cid for _, cid in scored[:top_k]]
+        return [(cid, float(sc)) for sc, cid in scored[:top_k]]
+
+    def rank(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+    ) -> list[str]:
+        return [cid for cid, _ in self.rank_scored(vault_key, write_seq, query, items, top_k)]
+
+    def clear_vault_cache(self, vault_key: str | None = None) -> None:
+        with self._lock:
+            if vault_key is None:
+                self._cache.clear()
+            else:
+                for k in [key for key in self._cache if key[0] == vault_key]:
+                    self._cache.pop(k, None)
 
 
 class ConfiguredSemanticHook:
@@ -486,6 +570,27 @@ class ConfiguredSemanticHook:
             return []
         return self._embedder.rank(vault_key, write_seq, query, items, top_k)
 
+    def rank_candidates_scored(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        items: list[tuple[str, str]],
+        top_k: int,
+        *,
+        cache_tag: str | None = None,
+    ) -> list[tuple[str, float]]:
+        if self._embedder is None:
+            return []
+        if hasattr(self._embedder, "rank_scored"):
+            return self._embedder.rank_scored(vault_key, write_seq, query, items, top_k, cache_tag=cache_tag)
+        ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
+        return [(cid, 1.0 / (idx + 1)) for idx, cid in enumerate(ranked_ids)]
+
+    def clear_vault_cache(self, vault_key: str | None = None) -> None:
+        if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):
+            self._embedder.clear_vault_cache(vault_key)
+
     def verify_candidates(
         self,
         query: str,
@@ -500,9 +605,15 @@ _HOOK_CACHE_LOCK = threading.Lock()
 _HOOK_CACHE: dict[SemanticConfig, ConfiguredSemanticHook] = {}
 
 
-def clear_semantic_cache() -> None:
+def clear_semantic_cache(vault_key: str | None = None) -> None:
     with _HOOK_CACHE_LOCK:
-        _HOOK_CACHE.clear()
+        if vault_key is None:
+            for hook in _HOOK_CACHE.values():
+                hook.clear_vault_cache(None)
+            _HOOK_CACHE.clear()
+        else:
+            for hook in _HOOK_CACHE.values():
+                hook.clear_vault_cache(vault_key)
 
 
 def load_semantic_hook(cfg: SemanticConfig) -> ConfiguredSemanticHook | None:

@@ -303,3 +303,79 @@ def test_antigravity_workspace_uris_extraction_boundaries_and_retroactive_purge(
     assert s2["physical_scrub_complete"] is True
     assert search_sessions(inst, "HobbyDrone44") == []
     assert b"HobbyDrone44" not in (inst / "sessions.sqlite3").read_bytes()
+
+
+def test_hybrid_session_search_recovers_zero_overlap_respects_tombstones_and_validates_scores(tmp_path: Path):
+    """Opt-in dense+FTS5 RRF session search lifts zero-overlap paraphrases while strictly respecting tombstones."""
+    inst = tmp_path / "vault"
+    store.init_instance(inst, name="vault", scope="personal", principal="Alex", record_sessions=True)
+
+    batch = tmp_path / "chats.jsonl"
+    batch.write_text(
+        json.dumps({
+            "session_id": "s-timber",
+            "title": "Deck build",
+            "messages": [{"role": "user", "content": "The veranda balustrade uses spotted gum planks.", "timestamp": "2026-08-01T09:00:00Z"}],
+        }) + "\n"
+        + json.dumps({
+            "session_id": "s-coffee",
+            "title": "Morning brew",
+            "messages": [{"role": "user", "content": "Dialed in the espresso grinder to 18 grams.", "timestamp": "2026-08-02T09:00:00Z"}],
+        }) + "\n"
+        + json.dumps({
+            "session_id": "s-deleted",
+            "title": "Deleted deck note",
+            "messages": [{"role": "user", "content": "Top secret veranda quote code ZZZ999.", "timestamp": "2026-08-03T09:00:00Z"}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(inst, batch)
+    ledger.forget(inst, "import:s-deleted", reason="user_forget")
+
+    # Zero-ML FTS5 baseline has zero lexical overlap between 'porch railing hardwood' and 'veranda balustrade spotted gum'
+    assert search_sessions(inst, "What hardwood is on the porch railing?") == []
+
+    seen_items: list[tuple[str, str]] = []
+
+    class _StubDenseHook:
+        def has_embedder(self) -> bool:
+            return True
+
+        def rank_candidates_scored(self, vault_key, write_seq, query, items, top_k, *, cache_tag=None):
+            seen_items.clear()
+            seen_items.extend(items)
+            out = []
+            for cid, text in items:
+                sc = 0.92 if "spotted gum" in text.lower() else 0.10
+                out.append((cid, sc))
+            out.sort(key=lambda p: p[1], reverse=True)
+            return out[:top_k]
+
+    hits = search_sessions(inst, "What hardwood is on the porch railing?", limit=3, semantic_hook=_StubDenseHook())
+    assert hits and hits[0]["session_id"] == "import:s-timber"
+    # Forgotten session MUST NEVER reach the embedder or results!
+    assert all("s-deleted" not in cid for cid, _ in seen_items)
+    assert all("ZZZ999" not in txt for _, txt in seen_items)
+    assert all(h["session_id"] != "import:s-deleted" for h in hits)
+
+    # Non-finite / boolean embedder scores raise ValueError cleanly
+    class _BadScoreHook:
+        def has_embedder(self) -> bool:
+            return True
+
+        def rank_candidates_scored(self, vault_key, write_seq, query, items, top_k, *, cache_tag=None):
+            return [(items[0][0], float("nan"))]
+
+    with pytest.raises(ValueError, match="non-finite score"):
+        search_sessions(inst, "pram", semantic_hook=_BadScoreHook())
+
+    class _BoolScoreHook:
+        def has_embedder(self) -> bool:
+            return True
+
+        def rank_candidates_scored(self, vault_key, write_seq, query, items, top_k, *, cache_tag=None):
+            return [(items[0][0], True)]
+
+    with pytest.raises(ValueError, match="non-finite score"):
+        search_sessions(inst, "pram", semantic_hook=_BoolScoreHook())
+
