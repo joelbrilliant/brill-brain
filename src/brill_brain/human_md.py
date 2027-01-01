@@ -46,6 +46,7 @@ from brill_brain.store import (
     connect_rw,
     get_or_create_vault_hmac_key,
     make_tombstone_content_hash_in_tx,
+    make_unlinked_hint_key_in_tx,
     mark_pending_physical_scrub_in_tx,
     read_vault_hmac_key,
     record_erased_phrase_tombstones_in_tx,
@@ -2757,6 +2758,7 @@ def commit_edit_apply(
     forget_links: list[str] = []
     forget_canaries: list[str] = []
     forget_canaries_by_hint: dict[str, list[str]] = {}
+    forget_whole_link_canaries_by_sid: dict[str, list[str]] = {}
     forget_any_trivial = False
     forget_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
     had_forgets = False
@@ -3448,8 +3450,11 @@ def commit_edit_apply(
                 forget_links.extend(f_links)
                 forget_canaries.extend(f_src_canaries)
                 item_f_cans.extend(f_src_canaries)
-                if item_f_cans:
-                    forget_canaries_by_hint[f"{sp}:id:{fkey}"] = item_f_cans
+                for fl_r in f_links:
+                    if "#" not in fl_r and ":" in fl_r:
+                        forget_whole_link_canaries_by_sid.setdefault(fl_r.strip(), []).extend(item_f_cans)
+                if cfg.scope in ("personal", "work") and item_f_cans:
+                    forget_canaries_by_hint[make_unlinked_hint_key_in_tx(con, space=sp, target_id=fkey)] = item_f_cans
 
                 con.execute(
                     """
@@ -3595,8 +3600,11 @@ def commit_edit_apply(
                 forget_links.extend(r_links)
                 forget_canaries.extend(r_src_canaries)
                 item_r_cans.extend(r_src_canaries)
-                if item_r_cans:
-                    forget_canaries_by_hint[f"{sp}:id:{rid}"] = item_r_cans
+                for rl_r in r_links:
+                    if "#" not in rl_r and ":" in rl_r:
+                        forget_whole_link_canaries_by_sid.setdefault(rl_r.strip(), []).extend(item_r_cans)
+                if cfg.scope in ("personal", "work") and item_r_cans:
+                    forget_canaries_by_hint[make_unlinked_hint_key_in_tx(con, space=sp, target_id=rid)] = item_r_cans
 
                 con.execute(
                     """
@@ -3676,13 +3684,23 @@ def commit_edit_apply(
                             fh_m = _filter_erasure_canaries(hvals_m)
                             if hk_m and fh_m:
                                 md_pending_hints[hk_m] = compute_canary_hmacs_in_tx(con, fh_m)
+                    md_whole_hmacs: dict[str, list[list[object]]] = {}
+                    for wsid_m, wcans_m in forget_whole_link_canaries_by_sid.items():
+                        fw_m = _filter_erasure_canaries(wcans_m)
+                        if wsid_m and fw_m:
+                            md_whole_hmacs[wsid_m] = compute_canary_hmacs_in_tx(con, fw_m)
+                    filt_md_cans = _filter_erasure_canaries(forget_canaries)
+                    digit_vals_md = [v for v in filt_md_cans if len(v) >= 4 and any(ch.isdigit() for ch in v)]
+                    digit_hmacs_md = compute_canary_hmacs_in_tx(con, digit_vals_md) if (purge_mode == "linked" and forget_links and digit_vals_md) else []
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
                         linked_refs=[str(r).split("|hmac:", 1)[0] for r in forget_links],
                         purge_mode=purge_mode,
-                        needs_substring_scan=(purge_mode == "matching" and bool(_filter_erasure_canaries(forget_canaries))),
-                        canary_hmacs=compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(forget_canaries)),
+                        needs_substring_scan=(purge_mode == "matching" and bool(filt_md_cans)),
+                        canary_hmacs=compute_canary_hmacs_in_tx(con, filt_md_cans),
                         hint_entries=md_pending_hints or None,
+                        whole_link_hmacs_by_sid=md_whole_hmacs or None,
+                        digit_echo_hmacs=digit_hmacs_md,
                     )
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
@@ -3716,6 +3734,7 @@ def commit_edit_apply(
             current_pending_gen=pending_sess_gen,
             has_unverifiable_trivial=forget_any_trivial,
             hint_canaries_by_key=forget_canaries_by_hint if purge_mode == "linked" else None,
+            whole_link_canaries_by_sid=forget_whole_link_canaries_by_sid or None,
         )
         overview_path = root / "OVERVIEW.md"
     else:

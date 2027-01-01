@@ -441,15 +441,19 @@ def test_p1_9_p1_10_p2_11_reordered_note_dense_max_msg_ts_and_sibling_session_fa
     import_sessions_jsonl(inst2, jl_fill)
 
     class _StubDenseHook:
+        def has_embedder(self) -> bool:
+            return True
+
         def rank_candidates_scored(self, vkey, rev, q, items, top_k, cache_tag=""):
             return [(k, 0.9) for k, txt in items if "Alpha kickoff" in txt][:top_k]
 
     old_cap = sess_mod._SESSION_DENSE_MAX_TURNS
     try:
         # 5 newer turns + 1st turn of c_old = 6 turns -> c_old's 2026 turn (seq=2) is OUTSIDE msg_rows!
+        # Query 'semantic_only_probe' has ZERO lexical FTS5 hits so ONLY the dense path returns c_old!
         sess_mod._SESSION_DENSE_MAX_TURNS = 6
         cutoff_2024 = datetime(2024, 12, 31, 23, 59, 59, tzinfo=timezone.utc).timestamp()
-        hits = search_sessions(inst2, "Alpha kickoff", max_timestamp=cutoff_2024, semantic_hook=_StubDenseHook())
+        hits = search_sessions(inst2, "semantic_only_probe", max_timestamp=cutoff_2024, semantic_hook=_StubDenseHook())
         assert len(hits) == 1
         assert "Secret2026VendorTitle" not in json.dumps(hits)
     finally:

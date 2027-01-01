@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlparse
 from brill_brain.truth import _SECRET_RES as SECRET_PATTERNS, contains_secret as _truth_contains_secret
 
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
-ADAPTER_VERSION = 6  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
+ADAPTER_VERSION = 7  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
 UNSAFE_CWD_SENTINEL = "<redacted-cwd>"
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
@@ -445,7 +445,7 @@ def load_claude(descriptor: SessionDescriptor) -> list[RawMessage]:
             continue
         cleaned = clean_message_content(role, _joined(text_parts(msg.get("content"), {"text"})))
         if cleaned:
-            out.append(RawMessage(str(row.get("uuid") or line_no), role, cleaned, parse_timestamp(row.get("timestamp"))))
+            out.append(RawMessage(str(row.get("uuid") or ""), role, cleaned, parse_timestamp(row.get("timestamp"))))
     return out
 
 
@@ -508,7 +508,7 @@ def load_codex(descriptor: SessionDescriptor) -> list[RawMessage]:
             parts = [p for p in parts if not p.lstrip().startswith(CODEX_BOOTSTRAP_PREFIXES)]
         cleaned = clean_message_content(role, _joined(parts))
         if cleaned:
-            out.append(RawMessage(str(payload.get("id") or line_no), role, cleaned, parse_timestamp(row.get("timestamp"))))
+            out.append(RawMessage(str(payload.get("id") or ""), role, cleaned, parse_timestamp(row.get("timestamp"))))
     return out
 
 
@@ -568,7 +568,14 @@ def load_grok(descriptor: SessionDescriptor) -> list[RawMessage]:
             continue
         cleaned = clean_message_content(role, _joined(text_parts(row.get("content"), {"text"})))
         if cleaned:
-            out.append(RawMessage(str(line_no), role, cleaned, descriptor.started_at + line_no / 1000.0))
+            out.append(
+                RawMessage(
+                    str(row.get("id") or row.get("uuid") or ""),
+                    role,
+                    cleaned,
+                    descriptor.started_at + line_no / 1000.0,
+                )
+            )
     return out
 
 
@@ -725,7 +732,7 @@ def load_antigravity(descriptor: SessionDescriptor) -> list[RawMessage]:
             continue
         if not cleaned:
             continue
-        key = str(row.get("step_index") if row.get("step_index") is not None else line_no)
+        key = str(row.get("step_index")) if row.get("step_index") is not None else ""
         ts = parse_timestamp(row.get("created_at")) or (descriptor.started_at + line_no / 1000.0)
         out.append(RawMessage(key, role, cleaned, ts))
     return out

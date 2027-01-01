@@ -506,13 +506,12 @@ def _text_hits_erased_phrase(
     if neg_items:
         norm_cf = " ".join(raw_str.casefold().split())
         nlen = len(norm_cf)
-        if nlen <= 65536:
-            for sub_len, target_set in neg_items:
-                if sub_len < 4 or nlen < sub_len:
-                    continue
-                for i in range(0, nlen - sub_len + 1):
-                    if compute_substr_hmac(hmac_key, norm_cf[i : i + sub_len]) in target_set:
-                        return True
+        for sub_len, target_set in neg_items:
+            if sub_len < 4 or nlen < sub_len:
+                continue
+            for i in range(0, nlen - sub_len + 1):
+                if compute_substr_hmac(hmac_key, norm_cf[i : i + sub_len]) in target_set:
+                    return True
     return False
 
 
@@ -2089,7 +2088,15 @@ def resolve_session_turn_ref_with_content(instance_dir: str | Path, raw_ref: str
             content = str(row["content"] or "")
             if mk and not contains_secret(mk):
                 h12 = _turn_content_h12(str(row["role"] or ""), content)
-                return f"{sid}#key:{quote(mk, safe=':_-.')}@{h12}", content
+                # Only attach precomputed turn content HMAC when this turn's text is unique in the session
+                # (preserves identical sibling turns like duplicate 'Please continue' if only one is forgotten).
+                dup_cnt = int(
+                    con.execute(
+                        "SELECT count(*) FROM messages WHERE session_fk = ? AND content = ?",
+                        (sid, content),
+                    ).fetchone()[0]
+                )
+                return f"{sid}#key:{quote(mk, safe=':_-.')}@{h12}", (content if dup_cnt <= 1 else None)
     except sqlite3.Error:
         pass
     finally:
@@ -2228,6 +2235,8 @@ def scrub_sessions_for_forget(
     purge_mode: str = "linked",
     hmac_key: bytes | None = None,
     target_hmacs: dict[int, set[str]] | None = None,
+    whole_link_canaries_by_sid: dict[str, list[str]] | None = None,
+    whole_link_hmacs_by_sid: dict[str, dict[int, set[str]]] | None = None,
     timeout: float = 5.0,
 ) -> dict:
     """Purge promoted session links (and optionally matching/all turns) from same-vault sessions.sqlite3.
@@ -2246,6 +2255,7 @@ def scrub_sessions_for_forget(
             "scrubbed_turn_ids": [],
             "purged_session_ids": [],
             "forgotten_turn_records": [],
+            "clear_tombstone_hash_turns": [],
             "unlinked_session_matches": [],
             "scrubbed_texts": [],
             "scrubbed_texts_by_session": [],
@@ -2261,21 +2271,42 @@ def scrub_sessions_for_forget(
     whole_targets: set[str] = set()
     seq_targets: dict[str, set[int]] = {}
     key_targets: dict[str, set[tuple[str, str | None]]] = {}
+    key_ref_hmacs: dict[str, list[tuple[tuple[str, str | None], str]]] = {}
     for ref in linked_refs:
-        m = _SESSION_REF_RE.match(str(ref or "").strip())
+        raw_ref_s = str(ref or "").strip()
+        m = _SESSION_REF_RE.match(raw_ref_s)
         if not m:
             continue
         sid, suffix = m.group(1).strip(), m.group(2)
         if suffix is None:
             whole_targets.add(sid)
         elif suffix.startswith("key:"):
-            key_targets.setdefault(sid, set()).add(_parse_key_spec(suffix[4:]))
+            raw_kspec = suffix[4:]
+            parsed_spec = _parse_key_spec(raw_kspec)
+            key_targets.setdefault(sid, set()).add(parsed_spec)
+            if "|hmac:" in raw_kspec:
+                mac_part = raw_kspec.split("|hmac:", 1)[1].strip()
+                if mac_part:
+                    key_ref_hmacs.setdefault(sid, []).append((parsed_spec, f"hmac:{mac_part}"))
         else:
             seq_targets.setdefault(sid, set()).add(int(suffix))
 
     matchers = _compile_canary_matchers(canary_values)
     has_target_hmacs = bool(hmac_key is not None and target_hmacs)
-    if mode != "all" and not whole_targets and not seq_targets and not key_targets and not matchers and not has_target_hmacs:
+    whole_matchers_by_sid: dict[str, list[re.Pattern[str]]] = {}
+    if whole_link_canaries_by_sid:
+        for wsid, wcans in whole_link_canaries_by_sid.items():
+            whole_matchers_by_sid[wsid] = _compile_canary_matchers(wcans)
+    has_whole_scoped = bool(whole_matchers_by_sid or (hmac_key is not None and whole_link_hmacs_by_sid))
+    if (
+        mode != "all"
+        and not whole_targets
+        and not seq_targets
+        and not key_targets
+        and not matchers
+        and not has_target_hmacs
+        and not has_whole_scoped
+    ):
         con_cnt = _connect_ro(instance_dir)
         rem_cnt = 0
         if con_cnt is not None:
@@ -2290,6 +2321,7 @@ def scrub_sessions_for_forget(
             "scrubbed_turn_ids": [],
             "purged_session_ids": [],
             "forgotten_turn_records": [],
+            "clear_tombstone_hash_turns": [],
             "unlinked_session_matches": [],
             "scrubbed_texts": [],
             "scrubbed_texts_by_session": [],
@@ -2303,6 +2335,7 @@ def scrub_sessions_for_forget(
     scrubbed_turn_ids: list[str] = []
     purged_session_ids: list[str] = []
     forgotten_turn_records: list[tuple[str, str, str]] = []
+    clear_tombstone_hash_turns: list[tuple[str, str]] = []
     unlinked_matches: list[str] = []
     scrubbed_texts: list[str] = []
     scrubbed_texts_by_session: list[tuple[str, str]] = []
@@ -2310,6 +2343,17 @@ def scrub_sessions_for_forget(
     phys_ok = True
     detail = "unchanged"
     remaining_messages = 0
+
+    eff_hmac_key = hmac_key
+    if eff_hmac_key is None:
+        try:
+            lcon_k = connect_ledger_ro(instance_dir)
+            try:
+                eff_hmac_key = read_vault_hmac_key(lcon_k)
+            finally:
+                lcon_k.close()
+        except Exception:
+            eff_hmac_key = None
 
     con = _connect_rw(instance_dir, timeout=timeout)
     try:
@@ -2346,6 +2390,40 @@ def scrub_sessions_for_forget(
             is_whole_link = sid in whole_targets
             s_keys = key_targets.get(sid, set())
             s_seqs = seq_targets.get(sid, set())
+            s_ref_hmacs = key_ref_hmacs.get(sid, [])
+
+            # Per-session scoped matchers/HMACs for whole-session links prevent batch cross-deletion!
+            sid_whole_matchers = (
+                whole_matchers_by_sid[sid]
+                if (whole_link_canaries_by_sid is not None and sid in whole_matchers_by_sid)
+                else matchers
+            )
+            sid_whole_hmacs = (
+                whole_link_hmacs_by_sid.get(sid)
+                if (whole_link_hmacs_by_sid is not None and sid in whole_link_hmacs_by_sid)
+                else target_hmacs
+            )
+            has_sid_whole_hmacs = bool(eff_hmac_key is not None and sid_whole_hmacs)
+
+            # Check which explicit #key: refs matched by msg_key directly, so any ref whose msg_key was
+            # renamed BEFORE forget falls back cleanly to its precomputed turn-content HMAC (at most 1 turn per ref)!
+            fallback_hmac_hit_ids: set[int] = set()
+            if s_ref_hmacs and eff_hmac_key is not None:
+                for ref_spec, ref_chash in s_ref_hmacs:
+                    matched_direct = any(
+                        _turn_matches_key_specs(str(mr["msg_key"] or ""), str(mr["role"] or ""), str(mr["content"] or ""), {ref_spec})
+                        for mr in s_msgs
+                    )
+                    if matched_direct:
+                        continue
+                    for mr in s_msgs:
+                        mid_i = int(mr["id"])
+                        if mid_i in fallback_hmac_hit_ids:
+                            continue
+                        rc_i = str(mr["content"] or "")
+                        if rc_i and not truth.is_trivial_scalar_value(rc_i) and compute_content_hmac(eff_hmac_key, rc_i) == ref_chash:
+                            fallback_hmac_hit_ids.add(mid_i)
+                            break
 
             hit_msgs: list[sqlite3.Row] = []
             for mr in s_msgs:
@@ -2353,27 +2431,44 @@ def scrub_sessions_for_forget(
                 in_link = (
                     _turn_matches_key_specs(str(mr["msg_key"] or ""), str(mr["role"] or ""), raw_c, s_keys)
                     or (int(mr["seq"]) in s_seqs)
+                    or (int(mr["id"]) in fallback_hmac_hit_ids)
                 )
                 in_canary = bool(
                     (matchers and any(rx.search(raw_c) for rx in matchers))
-                    or (has_target_hmacs and _text_hits_erased_phrase(raw_c, hmac_key, target_hmacs or {}))
+                    or (has_target_hmacs and _text_hits_erased_phrase(raw_c, eff_hmac_key, target_hmacs or {}))
                 )
                 if in_link:
                     # Explicit turn links ALWAYS take precedence even if the same session also has a whole-session link!
                     hit_msgs.append(mr)
                 elif is_whole_link:
-                    # A session-level link without turn ref purges ONLY matching turns (never destroys unrelated turns).
-                    if in_canary:
+                    # A session-level link without turn ref purges ONLY turns matching THIS session's own linked canaries.
+                    in_whole_canary = bool(
+                        (sid_whole_matchers and any(rx.search(raw_c) for rx in sid_whole_matchers))
+                        or (has_sid_whole_hmacs and _text_hits_erased_phrase(raw_c, eff_hmac_key, sid_whole_hmacs or {}))
+                    )
+                    if in_whole_canary:
                         hit_msgs.append(mr)
+                    elif in_canary:
+                        if mode == "matching":
+                            hit_msgs.append(mr)
+                        else:
+                            unlinked_matches.append(f"{sid}#{mr['seq']}")
                 elif in_canary:
                     if mode == "matching":
                         hit_msgs.append(mr)
                     else:
                         unlinked_matches.append(f"{sid}#{mr['seq']}")
 
+            title_whole_canary_hit = bool(
+                is_whole_link
+                and (
+                    (sid_whole_matchers and any(rx.search(title) for rx in sid_whole_matchers))
+                    or (has_sid_whole_hmacs and _text_hits_erased_phrase(title, eff_hmac_key, sid_whole_hmacs or {}))
+                )
+            )
             title_canary_hit = bool(
                 (matchers and any(rx.search(title) for rx in matchers))
-                or (has_target_hmacs and _text_hits_erased_phrase(title, hmac_key, target_hmacs or {}))
+                or (has_target_hmacs and _text_hits_erased_phrase(title, eff_hmac_key, target_hmacs or {}))
             )
             title_derived_hit = any(_title_reflects_turn(title, str(mr["content"] or "")) for mr in hit_msgs)
             title_token_hit = False
@@ -2384,7 +2479,12 @@ def scrub_sessions_for_forget(
                     hit_ids_tmp = {int(mr["id"]) for mr in hit_msgs}
                     rem_blob = " ".join(str(mr["content"] or "") for mr in s_msgs if int(mr["id"]) not in hit_ids_tmp).lower()
                     title_token_hit = any(tok in hit_blob and tok not in rem_blob for tok in t_toks)
-            should_scrub_title = title_derived_hit or title_token_hit or (title_canary_hit and (mode == "matching" or bool(hit_msgs) or is_whole_link))
+            should_scrub_title = (
+                title_derived_hit
+                or title_token_hit
+                or title_whole_canary_hit
+                or (title_canary_hit and (mode == "matching" or (bool(hit_msgs) and not is_whole_link)))
+            )
             if title_canary_hit and not should_scrub_title and mode == "linked":
                 unlinked_matches.append(sid)
 
@@ -2392,58 +2492,60 @@ def scrub_sessions_for_forget(
                 continue
 
             touched_sessions.add(sid)
-            if (is_whole_link and len(hit_msgs) >= len(s_msgs)) or (s_msgs and len(hit_msgs) >= len(s_msgs)) or (not s_msgs and should_scrub_title):
+            hit_ids = {int(mr["id"]) for mr in hit_msgs}
+            rem_msgs = [mr for mr in s_msgs if int(mr["id"]) not in hit_ids]
+            surviving_hashes: set[str] = set()
+            for rm in rem_msgs:
+                rc_r = str(rm["content"] or "")
+                if rc_r and not truth.is_trivial_scalar_value(rc_r):
+                    h_r = compute_content_hmac(eff_hmac_key, rc_r) if eff_hmac_key is not None else truth.normalize_content_hash(rc_r)
+                    if h_r:
+                        surviving_hashes.add(h_r)
+
+            for mr in hit_msgs:
+                raw_c = str(mr["content"] or "")
+                mkey = str(mr["msg_key"] or "")
+                scrubbed_turn_ids.append(f"{sid}#{mr['seq']}")
+                if raw_c:
+                    scrubbed_texts.append(raw_c)
+                    scrubbed_texts_by_session.append((sid, raw_c))
+                if truth.is_trivial_scalar_value(raw_c):
+                    chash = ""
+                elif eff_hmac_key is not None:
+                    chash = compute_content_hmac(eff_hmac_key, raw_c)
+                else:
+                    chash = truth.normalize_content_hash(raw_c)
+                # If an identical surviving sibling turn remains in THIS session, do NOT write content_sha256
+                # so the surviving turn is never hidden from search or deleted on future imports!
+                if chash and chash in surviving_hashes:
+                    store_chash = ""
+                    if mkey:
+                        clear_tombstone_hash_turns.append((sid, mkey))
+                else:
+                    store_chash = chash
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO forgotten_messages (session_fk, msg_key, content_sha256, forgotten_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (sid, mkey, store_chash, now),
+                )
+                forgotten_turn_records.append((sid, mkey, store_chash))
+                turns_scrubbed += 1
+
+            if not rem_msgs:
+                # Remove the empty session row cleanly so 0 bytes remain on disk, WITHOUT adding sid to
+                # forgotten_sessions — future unrelated turns in this conversation can still sync cleanly!
                 if should_scrub_title and title:
                     scrubbed_texts.append(title)
                     scrubbed_texts_by_session.append((sid, title))
-                for mr in s_msgs:
-                    scrubbed_turn_ids.append(f"{sid}#{mr['seq']}")
-                    if mr["content"]:
-                        scrubbed_texts.append(str(mr["content"]))
-                        scrubbed_texts_by_session.append((sid, str(mr["content"])))
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
                 con.execute("DELETE FROM messages WHERE session_fk = ?", (sid,))
                 con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
-                con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (sid, now))
-                purged_session_ids.append(sid)
-                turns_scrubbed += len(s_msgs)
             else:
-                hit_ids = {int(mr["id"]) for mr in hit_msgs}
-                eff_hmac_key = hmac_key
-                if eff_hmac_key is None:
-                    try:
-                        lcon_k = connect_ledger_ro(instance_dir)
-                        try:
-                            eff_hmac_key = read_vault_hmac_key(lcon_k)
-                        finally:
-                            lcon_k.close()
-                    except Exception:
-                        eff_hmac_key = None
                 for mr in hit_msgs:
-                    raw_c = str(mr["content"] or "")
-                    mkey = str(mr["msg_key"] or "")
-                    scrubbed_turn_ids.append(f"{sid}#{mr['seq']}")
-                    if raw_c:
-                        scrubbed_texts.append(raw_c)
-                        scrubbed_texts_by_session.append((sid, raw_c))
-                    if truth.is_trivial_scalar_value(raw_c):
-                        chash = ""
-                    elif eff_hmac_key is not None:
-                        chash = compute_content_hmac(eff_hmac_key, raw_c)
-                    else:
-                        chash = truth.normalize_content_hash(raw_c)
-                    con.execute(
-                        """
-                        INSERT OR REPLACE INTO forgotten_messages (session_fk, msg_key, content_sha256, forgotten_at)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (sid, mkey, chash, now),
-                    )
-                    forgotten_turn_records.append((sid, mkey, chash))
                     con.execute("DELETE FROM messages_fts WHERE session_fk = ? AND seq = ?", (sid, int(mr["seq"])))
                     con.execute("DELETE FROM messages WHERE id = ?", (int(mr["id"]),))
-                    turns_scrubbed += 1
-                rem_msgs = [mr for mr in s_msgs if int(mr["id"]) not in hit_ids]
                 new_title = title
                 if should_scrub_title:
                     if title:
@@ -2484,6 +2586,7 @@ def scrub_sessions_for_forget(
         "scrubbed_turn_ids": scrubbed_turn_ids,
         "purged_session_ids": sorted(purged_session_ids),
         "forgotten_turn_records": forgotten_turn_records,
+        "clear_tombstone_hash_turns": clear_tombstone_hash_turns,
         "unlinked_session_matches": unlinked_matches,
         "scrubbed_texts": scrubbed_texts,
         "scrubbed_texts_by_session": scrubbed_texts_by_session,
@@ -2713,23 +2816,33 @@ def _check_ledger_lifecycle_suppression(
             # Construct 2-, 3-, and 4-segment candidate dotted/underscored slots + order-independent slot-bag subsets!
             from itertools import combinations as _iter_combinations, product as _iter_product
 
-            raw_small = q_ordered_tokens[:8]
-            bag_norm_toks = sorted({truth.normalize_slot_bag_token(t) for t in raw_small if len(t) >= 2})
-            for r_len in range(2, min(len(bag_norm_toks), 6) + 1):
+            # Check order-independent slot-bag subsets up to 16 tokens (handles contextual preambles before the question!)
+            raw_bag_window = q_ordered_tokens[-16:] if len(q_ordered_tokens) > 16 else q_ordered_tokens
+            bag_norm_toks = sorted({truth.normalize_slot_bag_token(t) for t in raw_bag_window if len(t) >= 2})
+            for r_len in range(2, min(len(bag_norm_toks), 4) + 1):
                 for subset in _iter_combinations(bag_norm_toks, r_len):
                     bsh = truth.normalize_content_hash("slotbag:" + "|".join(subset))
                     if bsh in tomb_subj_hashes:
                         return True, set(), {}, hmac_key, hmacs_global, hmacs_by_session
+            for edge_slice in (q_ordered_tokens[:8], q_ordered_tokens[-8:]):
+                edge_bag = sorted({truth.normalize_slot_bag_token(t) for t in edge_slice if len(t) >= 2})
+                for r_len in range(5, min(len(edge_bag), 6) + 1):
+                    for subset in _iter_combinations(edge_bag, r_len):
+                        bsh = truth.normalize_content_hash("slotbag:" + "|".join(subset))
+                        if bsh in tomb_subj_hashes:
+                            return True, set(), {}, hmac_key, hmacs_global, hmacs_by_session
             if has_first_person:
                 for pref in _SELF_SLOT_PREFIXES:
                     p_norm = truth.normalize_slot_bag_token(pref)
-                    for r_len in range(1, min(len(bag_norm_toks), 4) + 1):
+                    for r_len in range(1, min(len(bag_norm_toks), 3) + 1):
                         for subset in _iter_combinations(bag_norm_toks, r_len):
                             b_with_p = sorted({p_norm, *subset})
                             if len(b_with_p) >= 2:
                                 bsh = truth.normalize_content_hash("slotbag:" + "|".join(b_with_p))
                                 if bsh in tomb_subj_hashes:
                                     return True, set(), {}, hmac_key, hmacs_global, hmacs_by_session
+
+            raw_small = q_ordered_tokens[-8:] if len(q_ordered_tokens) > 8 else q_ordered_tokens
 
             per_tok_forms = [
                 (t, t[:-1]) if (len(t) > 3 and t.endswith("s") and not t.endswith("ss")) else (t,)

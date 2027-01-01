@@ -311,6 +311,42 @@ def record_raw_phrase_hmacs_in_tx(
     return inserted
 
 
+def make_unlinked_hint_key_in_tx(
+    con: sqlite3.Connection,
+    *,
+    space: str,
+    target_id: str | None = None,
+    topic: str | None = None,
+) -> str:
+    """Compute a collision-free, plaintext-free per-vault keyed HMAC hint key for follow-up matching."""
+    key_bytes = get_or_create_vault_hmac_key(con)
+    payload = json.dumps(
+        [str(space or "").strip().lower(), str(target_id or "").strip(), str(topic or "").strip().lower()],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return "hk:" + hmac.new(key_bytes, b"hint:" + payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def make_unlinked_hint_key_ro(
+    con: sqlite3.Connection,
+    *,
+    space: str,
+    target_id: str | None = None,
+    topic: str | None = None,
+) -> str | None:
+    """Read-only lookup helper for an unlinked forget hint key (returns None if vault HMAC key not yet created)."""
+    key_bytes = read_vault_hmac_key(con)
+    if key_bytes is None:
+        return None
+    payload = json.dumps(
+        [str(space or "").strip().lower(), str(target_id or "").strip(), str(topic or "").strip().lower()],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return "hk:" + hmac.new(key_bytes, b"hint:" + payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def save_unlinked_forget_hint(
     con: sqlite3.Connection,
     *,
@@ -411,27 +447,22 @@ def compute_canary_hmacs_in_tx(
             continue
         if len(toks) == 1 and len(toks[0]) < 2:
             continue
-        windows: list[list[str]] = [toks] if len(toks) <= 16 else [toks[:12], toks[-12:]]
-        for w in windows:
-            mac = compute_phrase_hmac(key_bytes, w)
-            pair = (len(w), mac)
-            if pair not in seen:
-                seen.add(pair)
-                out.append([len(w), mac])
+        # Always hash the FULL token sequence (never split long canaries into partial OR-anchors!).
+        mac = compute_phrase_hmac(key_bytes, toks)
+        pair = (len(toks), mac)
+        if pair not in seen:
+            seen.add(pair)
+            out.append([len(toks), mac])
         # Match unlocked _compile_canary_matchers substring parity for >=12-char single-word identifiers
-        # AND multi-word phrases (e.g. 'Blue Orchid' inside 'My Blue OrchidArchive entry') with zero plaintext on disk.
+        # AND multi-word phrases (full collapsed string — never split into partial anchors!).
         parts = s.split()
         collapsed_cf = " ".join(parts).casefold()
         if (len(parts) == 1 and len(collapsed_cf) >= 12) or (len(parts) >= 2 and len(collapsed_cf) >= 4):
-            sub_pieces = [collapsed_cf] if len(collapsed_cf) <= 256 else [collapsed_cf[:120].strip(), collapsed_cf[-120:].strip()]
-            for sp in sub_pieces:
-                if len(sp) < 4:
-                    continue
-                smac = compute_substr_hmac(key_bytes, sp)
-                spair = (-len(sp), smac)
-                if spair not in seen:
-                    seen.add(spair)
-                    out.append([-len(sp), smac])
+            smac = compute_substr_hmac(key_bytes, collapsed_cf)
+            spair = (-len(collapsed_cf), smac)
+            if spair not in seen:
+                seen.add(spair)
+                out.append([-len(collapsed_cf), smac])
     return out
 
 
@@ -458,6 +489,8 @@ def add_pending_session_scrub_in_tx(
     canary_hmacs: list[list[object]] | tuple[list[object], ...] = (),
     target_session_id: str | None = None,
     hint_entries: dict[str, list[list[object]]] | None = None,
+    whole_link_hmacs_by_sid: dict[str, list[list[object]]] | None = None,
+    digit_echo_hmacs: list[list[object]] | tuple[list[object], ...] = (),
 ) -> str:
     """Record durable content-free pending session scrub intent INSIDE the ledger forget transaction."""
     ensure_maintenance_table(con)
@@ -470,6 +503,18 @@ def add_pending_session_scrub_in_tx(
         cp = [[int(p[0]), str(p[1])] for p in pairs if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")]
         if cp:
             clean_hints[str(hk)] = cp
+    clean_whole_hmacs: dict[str, list[list[object]]] = {}
+    for wsid, wpairs in (whole_link_hmacs_by_sid or {}).items():
+        if not wsid:
+            continue
+        cpw = [[int(p[0]), str(p[1])] for p in wpairs if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")]
+        if cpw:
+            clean_whole_hmacs[str(wsid)] = cpw
+    clean_digit_hmacs = [
+        [int(p[0]), str(p[1])]
+        for p in digit_echo_hmacs
+        if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) >= 1 and str(p[1] or "")
+    ]
     entry: dict = {
         "gen": gen,
         "linked_refs": list(dict.fromkeys(linked_refs)),
@@ -482,6 +527,10 @@ def add_pending_session_scrub_in_tx(
     }
     if clean_hints:
         entry["hint_entries"] = clean_hints
+    if clean_whole_hmacs:
+        entry["whole_link_hmacs_by_sid"] = clean_whole_hmacs
+    if clean_digit_hmacs:
+        entry["digit_echo_hmacs"] = clean_digit_hmacs
     items.append(entry)
     con.execute(
         "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('pending_session_scrub', ?, ?)",
