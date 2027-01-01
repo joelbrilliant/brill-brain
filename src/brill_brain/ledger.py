@@ -163,6 +163,7 @@ _LIVE_VAULT_SCAN_FILES: tuple[str, ...] = (
     "sessions.sqlite3",
     "sessions.sqlite3-wal",
     "sessions.sqlite3-shm",
+    "potion_adapter.npy",
     "OVERVIEW.md",
     "ROUTER.md",
     "brain.toml",
@@ -248,6 +249,20 @@ def _enforce_remember_slot_cutoff(
             raise LedgerError("ERR_TOMBSTONED_REPLAY: pre-deletion valid_from replay to a forgotten slot is blocked")
     if eff_source_type != "user_direct" or not confirmed or is_tentative:
         raise LedgerError("ERR_TOMBSTONED_REPLAY: re-populating a forgotten slot requires a confirmed user_direct write")
+
+
+def _remove_vault_adapter_checked(instance_dir: str | Path) -> bool:
+    """Physically unlink `<vault>/potion_adapter.npy` on forget so erased memories never linger in weights."""
+    root = Path(instance_dir).expanduser().resolve()
+    ap = root / "potion_adapter.npy"
+    try:
+        if ap.is_symlink():
+            return False
+        if ap.is_file():
+            ap.unlink()
+        return True
+    except OSError:
+        return False
 
 
 def _invalidate_all_vault_caches(instance_dir: str | Path) -> bool:
@@ -1898,6 +1913,7 @@ def _finalize_forget_everywhere(
         finally:
             rcon.close()
 
+    adapter_cleared = _remove_vault_adapter_checked(root)
     caches_invalidated = _invalidate_all_vault_caches(root)
     overview_ok = _refresh_overview_checked(root)
     scan = _scan_live_vault_files(
@@ -1916,6 +1932,7 @@ def _finalize_forget_everywhere(
     has_failure = bool(
         (not ledger_scrub_ok)
         or (not sessions_scrub_ok)
+        or (not adapter_cleared)
         or (not overview_ok)
         or total_residual_hits > 0
         or len(unreadable_files) > 0

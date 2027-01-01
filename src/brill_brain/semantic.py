@@ -362,7 +362,49 @@ class PotionEmbedder:
         self._dim = int(self._emb.shape[1])
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, int, str], tuple[list[str], Any]] = {}
+        self._adapter_cache: dict[str, tuple[int, int, Any]] = {}
         self._cache_epoch = 0
+
+    def _load_vault_adapter(self, vault_key: str) -> Any | None:
+        """Load optional vault-local `potion_adapter.npy` strictly for this vault (never cross-vault)."""
+        if not vault_key or not vault_key.startswith("sessions:"):
+            return None
+        vault_dir_raw = vault_key[len("sessions:") :].strip()
+        if not vault_dir_raw:
+            return None
+        adapter_cache = getattr(self, "_adapter_cache", None)
+        adapter_file = Path(vault_dir_raw) / "potion_adapter.npy"
+        try:
+            if adapter_file.is_symlink() or not adapter_file.is_file():
+                if adapter_cache is not None:
+                    with self._lock:
+                        adapter_cache.pop(vault_dir_raw, None)
+                return None
+            st = adapter_file.stat()
+        except OSError:
+            return None
+        cached = None
+        if adapter_cache is not None:
+            with self._lock:
+                cached = adapter_cache.get(vault_dir_raw)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        np = self._np
+        try:
+            mat = np.load(str(adapter_file), allow_pickle=False)
+            if not isinstance(mat, np.ndarray) or mat.ndim != 2 or mat.shape != (self._dim, self._dim):
+                return None
+            mat_f32 = mat.astype(np.float32, copy=False)
+            if not bool(np.isfinite(mat_f32).all()):
+                return None
+        except Exception:
+            return None
+        if adapter_cache is not None:
+            with self._lock:
+                if len(adapter_cache) >= 32:
+                    adapter_cache.clear()
+                adapter_cache[vault_dir_raw] = (st.st_mtime_ns, st.st_size, mat_f32)
+        return mat_f32
 
     def _encode_one(self, text: str) -> Any:
         np = self._np
@@ -413,6 +455,12 @@ class PotionEmbedder:
                         self._cache.clear()
                     self._cache[ckey] = (ids, mat)
         qv = self._encode_one(query)
+        adapter_W = self._load_vault_adapter(vault_key)
+        if adapter_W is not None:
+            proj = qv @ adapter_W
+            pnorm = float(np.linalg.norm(proj))
+            if pnorm > 1e-12:
+                qv = proj / pnorm
         sims = mat @ qv
         order = np.argsort(-sims)[:top_k]
         return [(ids[int(i)], float(sims[int(i)])) for i in order]
@@ -428,14 +476,22 @@ class PotionEmbedder:
         return [cid for cid, _ in self.rank_scored(vault_key, write_seq, query, items, top_k)]
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
+        adapter_cache = getattr(self, "_adapter_cache", None)
         with self._lock:
             self._cache_epoch += 1
             if vault_key is None:
                 self._cache.clear()
+                if adapter_cache is not None:
+                    adapter_cache.clear()
             else:
                 prefix = f"{vault_key}:"
                 for k in [key for key in self._cache if key[0] == vault_key or key[0].startswith(prefix)]:
                     self._cache.pop(k, None)
+                if adapter_cache is not None:
+                    if vault_key.startswith("sessions:"):
+                        adapter_cache.pop(vault_key[len("sessions:") :].strip(), None)
+                    else:
+                        adapter_cache.pop(vault_key, None)
 
 
 class OllamaEmbedder:
@@ -532,14 +588,22 @@ class OllamaEmbedder:
         return [cid for cid, _ in self.rank_scored(vault_key, write_seq, query, items, top_k)]
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
+        adapter_cache = getattr(self, "_adapter_cache", None)
         with self._lock:
             self._cache_epoch += 1
             if vault_key is None:
                 self._cache.clear()
+                if adapter_cache is not None:
+                    adapter_cache.clear()
             else:
                 prefix = f"{vault_key}:"
                 for k in [key for key in self._cache if key[0] == vault_key or key[0].startswith(prefix)]:
                     self._cache.pop(k, None)
+                if adapter_cache is not None:
+                    if vault_key.startswith("sessions:"):
+                        adapter_cache.pop(vault_key[len("sessions:") :].strip(), None)
+                    else:
+                        adapter_cache.pop(vault_key, None)
 
 
 class ConfiguredSemanticHook:

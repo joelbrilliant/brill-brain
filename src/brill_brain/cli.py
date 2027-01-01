@@ -8,9 +8,10 @@ import secrets
 import sys
 from pathlib import Path
 
-from brill_brain import __version__, doctor, ledger, mcp_server, migrations, search, setup_cmd
+from brill_brain import __version__, adapter, doctor, http_server, ledger, mcp_server, migrations, search, setup_cmd
 from brill_brain.config import ConfigError, default_ledger_name, render_agent_snippet, resolve_instance, sanitize_name
 from brill_brain.connect import HARNESSES, ConnectError, connect_all
+from brill_brain.semantic import SemanticPluginError
 from brill_brain.sessions.store import import_sessions_jsonl, search_sessions, sessions_status, sync_sessions
 from brill_brain.store import StoreError, backup_instance, init_instance, utc_now
 from brill_brain.truth import MemoryEvent, TruthValidationError
@@ -325,6 +326,19 @@ def build_parser() -> argparse.ArgumentParser:
     ssp.add_argument("--reason", default="")
     ssp.add_argument("--agent", default="assistant")
     ssp.add_argument("--json", action="store_true", dest="as_json")
+    ssp = ssub.add_parser("feedback", help="Record a live (query, session_id) pair for per-user potion adaptation.")
+    ssp.add_argument("query")
+    ssp.add_argument("session_id")
+    ssp.add_argument("--instance")
+    ssp.add_argument("--json", action="store_true", dest="as_json")
+    ssp = ssub.add_parser("adapt", help="Train or reset the vault-local 256 KiB potion query adapter.")
+    ssp.add_argument("--instance")
+    ssp.add_argument("--model", dest="model_spec", default=None, help="Local potion-base-8M path or HF cache repo id.")
+    ssp.add_argument("--pairs-file", dest="pairs_file", default=None, help="Optional JSONL file with {query, session_id} pairs.")
+    ssp.add_argument("--l2", type=float, default=0.05, help="Identity L2 regularisation strength (default: 0.05).")
+    ssp.add_argument("--epochs", type=int, default=25, help="Training epochs (default: 25).")
+    ssp.add_argument("--reset", action="store_true", help="Delete the vault-local potion_adapter.npy and revert to base model.")
+    ssp.add_argument("--json", action="store_true", dest="as_json")
 
     sp = sub.add_parser("connect", help="Connect or disconnect local agent harnesses via MCP.")
     sp.add_argument("target", choices=["all", *HARNESSES])
@@ -351,6 +365,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("serve", help="Run the read-only stdio MCP server.")
     sp.add_argument("--instance", required=True)
 
+    sp = sub.add_parser("serve-http", help="Run the hardened read-only Streamable HTTP MCP server.")
+    sp.add_argument("--instance", help="Vault directory to expose (required unless --init-token is used).")
+    sp.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1 loopback only).")
+    sp.add_argument("--port", type=int, default=8768, help="Bind port (default: 8768).")
+    sp.add_argument("--auth-file", dest="auth_file", help="Path to SHA-256 client bearer token JSON file.")
+    sp.add_argument("--init-token", dest="init_token", help="Generate and store a new client token digest in --auth-file, then exit.")
+    sp.add_argument("--allow-non-loopback", action="store_true", dest="allow_non_loopback", help="Permit binding non-loopback interfaces (requires --auth-file).")
+    sp.add_argument("--no-auth-loopback-only", action="store_true", dest="no_auth_loopback_only", help="Disable bearer auth strictly on 127.0.0.1/::1 for local testing.")
+    sp.add_argument("--allow-host", action="append", default=[], dest="allow_hosts", help="Additional permitted Host header hostname (repeatable).")
+    sp.add_argument("--allow-origin", action="append", default=[], dest="allow_origins", help="Permitted browser Origin URL (repeatable; empty rejects all browser origins).")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
     return p
 
 
@@ -360,6 +386,26 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if ns.cmd == "serve":
             return mcp_server.serve(resolve_instance(ns.instance))
+
+        if ns.cmd == "serve-http":
+            if ns.init_token:
+                if not ns.auth_file:
+                    raise http_server.HttpServerError("--auth-file is required with --init-token")
+                res = http_server.init_client_token(ns.auth_file, ns.init_token)
+                _out(res, as_json=True)
+                return 0
+            if not ns.instance:
+                raise http_server.HttpServerError("--instance is required to run serve-http")
+            return http_server.serve_http(
+                resolve_instance(ns.instance),
+                host=ns.host,
+                port=ns.port,
+                auth_file=ns.auth_file,
+                allow_non_loopback=ns.allow_non_loopback,
+                no_auth_loopback_only=ns.no_auth_loopback_only,
+                allow_hosts=tuple(ns.allow_hosts or ()),
+                allow_origins=tuple(ns.allow_origins or ()),
+            )
 
         if ns.cmd == "init":
             env_inst = os.environ.get("BRILL_BRAIN_INSTANCE", "").strip()
@@ -740,6 +786,20 @@ def main(argv: list[str] | None = None) -> int:
                     default_cwd=ns.cwd,
                     default_session_id=ns.session_id,
                 )
+            elif ns.sessions_cmd == "feedback":
+                res = adapter.record_session_feedback(inst, ns.query, ns.session_id)
+            elif ns.sessions_cmd == "adapt":
+                if ns.reset:
+                    removed = adapter.remove_vault_potion_adapter(inst)
+                    res = {"reset": True, "removed": removed, "instance": str(inst)}
+                else:
+                    res = adapter.train_vault_potion_adapter(
+                        inst,
+                        model_spec=ns.model_spec,
+                        pairs_file=ns.pairs_file,
+                        l2=ns.l2,
+                        epochs=ns.epochs,
+                    )
             else:
                 res = ledger.forget(inst, ns.session_id, reason=ns.reason, agent=ns.agent)
             _out(res, as_json=True)
@@ -766,7 +826,18 @@ def main(argv: list[str] | None = None) -> int:
             _out(res, as_json=True)
             return 0
 
-    except (ConfigError, StoreError, ledger.LedgerError, migrations.MigrationError, ConnectError, TruthValidationError, ValueError, FileNotFoundError) as exc:
+    except (
+        ConfigError,
+        StoreError,
+        http_server.HttpServerError,
+        SemanticPluginError,
+        ledger.LedgerError,
+        migrations.MigrationError,
+        ConnectError,
+        TruthValidationError,
+        ValueError,
+        FileNotFoundError,
+    ) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
     except Exception as exc:

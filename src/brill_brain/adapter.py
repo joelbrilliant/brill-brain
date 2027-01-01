@@ -1,0 +1,372 @@
+"""Vault-local per-user residual query adapter for local `potion-base-8M` embeddings.
+
+Design invariants:
+- Pure Python stdlib at import time (`numpy`, `safetensors`, `tokenizers` are imported lazily
+  only when training or inspecting an adapter).
+- Frozen base model: `potion-base-8M` weights are never modified. Only a tiny vault-local
+  `dim x dim` float32 query matrix (`potion_adapter.npy`, 262,272 bytes for dim=256) is fitted
+  with InfoNCE + identity L2 regularisation (`l2 * (W - I)`).
+- Vault-isolated and erasure-safe: `<vault>/potion_adapter.npy` lives strictly inside one vault
+  (never shared across personal/work vaults), is trained solely from live non-suppressed sessions
+  and live feedback pairs, and is physically deleted whenever `forget()` runs so erased memories
+  cannot survive in learned weights.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from brill_brain.config import load_config
+from brill_brain.semantic import (
+    SemanticPluginError,
+    _load_hf_tokenizer,
+    _resolve_local_model_dir,
+    clear_semantic_cache,
+)
+from brill_brain.sessions.adapters import contains_secret
+from brill_brain.sessions.store import (
+    _connect_ro,
+    _connect_rw,
+    _ledger_session_guards,
+    _merge_session_hmacs,
+    _text_hits_erased_phrase,
+    reconcile_turn_tombstones,
+)
+from brill_brain.store import StoreError, reject_vault_symlinks, utc_now
+
+ADAPTER_FILENAME = "potion_adapter.npy"
+MAX_FEEDBACK_QUERY_CHARS = 2000
+
+
+def adapter_path(instance_dir: str | Path) -> Path:
+    return reject_vault_symlinks(instance_dir, ADAPTER_FILENAME)
+
+
+def remove_vault_potion_adapter(instance_dir: str | Path) -> bool:
+    """Safely delete `<vault>/potion_adapter.npy` (never following symlinks) and clear cache."""
+    root = Path(instance_dir).expanduser().resolve()
+    raw_path = root / ADAPTER_FILENAME
+    removed = False
+    if raw_path.is_symlink():
+        raise StoreError(f"refusing symlinked vault adapter: {raw_path}")
+    if raw_path.is_file():
+        raw_path.unlink()
+        removed = True
+    clear_semantic_cache(f"sessions:{root}")
+    return removed
+
+
+def _live_session_texts(instance_dir: str | Path) -> dict[str, str]:
+    """Load strictly live, non-suppressed session text per session_id using the exact erasure guards."""
+    root = Path(instance_dir).expanduser().resolve()
+    fgt_sessions, turn_tombs_by_sid, hmac_key, hmacs_global, hmacs_by_session, _pending = (
+        _ledger_session_guards(root)
+    )
+    con = _connect_ro(root)
+    if con is None:
+        return {}
+    live: dict[str, str] = {}
+    try:
+        sess_rows = con.execute("SELECT id, adapter_version FROM sessions").fetchall()
+        fgt_local = {str(r[0]) for r in con.execute("SELECT id FROM forgotten_sessions").fetchall()}
+        suppressed_sids = fgt_sessions | fgt_local
+        for sr in sess_rows:
+            sid = str(sr["id"])
+            if sid in suppressed_sids:
+                continue
+            mrows = con.execute(
+                "SELECT seq, msg_key, role, content, timestamp FROM messages WHERE session_fk = ? ORDER BY seq ASC",
+                (sid,),
+            ).fetchall()
+            if not mrows:
+                continue
+            tombs = turn_tombs_by_sid.get(sid) or []
+            sup_idx: set[int] = set()
+            if tombs:
+                tups = [(str(r["msg_key"] or ""), str(r["role"] or ""), str(r["content"] or "")) for r in mrows]
+                tss = [float(r["timestamp"] or 0.0) for r in mrows]
+                sup_idx, _upd, _by_tk, _sat = reconcile_turn_tombstones(
+                    tups,
+                    tombs,
+                    hmac_key,
+                    legacy_archive=(int(sr["adapter_version"] or 1) < 7),
+                    explicit_timestamps=tss,
+                )
+            sess_hm = _merge_session_hmacs(sid, hmacs_global, hmacs_by_session)
+            parts: list[str] = []
+            for idx, r in enumerate(mrows):
+                if idx in sup_idx:
+                    continue
+                txt = str(r["content"] or "").strip()
+                if not txt or _text_hits_erased_phrase(txt, hmac_key, sess_hm):
+                    continue
+                parts.append(txt)
+            if parts:
+                live[sid] = "\n".join(parts)
+    finally:
+        con.close()
+    return live
+
+
+def record_session_feedback(
+    instance_dir: str | Path,
+    query: str,
+    session_id: str,
+) -> dict[str, Any]:
+    """Record one live `(query, session_id)` feedback pair for per-user `potion` adaptation."""
+    root = Path(instance_dir).expanduser().resolve()
+    clean_q = " ".join(str(query or "").split()).strip()
+    clean_sid = str(session_id or "").strip()
+    if not clean_q:
+        raise ValueError("feedback query must not be empty")
+    if len(clean_q) > MAX_FEEDBACK_QUERY_CHARS:
+        raise ValueError(f"feedback query exceeds {MAX_FEEDBACK_QUERY_CHARS} characters")
+    if contains_secret(clean_q):
+        raise ValueError("ERR_SECRET_REJECTED: feedback query contains secret-like material")
+    if not clean_sid:
+        raise ValueError("feedback session_id must not be empty")
+
+    fgt_sessions, _tombs, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(root)
+    if pending_scrubs:
+        raise StoreError("cannot record session feedback while pending session erasure scrubs remain")
+    if clean_sid in fgt_sessions:
+        raise ValueError(f"session {clean_sid!r} is forgotten")
+    sess_hm = _merge_session_hmacs(clean_sid, hmacs_global, hmacs_by_session)
+    if _text_hits_erased_phrase(clean_q, hmac_key, sess_hm):
+        raise ValueError("feedback query matches an erased phrase tombstone")
+
+    live_sessions = _live_session_texts(root)
+    if clean_sid not in live_sessions:
+        raise ValueError(f"live session {clean_sid!r} not found in archive")
+
+    now = utc_now()
+    con = _connect_rw(root)
+    try:
+        existing = con.execute(
+            "SELECT id FROM session_feedback WHERE query_text = ? AND session_fk = ? LIMIT 1",
+            (clean_q, clean_sid),
+        ).fetchone()
+        if existing is not None:
+            total = int(con.execute("SELECT count(*) FROM session_feedback").fetchone()[0])
+            return {
+                "recorded": False,
+                "duplicate": True,
+                "id": int(existing[0]),
+                "session_id": clean_sid,
+                "total_pairs": total,
+            }
+        cur = con.execute(
+            "INSERT INTO session_feedback(query_text, session_fk, created_at) VALUES (?, ?, ?)",
+            (clean_q, clean_sid, now),
+        )
+        con.commit()
+        total = int(con.execute("SELECT count(*) FROM session_feedback").fetchone()[0])
+        return {
+            "recorded": True,
+            "duplicate": False,
+            "id": int(cur.lastrowid),
+            "session_id": clean_sid,
+            "total_pairs": total,
+        }
+    finally:
+        con.close()
+
+
+def _load_pairs_file(pairs_file: str | Path) -> list[tuple[str, str]]:
+    path = Path(pairs_file).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"pairs file not found: {path}")
+    pairs: list[tuple[str, str]] = []
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid JSON at {path}:{lineno}: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"expected JSON object at {path}:{lineno}")
+        q = " ".join(str(obj.get("query") or "").split()).strip()
+        sid = str(obj.get("session_id") or "").strip()
+        if q and sid:
+            pairs.append((q, sid))
+    return pairs
+
+
+def train_vault_potion_adapter(
+    instance_dir: str | Path,
+    *,
+    model_spec: str | None = None,
+    pairs: list[tuple[str, str]] | None = None,
+    pairs_file: str | Path | None = None,
+    l2: float = 0.05,
+    epochs: int = 25,
+    lr: float = 0.02,
+    temperature: float = 0.10,
+    seed: int = 2027,
+) -> dict[str, Any]:
+    """Train `<vault>/potion_adapter.npy` (`W = I + delta_W`) from live non-forgotten session pairs."""
+    try:
+        import numpy as np
+        from safetensors import safe_open
+    except ImportError as exc:
+        raise SemanticPluginError(
+            "per-user potion adaptation requires optional extras: pip install 'brill-brain[semantic]' "
+            "(numpy, safetensors, tokenizers)"
+        ) from exc
+
+    if l2 < 0.0 or epochs < 1 or lr <= 0.0 or temperature <= 0.0:
+        raise ValueError("l2 must be >= 0 and epochs, lr, temperature must be positive")
+
+    root = Path(instance_dir).expanduser().resolve()
+    out_path = reject_vault_symlinks(root, ADAPTER_FILENAME)
+
+    cfg = load_config(root)
+    eff_model = str(model_spec or cfg.semantic.embedder_model or "minishlab/potion-base-8M").strip()
+    model_dir = _resolve_local_model_dir(eff_model)
+
+    live_sessions = _live_session_texts(root)
+    if len(live_sessions) < 2:
+        raise ValueError(f"need at least 2 live archived sessions to adapt (found {len(live_sessions)})")
+
+    _fgt_sessions, _tombs, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(root)
+    if pending_scrubs:
+        raise StoreError("cannot train potion adapter while pending session erasure scrubs remain")
+
+    raw_pairs: list[tuple[str, str]] = []
+    con = _connect_ro(root)
+    if con is not None:
+        try:
+            has_tbl = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_feedback'"
+            ).fetchone()
+            if has_tbl is not None:
+                for row in con.execute("SELECT query_text, session_fk FROM session_feedback ORDER BY id ASC").fetchall():
+                    raw_pairs.append((str(row[0] or ""), str(row[1] or "")))
+        finally:
+            con.close()
+
+    if pairs_file is not None:
+        raw_pairs.extend(_load_pairs_file(pairs_file))
+    if pairs:
+        raw_pairs.extend(pairs)
+
+    seen_pairs: set[tuple[str, str]] = set()
+    clean_pairs: list[tuple[str, str]] = []
+    skipped_pairs = 0
+    for q_raw, sid_raw in raw_pairs:
+        q = " ".join(str(q_raw or "").split()).strip()
+        sid = str(sid_raw or "").strip()
+        if not q or len(q) > MAX_FEEDBACK_QUERY_CHARS or contains_secret(q) or sid not in live_sessions:
+            skipped_pairs += 1
+            continue
+        sess_hm = _merge_session_hmacs(sid, hmacs_global, hmacs_by_session)
+        if _text_hits_erased_phrase(q, hmac_key, sess_hm):
+            skipped_pairs += 1
+            continue
+        pair_key = (q, sid)
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        clean_pairs.append(pair_key)
+
+    if len(clean_pairs) < 2:
+        raise ValueError(
+            f"need at least 2 valid live feedback pairs to adapt (found {len(clean_pairs)}; record pairs with `brill-brain sessions feedback` or pass --pairs-file)"
+        )
+
+    tok = _load_hf_tokenizer(model_dir / "tokenizer.json")
+    with safe_open(str(model_dir / "model.safetensors"), framework="numpy") as fh:
+        emb = fh.get_tensor("embeddings").astype(np.float32)
+    dim = int(emb.shape[1])
+
+    def _norm(vec):
+        n = float(np.linalg.norm(vec))
+        return vec / n if n > 1e-12 else np.zeros(dim, dtype=np.float32)
+
+    all_sids = sorted(live_sessions.keys())
+    sid_to_idx = {sid: i for i, sid in enumerate(all_sids)}
+    doc_mat = np.zeros((len(all_sids), dim), dtype=np.float32)
+    doc_encs = tok.encode_batch([live_sessions[s] for s in all_sids], add_special_tokens=False)
+    for idx, enc in enumerate(doc_encs):
+        if enc.ids:
+            doc_mat[idx] = _norm(emb[enc.ids].mean(axis=0))
+
+    train_vecs: list[tuple[Any, int]] = []
+    q_encs = tok.encode_batch([q for q, _ in clean_pairs], add_special_tokens=False)
+    for enc, (_q, sid) in zip(q_encs, clean_pairs):
+        if enc.ids:
+            train_vecs.append((_norm(emb[enc.ids].mean(axis=0)), sid_to_idx[sid]))
+
+    if len(train_vecs) < 2:
+        raise ValueError("too few tokenisable feedback pairs to train adapter")
+
+    t0 = time.perf_counter()
+    rng = np.random.default_rng(int(seed))
+    W = np.eye(dim, dtype=np.float32)
+    identity = np.eye(dim, dtype=np.float32)
+    m = np.zeros_like(W)
+    v = np.zeros_like(W)
+    step = 0
+    order = np.arange(len(train_vecs))
+    batch_size = min(16, max(1, len(train_vecs)))
+
+    for _ in range(int(epochs)):
+        rng.shuffle(order)
+        for start in range(0, len(order), batch_size):
+            batch = order[start : start + batch_size]
+            grad = np.zeros_like(W)
+            for idx in batch:
+                qv, gold_idx = train_vecs[int(idx)]
+                qp = qv @ W
+                logits = (doc_mat @ qp) / float(temperature)
+                logits -= float(np.max(logits))
+                exps = np.exp(logits)
+                probs = exps / float(np.sum(exps))
+                probs[gold_idx] -= 1.0
+                grad += np.outer(qv, (doc_mat.T @ probs) / float(temperature))
+            grad = (grad / max(1, len(batch))) + float(l2) * (W - identity)
+            step += 1
+            m = 0.9 * m + 0.1 * grad
+            v = 0.999 * v + 0.001 * (grad * grad)
+            W -= float(lr) * (m / (1.0 - 0.9**step)) / (np.sqrt(v / (1.0 - 0.999**step)) + 1e-8)
+
+    if W.shape != (dim, dim) or not bool(np.isfinite(W).all()):
+        raise SemanticPluginError("trained adapter produced non-finite weights")
+    W = W.astype(np.float32)
+    train_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".potion-adapter-", suffix=".npy", dir=str(root))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with tmp_path.open("wb") as fh:
+            np.save(fh, W, allow_pickle=False)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    clear_semantic_cache(f"sessions:{root}")
+    return {
+        "adapted": True,
+        "adapter_path": str(out_path),
+        "adapter_bytes": out_path.stat().st_size,
+        "dim": dim,
+        "sessions_indexed": len(all_sids),
+        "pairs_used": len(train_vecs),
+        "pairs_skipped": skipped_pairs,
+        "l2": float(l2),
+        "epochs": int(epochs),
+        "train_ms": train_ms,
+        "delta_frobenius": round(float(np.linalg.norm(W - identity)), 4),
+    }

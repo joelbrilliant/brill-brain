@@ -122,9 +122,17 @@ CREATE TABLE IF NOT EXISTS maintenance_state (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS session_feedback (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    query_text TEXT NOT NULL,
+    session_fk TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_fk, seq);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_forgotten_messages_hash ON forgotten_messages(content_sha256) WHERE content_sha256 != '';
+CREATE INDEX IF NOT EXISTS idx_session_feedback_session ON session_feedback(session_fk);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     session_fk UNINDEXED,
@@ -2121,12 +2129,40 @@ def reconcile_turn_tombstones(
     # Step 1: Direct primary_spec / alias / from_h8 / orig_legacy_h8 match WITH exact content hash (or exact h12).
     same_ts_family_satisfied: set[str] = set()
     primary_ts_suppressed: set[str] = set()
+    orig_exact_satisfied: set[str] = set()
+
+    # Exact-twin slot swap guard (`[X@t1, X@t1] -> forget #1 -> [X.@t1, X@t1]`):
+    # When `#2` was a surviving exact same-timestamp twin (`~2` in `sib_h8s`) and `#1` is later edited to `X.@t1`
+    # alongside the unchanged `#2` (`X@t1`), the lone unchanged `X@t1` inherits `#1`'s unsuffixed key. Protect that
+    # unchanged survivor while letting the edited `X.@t1` satisfy the tombstone in Step 3.
+    twin_slot_protected: dict[str, int] = {}
+    for t in body_tombs:
+        if not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1] and _has_exact_same_ts_twin(t)):
+            continue
+        exact_at_t1: list[int] = []
+        edited_at_t1: list[int] = []
+        for i_chk, (mk_c, role_c, cont_c) in enumerate(messages):
+            if not _at_primary_ts(t, role_c, norm_ts[i_chk]):
+                continue
+            if not _same_ts_key_family(t, mk_c, allow_same_key=True):
+                continue
+            if _turn_content_h12(role_c, cont_c) == t.primary_spec[1]:
+                exact_at_t1.append(i_chk)
+            elif (
+                not _is_protected_sibling(mk_c, role_c, norm_ts[i_chk], t, exact_content_phase=False)
+                and _text_matches_trim_hashes(cont_c, hmac_key, t.trim_hashes)
+            ):
+                edited_at_t1.append(i_chk)
+        if len(exact_at_t1) == 1 and len(edited_at_t1) >= 1:
+            twin_slot_protected[t.tomb_key] = exact_at_t1[0]
 
     for idx, (mk, role, content) in enumerate(messages):
         mk_h16 = _msg_key_h16(mk)
         mk_h8 = _msg_key_h8(mk)
         ts_i = norm_ts[idx]
         for t in body_tombs:
+            if twin_slot_protected.get(t.tomb_key) == idx:
+                continue
             if _is_protected_sibling(mk, role, ts_i, t, exact_content_phase=True):
                 continue
             primary_hit = bool(
@@ -2158,6 +2194,8 @@ def reconcile_turn_tombstones(
                 continue
             suppressed_indices.add(idx)
             satisfied_tkeys.add(t.tomb_key)
+            if t.primary_spec is None or not t.primary_spec[1] or _turn_content_h12(role, content) == t.primary_spec[1]:
+                orig_exact_satisfied.add(t.tomb_key)
             if _at_primary_ts(t, role, ts_i):
                 primary_ts_suppressed.add(t.tomb_key)
             if _same_ts_key_family(t, mk):
@@ -2179,11 +2217,15 @@ def reconcile_turn_tombstones(
             for idx, (mk, role, content) in enumerate(messages):
                 if idx in suppressed_indices:
                     continue
+                if twin_slot_protected.get(t.tomb_key) == idx:
+                    continue
                 if _is_protected_sibling(mk, role, norm_ts[idx], t, exact_content_phase=True):
                     continue
                 if _text_matches_turn_hashes(content, hmac_key, t_hashes):
                     suppressed_indices.add(idx)
                     satisfied_tkeys.add(t.tomb_key)
+                    if t.primary_spec is None or not t.primary_spec[1] or _turn_content_h12(role, content) == t.primary_spec[1]:
+                        orig_exact_satisfied.add(t.tomb_key)
                     if _at_primary_ts(t, role, norm_ts[idx]):
                         primary_ts_suppressed.add(t.tomb_key)
                     if _same_ts_key_family(t, mk):
@@ -2204,6 +2246,8 @@ def reconcile_turn_tombstones(
             for idx, (mk, role, content) in enumerate(messages):
                 if idx in suppressed_indices:
                     continue
+                if twin_slot_protected.get(t.tomb_key) == idx:
+                    continue
                 if _is_protected_sibling(mk, role, norm_ts[idx], t, exact_content_phase=True):
                     continue
                 if not content or truth.is_trivial_scalar_value(content):
@@ -2211,6 +2255,7 @@ def reconcile_turn_tombstones(
                 if any(_turn_content_h12(r_try, content) == h12_want for r_try in (role, "user", "assistant")):
                     suppressed_indices.add(idx)
                     satisfied_tkeys.add(t.tomb_key)
+                    orig_exact_satisfied.add(t.tomb_key)
                     if _at_primary_ts(t, role, norm_ts[idx]):
                         primary_ts_suppressed.add(t.tomb_key)
                     if _same_ts_key_family(t, mk):
@@ -2269,6 +2314,8 @@ def reconcile_turn_tombstones(
         mk_h8 = _msg_key_h8(mk)
         ts_i = norm_ts[idx]
         for t in body_tombs:
+            if twin_slot_protected.get(t.tomb_key) == idx:
+                continue
             is_prot_sib = _is_protected_sibling(mk, role, ts_i, t, exact_content_phase=False)
             slot_k = _primary_ts_slot_key(t)
             only_slot_guard = bool(slot_k and t.sib_h8s == frozenset({_msg_key_h8(slot_k)}))
@@ -2287,27 +2334,38 @@ def reconcile_turn_tombstones(
                 )
             )
             # Unified idempotent timestamp-family trailing-punctuation rule:
-            # - Skips entirely when `has_real_sib` is True (pre-existing punctuated/exact sibling in `sib_h8s`),
-            #   so `[X@t1, X.@t1] -> [X@t1, X.@t2]` and `[X.@t1, X@t2]` preserve the sibling regardless of timestamp.
-            # - Uses original `@h12` (not mutated `t.hashes`, which later learns `HMAC(X.)`!) to distinguish an
-            #   original exact twin (`test_v1_pass7`) from repeated edited replays (`[X@t1, X.@t2] -> [X@t1, X.@t3]`)!
+            # - Preserves pre-existing siblings (`is_prot_sib`) and moved siblings when `has_real_sib` is True,
+            #   while still suppressing an edited forgotten turn sitting right at `primary_ts` (`[X!@t1, X.@t1]`
+            #   and `[X.@t1, X@t1]`) when `t` is not yet satisfied.
+            # - Uses `orig_exact_satisfied` (exact original `@h12`, NOT mutated edited alias `X.`) so repeated
+            #   shifted replays (`[X@t1, X.@t2] -> [X.@t2, X@t3]`) keep suppressing original `X` while still
+            #   preserving an untouched exact twin when original `X@t1` was already matched!
             is_orig_exact_twin = bool(
                 t.primary_spec is not None
                 and t.primary_spec[1]
                 and _turn_content_h12(role, content) == t.primary_spec[1]
             )
-            can_trim_on_slot = (not has_real_sib) and (
-                (not is_prot_sib)
-                or (
-                    only_slot_guard
-                    and reassigned_primary_slot
-                    and t.tomb_key not in primary_ts_suppressed
+            can_trim_on_slot = (
+                (not has_real_sib)
+                and (
+                    (not is_prot_sib)
+                    or (
+                        only_slot_guard
+                        and reassigned_primary_slot
+                        and t.tomb_key not in primary_ts_suppressed
+                    )
                 )
+            ) or (
+                has_real_sib
+                and (not is_prot_sib)
+                and (t.tomb_key not in satisfied_tkeys)
+                and _at_primary_ts(t, role, ts_i)
+                and (not is_orig_exact_twin)
             )
             ts_family_trim_match = bool(
                 can_trim_on_slot
                 and t.trim_hashes
-                and (t.tomb_key not in satisfied_tkeys or not is_orig_exact_twin)
+                and (t.tomb_key not in orig_exact_satisfied or not is_orig_exact_twin)
                 and (
                     _same_ts_key_family(t, mk, allow_same_key=True)
                     or reassigned_primary_slot
@@ -5017,6 +5075,7 @@ def forget_session(instance_dir: str | Path, session_id: str, *, timeout: float 
             if mr_f["content"]:
                 scrubbed_texts.append(str(mr_f["content"]))
         con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
+        con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (sid,))
         cur_m = con.execute("DELETE FROM messages WHERE session_fk = ?", (sid,))
         turns_removed = max(0, int(cur_m.rowcount or 0))
         cur_s = con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
@@ -5377,6 +5436,23 @@ def scan_sessions_decoded_for_canaries(
                     if ft_id not in seen_ids:
                         seen_ids.add(ft_id)
                         matched_ids.append(ft_id)
+        except sqlite3.OperationalError:
+            pass
+        try:
+            for fb_r in con.execute("SELECT id, session_fk, query_text FROM session_feedback").fetchall():
+                fb_q = str(fb_r["query_text"] or "")
+                if not fb_q:
+                    continue
+                if (
+                    (matchers and any(rx.search(fb_q) for rx in matchers))
+                    or (canary_tok_seqs and _text_matches_canary_tokens(fb_q, canary_tok_seqs))
+                    or (has_hmacs and _text_hits_erased_phrase(fb_q, hmac_key, canary_hmacs or {}))
+                ):
+                    hits += 1
+                    fb_id = f"{fb_r['session_fk']}#feedback:{fb_r['id']}"
+                    if fb_id not in seen_ids:
+                        seen_ids.add(fb_id)
+                        matched_ids.append(fb_id)
         except sqlite3.OperationalError:
             pass
     finally:
@@ -6063,8 +6139,32 @@ def scrub_sessions_for_forget(
                 if l_seqs and l_sid not in present_sids:
                     legacy_positional_unverified = True
 
+        # Purge any session_feedback pairs referencing scrubbed sessions OR mentioning erased canaries/HMACs
+        # so erased phrasing never survives in SQLite or leaks into future per-user potion adapter training.
+        feedback_scrubbed = False
+        if mode == "all":
+            cur_fb = con.execute("DELETE FROM session_feedback")
+            if int(cur_fb.rowcount or 0) > 0:
+                feedback_scrubbed = True
+        else:
+            for fb_row in con.execute("SELECT id, session_fk, query_text FROM session_feedback").fetchall():
+                fb_id = int(fb_row["id"])
+                fb_sid = str(fb_row["session_fk"] or "")
+                fb_q = str(fb_row["query_text"] or "")
+                hit_fb = fb_sid in touched_sessions
+                if not hit_fb and fb_q:
+                    if (
+                        (matchers and any(rx.search(fb_q) for rx in matchers))
+                        or (canary_tok_seqs and _text_matches_canary_tokens(fb_q, canary_tok_seqs))
+                        or (has_target_hmacs and _text_hits_erased_phrase(fb_q, eff_hmac_key, target_hmacs or {}))
+                    ):
+                        hit_fb = True
+                if hit_fb:
+                    con.execute("DELETE FROM session_feedback WHERE id = ?", (fb_id,))
+                    feedback_scrubbed = True
+
         remaining_messages = int(con.execute("SELECT count(*) FROM messages").fetchone()[0])
-        if touched_sessions:
+        if touched_sessions or feedback_scrubbed:
             phys_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
         else:
             con.commit()
@@ -6073,7 +6173,7 @@ def scrub_sessions_for_forget(
     finally:
         con.close()
 
-    if touched_sessions:
+    if touched_sessions or feedback_scrubbed:
         _invalidate_session_semantic_cache(instance_dir)
     return {
         "sessions_scrubbed": len(touched_sessions),

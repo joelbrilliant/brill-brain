@@ -74,7 +74,28 @@ Zero regressions on general English retrieval (`l2` shrinkage toward `I` keeps u
 
 ---
 
-## Try It Yourself
+## Use It Directly in `brill-brain v1.1.0`
+
+`brill-brain v1.1.0` includes native per-vault adapter training and automatic erasure wipe:
+
+```sh
+# 1. Record live (query, session_id) feedback pairs (secrets and forgotten sessions are rejected)
+brill-brain sessions feedback "payment broker pipeline" import:s_kestrel --instance ~/Brains/personal
+brill-brain sessions feedback "rental property rainwater" import:s_bramble --instance ~/Brains/personal
+
+# 2. Train the 256 KiB vault-local query adapter (~60 ms on CPU, zero PyTorch)
+brill-brain sessions adapt --instance ~/Brains/personal --l2 0.05
+
+# Or supply pairs directly from a JSONL file ({"query": "...", "session_id": "..."} per line):
+brill-brain sessions adapt --instance ~/Brains/personal --pairs-file pairs.jsonl --l2 0.05
+
+# 3. Reset back to frozen base potion-base-8M at any time:
+brill-brain sessions adapt --reset --instance ~/Brains/personal
+```
+
+`PotionEmbedder` automatically loads `<vault>/potion_adapter.npy` strictly for that vault (never shared across `personal` and `work` vaults), and `brill-brain forget` automatically purges matching `session_feedback` rows and unlinks `potion_adapter.npy` before `VACUUM` and zero-byte verification.
+
+## Try the Self-Contained Demo Script
 
 Run the self-contained demo script included in this repository (requires `pip install ".[semantic]"` and a local copy of `minishlab/potion-base-8M`):
 

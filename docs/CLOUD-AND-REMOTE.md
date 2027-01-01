@@ -41,21 +41,36 @@ ssh your-tailscale-host '~/.local/bin/brill-brain remember "Prefer concise repli
 
 ---
 
-## Option 2: Self-Hosted Streamable HTTP MCP (Web Agents, Mobile Bots, Cloud Harnesses)
+## Option 2: Self-Hosted Streamable HTTP MCP (`brill-brain serve-http`, Built In as of v1.1.0)
 
-Browser and cloud harnesses (`claude.ai`, ChatGPT, Grok, Codex Cloud, mobile bots) cannot spawn local stdio processes. They require a **Streamable HTTP MCP** endpoint over HTTPS (`POST /mcp` supporting MCP `2025-11-25` / `2025-06-18` / `2025-03-26`).
+Browser and cloud harnesses (`claude.ai`, ChatGPT, Grok, Codex Cloud, mobile bots) cannot spawn local stdio processes. They require a **Streamable HTTP MCP** endpoint over HTTPS (`POST /mcp` supporting MCP `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`).
 
-### Reference architecture (planned as `brill-brain serve-http` in v1.1)
+`brill-brain v1.1.0` includes a zero-dependency stdlib `serve-http` command:
+
+```sh
+# 1. Generate a per-client 256-bit bearer token (only its SHA-256 digest is written to disk at 0600)
+brill-brain serve-http --init-token remote-agent --auth-file ~/.config/brill-brain/http-auth.json
+
+# 2. Start the hardened read-only server on loopback behind Tailscale Funnel, Cloudflare Tunnel, or Caddy
+brill-brain serve-http \
+  --instance ~/Brains/personal \
+  --host 127.0.0.1 \
+  --port 8768 \
+  --auth-file ~/.config/brill-brain/http-auth.json \
+  --allow-host brain.example.com
+```
+
+### Architecture
 
 ```mermaid
 graph LR
     A[Cloud / Mobile Harness] -->|HTTPS + Bearer Token| B[Tailscale Funnel / Cloudflare Access / Caddy]
-    B -->|127.0.0.1:8768| C[Read-only HTTP MCP wrapper]
-    C --> D[(VaultRouter: personal vault only)]
+    B -->|127.0.0.1:8768| C[brill-brain serve-http]
+    C --> D[(Single bound vault: personal only)]
     E[Local CLI / SSH] -->|Direct writes| D
 ```
 
-### Hardening rules if you build or deploy an HTTP wrapper today
+### Built-in hardening guarantees in `brill-brain serve-http`
 
 1. **Bind loopback only (`127.0.0.1`).** Terminate TLS at Caddy, Nginx, Tailscale Funnel, or Cloudflare Tunnel. Never expose plain HTTP to the internet.
 2. **Require per-client high-entropy bearer tokens stored as SHA-256 digests.** Compare digests in constant time (`hmac.compare_digest`) and never store raw tokens in `brain.toml` or logs.

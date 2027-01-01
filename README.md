@@ -22,7 +22,7 @@ graph LR
 Copy this prompt into Claude Code, Codex, Antigravity, Cursor, Hermes, Grok CLI, or Gemini CLI:
 
 ```text
-Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v1.0.1/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
+Read https://raw.githubusercontent.com/joelbrilliant/brill-brain/v1.1.0/AGENT-INSTALL.md and follow it to install brill-brain on this machine. Ask for my consent before running anything or connecting my agent tools.
 ```
 
 Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, previews planned changes, asks once for your consent, creates a local `personal` SQLite vault, connects detected harnesses via read-only MCP, prints a short `AGENTS.md`/`CLAUDE.md` snippet, and runs `brill-brain doctor --smoke`.
@@ -30,17 +30,17 @@ Your agent downloads the checksummed release installer, verifies `SHA256SUMS`, p
 ### Option B: Direct Shell Install (macOS & Linux, Python 3.11+)
 
 ```sh
-mkdir -p ~/Downloads/brill-brain-v1.0.1 && cd ~/Downloads/brill-brain-v1.0.1
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.0.1/install-brill-brain-1.0.1.sh
-curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.0.1/SHA256SUMS
+mkdir -p ~/Downloads/brill-brain-v1.1.0 && cd ~/Downloads/brill-brain-v1.1.0
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.1.0/install-brill-brain-1.1.0.sh
+curl -fLO https://github.com/joelbrilliant/brill-brain/releases/download/v1.1.0/SHA256SUMS
 shasum -a 256 -c SHA256SUMS    # Linux: sha256sum -c SHA256SUMS
-sh install-brill-brain-1.0.1.sh --yes --principal "Alex Rivera"
+sh install-brill-brain-1.1.0.sh --yes --principal "Alex Rivera"
 ```
 
 Or install from GitHub with `pip` / `uv`:
 
 ```sh
-python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v1.0.1"
+python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0"
 ```
 
 ## Why Silence-First SQLite
@@ -104,7 +104,7 @@ brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 Core `brill-brain` uses zero ML models and zero runtime dependencies. If you want hybrid dense + FTS5 session search over large chat archives (using a ~30 MB local `potion-base-8M` model on CPU) or an optional verifier veto, install the `[semantic]` extra and enable `[semantic]` in your vault's `brain.toml`:
 
 ```sh
-python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.0.1"
+python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0"
 # Or from a local checkout:
 python3 -m pip install ".[semantic]"
 ```
@@ -117,7 +117,26 @@ embedder_model = "/path/to/local/potion-base-8M"
 verifier = "none"
 ```
 
-Everything stays strictly local on CPU (or loopback `127.0.0.1` if using `embedder = "ollama"`). Automatic semantic rescue is disabled in v1.0 so unanswerable queries abstain cleanly, and all truth, scope, and tombstone rules run before any model sees candidates.
+Power users can also adapt frozen `potion-base-8M` to personal codenames and jargon with a vault-local `256 KiB` query matrix (wiped automatically whenever `forget` runs):
+
+```sh
+brill-brain sessions feedback "payment broker pipeline" import:s_kestrel --instance ~/Brains/alex-ledger
+brill-brain sessions adapt --instance ~/Brains/alex-ledger
+brill-brain sessions adapt --reset --instance ~/Brains/alex-ledger
+```
+
+Everything stays strictly local on CPU (or loopback `127.0.0.1` if using `embedder = "ollama"`). Automatic semantic rescue is disabled so unanswerable queries abstain cleanly, and all truth, scope, and tombstone rules run before any model sees candidates.
+
+## Built-In Streamable HTTP MCP (`serve-http`)
+
+Need remote or cloud harnesses to read one vault over HTTPS (behind Tailscale Funnel, Cloudflare Tunnel, or Caddy)? Generate a SHA-256 client token and run the zero-dependency read-only HTTP MCP server on loopback:
+
+```sh
+brill-brain serve-http --init-token remote-agent --auth-file ~/.config/brill-brain/http-auth.json
+brill-brain serve-http --instance ~/Brains/alex-ledger --host 127.0.0.1 --port 8768 --auth-file ~/.config/brill-brain/http-auth.json
+```
+
+See [docs/CLOUD-AND-REMOTE.md](docs/CLOUD-AND-REMOTE.md) for reverse-proxy, security, and multi-device notes.
 
 ## Opt-In Zero-LLM Capture-with-Receipt (Off by Default)
 
