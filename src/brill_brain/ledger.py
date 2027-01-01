@@ -20,12 +20,14 @@ from urllib.parse import quote
 from brill_brain.config import FACT_KEY_RE, BrainConfig, load_config, sanitize_name
 from brill_brain.store import (
     add_pending_session_scrub_in_tx,
+    canonical_legacy_session_id,
     clear_unlinked_forget_hint,
     complete_pending_physical_scrub,
     compute_canary_hmacs_in_tx,
     connect_ro,
     connect_rw,
     db_path,
+    expand_legacy_session_ids,
     get_or_create_vault_hmac_key,
     get_unlinked_forget_hint,
     has_pending_physical_scrub,
@@ -306,6 +308,10 @@ def _collect_source_links_and_canaries(
         if txt:
             canaries.append(txt)
         if loc and (str(r["kind"]) == "session" or _PROMOTED_SESSION_LINK_RE.match(loc)):
+            sid_base_raw = loc.split("#", 1)[0].strip()
+            canon_sid_base = canonical_legacy_session_id(con, sid_base_raw)
+            if canon_sid_base != sid_base_raw:
+                loc = f"{canon_sid_base}#{loc.split('#', 1)[1]}" if "#" in loc else canon_sid_base
             links.append(loc)
             per_src_vals = list((values_by_source_id or {}).get(src_id, ()))
             if txt:
@@ -4339,22 +4345,33 @@ def forget(
             if con.execute("SELECT 1 FROM records WHERE id = ?", (target,)).fetchone() is not None:
                 con.rollback()
                 raise LedgerError(f"ambiguous target {target!r}: matches a legacy record id with ':'")
+            all_sids = expand_legacy_session_ids(con, sid)
             already_redacted = con.execute(
                 "SELECT 1 FROM redactions WHERE target_type = 'session' AND target_id = ?",
                 (sid,),
             ).fetchone()
-            if not already_redacted and not session_exists(instance_dir, sid):
+            if not already_redacted and not any(session_exists(instance_dir, s_chk) for s_chk in all_sids):
                 con.rollback()
                 raise LedgerError(f"session not found: {sid!r}")
-            con.execute(
-                "INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space) VALUES ('session', ?, ?, ?, ?, ?)",
-                (sid, reason_code, agent, now, sess_space),
-            )
-            # Cascade-redact any ledger facts, records, overrides, or history rows promoted from this session!
+            for s_id in all_sids:
+                con.execute(
+                    """
+                    INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
+                    SELECT 'session', ?, ?, ?, ?, ?
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM redactions WHERE target_type = 'session' AND target_id = ?
+                    )
+                    """,
+                    (s_id, reason_code, agent, now, sess_space, s_id),
+                )
+            # Cascade-redact any ledger facts, records, overrides, or history rows promoted from this session (or its v0.3.6 alias)!
             sess_src_rows = [
                 sr
                 for sr in con.execute("SELECT id, location, content FROM sources WHERE redacted_at IS NULL AND location != ''").fetchall()
-                if str(sr["location"]).strip() == sid or str(sr["location"]).strip().startswith(f"{sid}#")
+                if any(
+                    str(sr["location"]).strip() == s_id or str(sr["location"]).strip().startswith(f"{s_id}#")
+                    for s_id in all_sids
+                )
             ]
             sess_src_ids = {str(sr["id"]) for sr in sess_src_rows}
             ledger_scrub_gen: str | None = None
@@ -4674,10 +4691,22 @@ def forget(
             if fres.get("scrubbed_texts"):
                 sess_canaries = list(dict.fromkeys([*sess_canaries, *(fres.get("scrubbed_texts") or ())]))
             phys_ok = bool(fres.get("physical_scrub_complete", False))
+            extra_s_scrubbed = int(fres.get("sessions_scrubbed", 1 if phys_ok else 0))
+            extra_t_scrubbed = int(fres.get("turns_scrubbed", 0))
+            scrubbed_sids_f = [sid] if phys_ok else []
+            for alias_sid in all_sids[1:]:
+                ares = forget_session(instance_dir, alias_sid)
+                if ares.get("scrubbed_texts"):
+                    sess_canaries = list(dict.fromkeys([*sess_canaries, *(ares.get("scrubbed_texts") or ())]))
+                phys_ok = bool(phys_ok and ares.get("physical_scrub_complete", False))
+                extra_s_scrubbed += int(ares.get("sessions_scrubbed", 0))
+                extra_t_scrubbed += int(ares.get("turns_scrubbed", 0))
+                if int(ares.get("sessions_scrubbed", 0)) > 0 and alias_sid not in scrubbed_sids_f:
+                    scrubbed_sids_f.append(alias_sid)
             sess_override = {
-                "sessions_scrubbed": int(fres.get("sessions_scrubbed", 1 if phys_ok else 0)),
-                "turns_scrubbed": int(fres.get("turns_scrubbed", 0)),
-                "scrubbed_session_ids": [sid] if phys_ok else [],
+                "sessions_scrubbed": extra_s_scrubbed,
+                "turns_scrubbed": extra_t_scrubbed,
+                "scrubbed_session_ids": scrubbed_sids_f,
                 "scrubbed_turn_ids": [],
                 "physical_scrub_complete": phys_ok,
                 "target_session_id": sid,

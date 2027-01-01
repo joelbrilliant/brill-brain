@@ -256,6 +256,89 @@ def get_or_create_vault_hmac_key(con: sqlite3.Connection) -> bytes:
     return key_bytes
 
 
+def record_legacy_session_alias_in_tx(
+    con: sqlite3.Connection,
+    canonical_sid: str,
+    legacy_sid: str,
+    *,
+    now: str | None = None,
+) -> None:
+    """Record a migration link between a v0.3.6 filename-stem session ID and its canonical v1.0 ID."""
+    if not canonical_sid or not legacy_sid or canonical_sid == legacy_sid:
+        return
+    ensure_maintenance_table(con)
+    row = con.execute("SELECT value FROM maintenance_state WHERE key = 'legacy_session_aliases'").fetchone()
+    mapping: dict[str, list[str]] = {}
+    if row and row[0]:
+        try:
+            raw = json.loads(str(row[0]))
+            if isinstance(raw, dict):
+                mapping = {
+                    str(k): [str(v) for v in vs if isinstance(v, str) and v]
+                    for k, vs in raw.items()
+                    if isinstance(vs, list)
+                }
+        except (ValueError, TypeError):
+            mapping = {}
+    cur = mapping.setdefault(canonical_sid, [])
+    if legacy_sid not in cur:
+        cur.append(legacy_sid)
+        con.execute(
+            "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('legacy_session_aliases', ?, ?)",
+            (json.dumps(mapping, sort_keys=True), now or utc_now()),
+        )
+
+
+def expand_legacy_session_ids(con: sqlite3.Connection, sid: str) -> list[str]:
+    """Return `[sid, ...aliases]` for any migrated v0.3.6 <-> v1.0 session ID group."""
+    if not sid:
+        return []
+    out = [sid]
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'legacy_session_aliases'").fetchone()
+    except sqlite3.OperationalError:
+        return out
+    if not row or not row[0]:
+        return out
+    try:
+        raw = json.loads(str(row[0]))
+    except (ValueError, TypeError):
+        return out
+    if not isinstance(raw, dict):
+        return out
+    for canon, legacies in raw.items():
+        if not isinstance(legacies, list):
+            continue
+        group = [str(canon), *(str(x) for x in legacies if isinstance(x, str) and x)]
+        if sid in group:
+            for item in group:
+                if item and item not in out:
+                    out.append(item)
+    return out
+
+
+def canonical_legacy_session_id(con: sqlite3.Connection, sid: str) -> str:
+    """Return the canonical v1.0 session ID if `sid` is a recorded legacy alias, else `sid` unchanged."""
+    if not sid:
+        return sid
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'legacy_session_aliases'").fetchone()
+    except sqlite3.OperationalError:
+        return sid
+    if not row or not row[0]:
+        return sid
+    try:
+        raw = json.loads(str(row[0]))
+    except (ValueError, TypeError):
+        return sid
+    if not isinstance(raw, dict):
+        return sid
+    for canon, legacies in raw.items():
+        if isinstance(legacies, list) and sid in legacies:
+            return str(canon)
+    return sid
+
+
 def read_vault_hmac_key(con: sqlite3.Connection) -> bytes | None:
     """Read-only lookup of the per-vault HMAC key, or None if not initialized yet."""
     try:
