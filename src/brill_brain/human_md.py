@@ -79,6 +79,7 @@ from brill_brain.truth import (
     parse_iso_utc,
     row_to_truth_record,
     sanitize_reason_code,
+    slot_bag_tombstone_hash,
     slot_tombstone_hash,
     validate_record_id,
     validate_standing_triggers,
@@ -2755,6 +2756,7 @@ def commit_edit_apply(
     forgotten_ids: list[str] = []
     forget_links: list[str] = []
     forget_canaries: list[str] = []
+    forget_canaries_by_hint: dict[str, list[str]] = {}
     forget_any_trivial = False
     forget_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
     had_forgets = False
@@ -3364,11 +3366,13 @@ def commit_edit_apply(
                 ).fetchall()
                 extra_f_hashes: set[str] = set()
                 phrase_vals_f: list[str] = [live_val] if live_val and live_val != REDACTED_MARKER else []
+                item_f_cans: list[str] = [live_val, live_quote]
                 forget_canaries.extend([live_val, live_quote])
                 for hr in hist_rows_f:
                     for vs in (str(hr["old_value"] or ""), str(hr["new_value"] or "")):
                         if vs:
                             forget_canaries.append(vs)
+                            item_f_cans.append(vs)
                         if vs and vs != REDACTED_MARKER and not is_trivial_scalar_value(vs):
                             phrase_vals_f.append(vs)
                             h = make_tombstone_content_hash_in_tx(con, vs)
@@ -3379,8 +3383,10 @@ def commit_edit_apply(
                     qs = str(ovr["quote"] or "")
                     if vs:
                         forget_canaries.append(vs)
+                        item_f_cans.append(vs)
                     if qs:
                         forget_canaries.append(qs)
+                        item_f_cans.append(qs)
                     if vs and vs != REDACTED_MARKER and not is_trivial_scalar_value(vs):
                         phrase_vals_f.append(vs)
                         h = make_tombstone_content_hash_in_tx(con, vs)
@@ -3396,6 +3402,16 @@ def commit_edit_apply(
                     """,
                     (sp, fkey, chash, fact_subj_hash, forget_reason_code, clean_actor, now),
                 )
+                bag_f_md = slot_bag_tombstone_hash(fkey)
+                if bag_f_md:
+                    con.execute(
+                        """
+                        INSERT INTO content_tombstones (
+                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
+                        ) VALUES (?, 'fact', ?, '', ?, ?, ?, ?)
+                        """,
+                        (sp, f"__slotbag__:{fkey}", bag_f_md, forget_reason_code, clean_actor, now),
+                    )
                 for eh in sorted(extra_f_hashes):
                     con.execute(
                         """
@@ -3431,6 +3447,9 @@ def commit_edit_apply(
                 f_links, f_src_canaries = _collect_source_links_and_canaries(con, all_sources)
                 forget_links.extend(f_links)
                 forget_canaries.extend(f_src_canaries)
+                item_f_cans.extend(f_src_canaries)
+                if item_f_cans:
+                    forget_canaries_by_hint[f"{sp}:id:{fkey}"] = item_f_cans
 
                 con.execute(
                     """
@@ -3500,6 +3519,7 @@ def commit_edit_apply(
                     live["subject"] if is_single_valued_slot(live["subject"]) else None
                 )
                 subj_hash = slot_tombstone_hash(str(live["project_id"]), eff_slot_r)
+                item_r_cans: list[str] = [raw_body_r, raw_title_r]
                 forget_canaries.extend([raw_body_r, raw_title_r])
                 phrase_vals_r: list[str] = [v for v in (raw_body_r, raw_title_r) if v and v != REDACTED_MARKER]
 
@@ -3511,6 +3531,16 @@ def commit_edit_apply(
                     """,
                     (sp, rid, chash, subj_hash, forget_reason_code, clean_actor, now),
                 )
+                bag_r_md = slot_bag_tombstone_hash(eff_slot_r)
+                if bag_r_md:
+                    con.execute(
+                        """
+                        INSERT INTO content_tombstones (
+                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
+                        ) VALUES (?, 'record', ?, '', ?, ?, ?, ?)
+                        """,
+                        (sp, f"__slotbag__:{rid}", bag_r_md, forget_reason_code, clean_actor, now),
+                    )
                 con.execute(
                     """
                     INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
@@ -3529,8 +3559,10 @@ def commit_edit_apply(
                     ot = str(hr["old_title"] or "")
                     if ob:
                         forget_canaries.append(ob)
+                        item_r_cans.append(ob)
                     if ot:
                         forget_canaries.append(ot)
+                        item_r_cans.append(ot)
                     if ob and ob != REDACTED_MARKER:
                         phrase_vals_r.append(ob)
                         h = make_tombstone_content_hash_in_tx(con, ob)
@@ -3562,6 +3594,9 @@ def commit_edit_apply(
                 r_links, r_src_canaries = _collect_source_links_and_canaries(con, all_sources)
                 forget_links.extend(r_links)
                 forget_canaries.extend(r_src_canaries)
+                item_r_cans.extend(r_src_canaries)
+                if item_r_cans:
+                    forget_canaries_by_hint[f"{sp}:id:{rid}"] = item_r_cans
 
                 con.execute(
                     """
@@ -3634,27 +3669,20 @@ def commit_edit_apply(
                         include_plain_single_words=True,
                         session_fk="",
                     )
-                elif purge_mode == "linked" and forget_links and forget_canaries:
-                    seen_md_sids: set[str] = set()
-                    for ref_md in forget_links:
-                        sid_md = str(ref_md or "").strip().split("#", 1)[0].strip()
-                        if sid_md and ":" in sid_md and sid_md not in seen_md_sids:
-                            seen_md_sids.add(sid_md)
-                            record_erased_phrase_tombstones_in_tx(
-                                con,
-                                space=forget_space,
-                                values=_filter_erasure_canaries(forget_canaries),
-                                now=now,
-                                include_plain_single_words=True,
-                                session_fk=sid_md,
-                            )
                 if has_sessions_archive and (forget_links or purge_mode != "linked"):
+                    md_pending_hints: dict[str, list[list[object]]] = {}
+                    if purge_mode == "linked" and forget_canaries_by_hint:
+                        for hk_m, hvals_m in forget_canaries_by_hint.items():
+                            fh_m = _filter_erasure_canaries(hvals_m)
+                            if hk_m and fh_m:
+                                md_pending_hints[hk_m] = compute_canary_hmacs_in_tx(con, fh_m)
                     pending_sess_gen = add_pending_session_scrub_in_tx(
                         con,
-                        linked_refs=forget_links,
+                        linked_refs=[str(r).split("|hmac:", 1)[0] for r in forget_links],
                         purge_mode=purge_mode,
                         needs_substring_scan=(purge_mode == "matching" and bool(_filter_erasure_canaries(forget_canaries))),
                         canary_hmacs=compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(forget_canaries)),
+                        hint_entries=md_pending_hints or None,
                     )
             con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
             con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
@@ -3675,10 +3703,6 @@ def commit_edit_apply(
 
     erasure_proof: dict[str, Any] | None = None
     if had_forgets:
-        md_hint_keys = [
-            f"{item['space']}:{item['key'] if item['entity'] == 'fact' else item['id']}"
-            for item in plan.forgets
-        ] if purge_mode == "linked" else ()
         erasure_proof = _finalize_forget_everywhere(
             root,
             linked_refs=forget_links,
@@ -3691,7 +3715,7 @@ def commit_edit_apply(
             purge_sessions=purge_mode,
             current_pending_gen=pending_sess_gen,
             has_unverifiable_trivial=forget_any_trivial,
-            hint_keys=md_hint_keys,
+            hint_canaries_by_key=forget_canaries_by_hint if purge_mode == "linked" else None,
         )
         overview_path = root / "OVERVIEW.md"
     else:

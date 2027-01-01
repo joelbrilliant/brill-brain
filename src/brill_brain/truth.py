@@ -256,6 +256,24 @@ def fact_slot_tombstone_hash(fact_key: str | None) -> str | None:
     return normalize_content_hash(f"fact:{clean_key}")
 
 
+def normalize_slot_bag_token(token: str) -> str:
+    t = str(token or "").strip().lower()
+    if len(t) > 3 and t.endswith("s") and not t.endswith("ss"):
+        return t[:-1]
+    return t
+
+
+def slot_bag_tombstone_hash(slot: str | None) -> str | None:
+    """Return a content-free order-independent token-set hash for a dotted slot (e.g. sales.sponsorship.account_manager)."""
+    clean = normalize_slug(slot)
+    if not clean or not is_single_valued_slot(clean):
+        return None
+    parts = sorted({normalize_slot_bag_token(p) for p in re.split(r"[._-]+", clean) if len(p) >= 2})
+    if len(parts) < 2:
+        return None
+    return normalize_content_hash("slotbag:" + "|".join(parts))
+
+
 _PHRASE_TOK_RE = re.compile(
     r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]"
     r"|\d+"

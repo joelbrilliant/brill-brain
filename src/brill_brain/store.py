@@ -419,16 +419,19 @@ def compute_canary_hmacs_in_tx(
                 seen.add(pair)
                 out.append([len(w), mac])
         # Match unlocked _compile_canary_matchers substring parity for >=12-char single-word identifiers
-        # (e.g. 'BlueOrchidVault' inside 'BlueOrchidVaultArchive') with zero plaintext on disk.
+        # AND multi-word phrases (e.g. 'Blue Orchid' inside 'My Blue OrchidArchive entry') with zero plaintext on disk.
         parts = s.split()
-        if len(parts) == 1:
-            cf = parts[0].casefold()
-            if len(cf) >= 12:
-                smac = compute_substr_hmac(key_bytes, cf)
-                spair = (-len(cf), smac)
+        collapsed_cf = " ".join(parts).casefold()
+        if (len(parts) == 1 and len(collapsed_cf) >= 12) or (len(parts) >= 2 and len(collapsed_cf) >= 4):
+            sub_pieces = [collapsed_cf] if len(collapsed_cf) <= 256 else [collapsed_cf[:120].strip(), collapsed_cf[-120:].strip()]
+            for sp in sub_pieces:
+                if len(sp) < 4:
+                    continue
+                smac = compute_substr_hmac(key_bytes, sp)
+                spair = (-len(sp), smac)
                 if spair not in seen:
                     seen.add(spair)
-                    out.append([-len(cf), smac])
+                    out.append([-len(sp), smac])
     return out
 
 
@@ -454,12 +457,20 @@ def add_pending_session_scrub_in_tx(
     needs_substring_scan: bool,
     canary_hmacs: list[list[object]] | tuple[list[object], ...] = (),
     target_session_id: str | None = None,
+    hint_entries: dict[str, list[list[object]]] | None = None,
 ) -> str:
     """Record durable content-free pending session scrub intent INSIDE the ledger forget transaction."""
     ensure_maintenance_table(con)
     gen = secrets.token_hex(12)
     items = list_pending_session_scrubs(con)
-    items.append({
+    clean_hints: dict[str, list[list[object]]] = {}
+    for hk, pairs in (hint_entries or {}).items():
+        if not hk:
+            continue
+        cp = [[int(p[0]), str(p[1])] for p in pairs if isinstance(p, (list, tuple)) and len(p) == 2 and int(p[0]) != 0 and str(p[1] or "")]
+        if cp:
+            clean_hints[str(hk)] = cp
+    entry: dict = {
         "gen": gen,
         "linked_refs": list(dict.fromkeys(linked_refs)),
         "purge_mode": str(purge_mode),
@@ -468,7 +479,10 @@ def add_pending_session_scrub_in_tx(
         "canary_hmacs": [[int(p[0]), str(p[1])] for p in canary_hmacs if isinstance(p, (list, tuple)) and len(p) == 2],
         "target_session_id": str(target_session_id or "").strip(),
         "created_at": utc_now(),
-    })
+    }
+    if clean_hints:
+        entry["hint_entries"] = clean_hints
+    items.append(entry)
     con.execute(
         "INSERT OR REPLACE INTO maintenance_state (key, value, updated_at) VALUES ('pending_session_scrub', ?, ?)",
         (json.dumps(items, sort_keys=True), utc_now()),
