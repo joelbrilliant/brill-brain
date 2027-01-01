@@ -902,3 +902,134 @@ def discover_sources(roots: SessionRoots, known: Known = None) -> tuple[list[Ses
 
 def load_messages(descriptor: SessionDescriptor) -> list[RawMessage]:
     return _LOAD[descriptor.harness](descriptor)
+
+
+def _find_renamed_legacy_jsonl(harness: str, source_path: Path, session_id: str) -> Path | None:
+    """Locate a renamed Claude/Codex transcript matching `session_id` in nearby harness directories."""
+    if not session_id or harness not in ("claude", "codex"):
+        return None
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    search_dirs: list[tuple[Path, bool]] = []
+    parent = source_path.parent
+    skip_broad = {Path("/"), Path("/tmp"), Path("/private/tmp"), Path.home()}
+    if parent.is_dir() and parent not in skip_broad:
+        search_dirs.append((parent, harness == "codex"))
+    grandparent = parent.parent
+    if grandparent != parent and grandparent.is_dir() and grandparent not in skip_broad:
+        search_dirs.append((grandparent, True))
+
+    for root_dir, recursive in search_dirs:
+        it = root_dir.rglob("*.jsonl") if recursive else root_dir.glob("*.jsonl")
+        try:
+            for fp in it:
+                if fp in seen or not fp.is_file():
+                    continue
+                seen.add(fp)
+                candidates.append(fp)
+                if len(candidates) >= 200:
+                    break
+        except OSError:
+            continue
+        if len(candidates) >= 200:
+            break
+
+    for fp in candidates:
+        try:
+            if harness == "claude":
+                found_sid: str | None = None
+                for _ln, row in read_json_lines(fp):
+                    if _claude_dialogue(row):
+                        found_sid = str(row.get("sessionId") or fp.stem)
+                        break
+                if found_sid == session_id:
+                    return fp
+            else:
+                meta: dict | None = None
+                for _ln, row in read_json_lines(fp, (b'"session_meta"',)):
+                    if row.get("type") == "session_meta" and isinstance(row.get("payload"), dict):
+                        meta = row["payload"]
+                        break
+                if meta is not None and str(meta.get("id") or fp.stem) == session_id:
+                    return fp
+        except OSError:
+            continue
+    return None
+
+
+def load_legacy_source_rows(
+    harness: str,
+    source_path: str,
+    session_id: str = "",
+) -> list[tuple[int, str, str, str, str]] | None:
+    """Load `(line_no, v036_explicit_id, v1_explicit_id, role, content)` from a pre-v7 transcript (following renames)."""
+    if harness not in ("claude", "codex", "antigravity"):
+        return None
+    sp = str(source_path or "").strip()
+    if not sp or sp.startswith("import:"):
+        return None
+    src_p = Path(sp)
+    if not src_p.is_file():
+        found = _find_renamed_legacy_jsonl(harness, src_p, str(session_id or "").strip())
+        if found is None:
+            return None
+        src_p = found
+    rows: list[tuple[int, str, str, str, str]] = []
+    try:
+        if harness == "claude":
+            for line_no, row in read_json_lines(src_p):
+                if not _claude_dialogue(row):
+                    continue
+                msg = row.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role") or row.get("type")
+                if role not in ("user", "assistant"):
+                    continue
+                cleaned = clean_message_content(role, _joined(text_parts(msg.get("content"), {"text"})))
+                if not cleaned or contains_secret(cleaned):
+                    continue
+                raw_u = row.get("uuid")
+                v036_exp = str(raw_u).strip() if raw_u else ""
+                v1_exp = _extract_explicit_msg_id(row, "uuid")
+                rows.append((line_no, v036_exp, v1_exp, role, cleaned))
+        elif harness == "codex":
+            for line_no, row in read_json_lines(src_p, (b'"response_item"', b'"message"')):
+                payload = row.get("payload")
+                if row.get("type") != "response_item" or not isinstance(payload, dict) or payload.get("type") != "message":
+                    continue
+                role = payload.get("role")
+                if role not in ("user", "assistant") or (role == "assistant" and payload.get("phase") == "commentary"):
+                    continue
+                parts = text_parts(payload.get("content"), {"input_text"} if role == "user" else {"output_text"})
+                if role == "user":
+                    parts = [pt for pt in parts if not pt.lstrip().startswith(CODEX_BOOTSTRAP_PREFIXES)]
+                cleaned = clean_message_content(role, _joined(parts))
+                if not cleaned or contains_secret(cleaned):
+                    continue
+                raw_id = payload.get("id")
+                v036_exp = str(raw_id).strip() if raw_id else ""
+                v1_exp = _extract_explicit_msg_id(payload, "id")
+                rows.append((line_no, v036_exp, v1_exp, role, cleaned))
+        elif harness == "antigravity":
+            for line_no, row in read_json_lines(src_p, needs=(b'"type"',)):
+                step_type = row.get("type")
+                raw = row.get("content")
+                if not isinstance(raw, str) or not raw.strip():
+                    continue
+                if step_type == "USER_INPUT":
+                    role = "user"
+                    cleaned = clean_message_content("user", extract_antigravity_user_text(raw))
+                elif step_type == "PLANNER_RESPONSE":
+                    role = "assistant"
+                    cleaned = clean_message_content("assistant", raw)
+                else:
+                    continue
+                if not cleaned or contains_secret(cleaned):
+                    continue
+                si = row.get("step_index")
+                exp = str(si) if si is not None else ""
+                rows.append((line_no, exp, exp, role, cleaned))
+    except Exception:
+        return None
+    return rows
