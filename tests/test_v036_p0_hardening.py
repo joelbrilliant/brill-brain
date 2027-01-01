@@ -359,10 +359,10 @@ def test_v036_pass1_session_isolation_multicwd_changed_cwd_antigravity_and_crash
         con_chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         con_chk.close()
-    assert b"OrphanedCrashToken55" in (inst / "sessions.sqlite3").read_bytes()
+    assert b"orphanedcrashtoken55" in (inst / "sessions.sqlite3").read_bytes().lower()
     s3 = sync_sessions(inst, roots=roots)
     assert s3["physical_scrub_complete"] is True
-    assert b"OrphanedCrashToken55" not in (inst / "sessions.sqlite3").read_bytes()
+    assert b"orphanedcrashtoken55" not in (inst / "sessions.sqlite3").read_bytes().lower()
 
 
 def test_v036_pass2_grok_info_cwd_and_secret_shaped_cwd_fail_closed(tmp_path: Path):
