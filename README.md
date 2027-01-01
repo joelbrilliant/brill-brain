@@ -123,6 +123,12 @@ Everything stays strictly local on CPU (or loopback `127.0.0.1` if using `embedd
 
 Enable `[capture] enabled = true` in `brain.toml` to allow explicit user cues (such as `"Remember that..."`, `"From now on..."`, `"We decided..."`) via `brill-brain capture --hook` to save strictly into tentative `inbox` with the exact quote, verified session turn link, anti-echo and secret guards, and a concise 1-line receipt. Unreviewed inbox items never pollute default settled recall.
 
+## Benchmarks and Power-User Guides
+
+- **[Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md):** Offline-verified v1.0 results across LongMemEval-S (470 questions, `90.4%` `all@5` with `potion-base-8M`), PrecisionMemBench, a fresh 72-case held-out truth/expiry/silence gate test (`65/72` vs Hybrid RAG `28/72`), raw-byte physical erasure on disk (`0/20` surviving canaries vs `20/20` in Chroma, Mem0, and MemPalace), and fixed MCP token overhead (`1,491` tokens).
+- **[Per-User `potion-base-8M` Adaptation (`docs/PER-USER-ADAPTATION.md`)](docs/PER-USER-ADAPTATION.md):** How power users can adapt frozen local `potion-base-8M` to personal codenames and jargon with a `256 KiB` pure-NumPy residual matrix (`+15.0pp` `hit@1` on unseen paraphrases, `61 ms` CPU train, `54 ms` erasure rebuild, zero forgetting on general queries), plus why unsupervised vault-local IDF did not beat FTS5 + `potion`. Runnable demo: [examples/per_user_potion_adapter.py](examples/per_user_potion_adapter.py).
+- **[Running Remotely and in the Cloud (`docs/CLOUD-AND-REMOTE.md`)](docs/CLOUD-AND-REMOTE.md):** Private Tailscale/WireGuard SSH stdio MCP (works today), hardened self-hosted Streamable HTTP MCP for web/mobile agents, multi-tenant cloud architecture notes, and why live SQLite WAL files should never sit inside iCloud Drive or Dropbox.
+
 ## Try the Fictional Example
 
 Run the self-contained Acme Corp demo straight from a clone (zero dependencies or install required):
