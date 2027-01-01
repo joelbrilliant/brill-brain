@@ -373,7 +373,7 @@ def record_erased_phrase_tombstones_in_tx(
     session_fk == "" applies vault-wide (explicit matching purge only); non-empty session_fk restricts
     suppression to that single linked session so unrelated chats are never hidden or deleted.
     """
-    from brill_brain.truth import is_trivial_scalar_value, phrase_tokens
+    from brill_brain.truth import is_long_unbounded_identifier, is_trivial_scalar_value, phrase_tokens
 
     ensure_erased_phrase_tombstones_table(con)
     key_bytes = get_or_create_vault_hmac_key(con)
@@ -403,6 +403,19 @@ def record_erased_phrase_tombstones_in_tx(
             (space, clean_sfk, len(toks), mac, now),
         )
         inserted += 1
+        # Also persist unbounded substring HMAC for >=12-char single-word letter-led identifiers (e.g. BlueOrchidVault
+        # inside BlueOrchidVaultArchive) under `sub:` so matching replay suppression matches direct matching parity!
+        collapsed_cf = " ".join(s.split()).casefold()
+        if include_plain_single_words and is_long_unbounded_identifier(collapsed_cf):
+            smac = compute_substr_hmac(key_bytes, collapsed_cf)
+            con.execute(
+                """
+                INSERT OR IGNORE INTO erased_phrase_tombstones (space, session_fk, token_count, phrase_hmac, forgotten_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (space, clean_sfk, len(collapsed_cf), f"sub:{smac}", now),
+            )
+            inserted += 1
     return inserted
 
 
@@ -433,6 +446,15 @@ def record_raw_phrase_hmacs_in_tx(
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (space, clean_sfk, tc, mac, now),
+            )
+            inserted += 1
+        elif tc <= -12 and mac:
+            con.execute(
+                """
+                INSERT OR IGNORE INTO erased_phrase_tombstones (space, session_fk, token_count, phrase_hmac, forgotten_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (space, clean_sfk, -tc, f"sub:{mac}", now),
             )
             inserted += 1
     return inserted

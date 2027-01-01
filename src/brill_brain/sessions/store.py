@@ -877,6 +877,20 @@ def _primary_ts_slot_key(t_obj: TurnTombstone) -> str:
     return ""
 
 
+def _has_exact_same_ts_twin(t: TurnTombstone) -> bool:
+    """True iff `t.sib_h8s` records an exact-content twin at `t`'s own collided timestamp (`~2`..`~n` or base of `~<n>`)."""
+    if not t.sib_h8s or t.primary_spec is None:
+        return False
+    pmk = t.primary_spec[0]
+    m_occ = re.search(r"~(\d+)$", pmk)
+    if m_occ is not None:
+        base_occ = pmk[: m_occ.start()]
+        if _msg_key_h8(base_occ) in t.sib_h8s:
+            return True
+        return any(_msg_key_h8(f"{base_occ}~{k}") in t.sib_h8s for k in range(2, 6) if f"{base_occ}~{k}" != pmk)
+    return any(_msg_key_h8(f"{pmk}~{k}") in t.sib_h8s for k in range(2, 6))
+
+
 def _is_protected_sibling(
     mk: str,
     role: str,
@@ -888,13 +902,20 @@ def _is_protected_sibling(
     """Return True if `(mk, role, explicit_ts)` matches a protected surviving sibling recorded on `t`."""
     if not t.sib_h8s or not mk:
         return False
-    # If `t`'s own uncollided timestamp slot was guarded ONLY for an unrelated surviving colliding/swapped turn
-    # (never when a real same-text/punct sibling exists in `t.sib_h8s`!), skip key-only suppression (Step 3) while
-    # still allowing exact content matches (Steps 1/2) if the erased text returns!
+    # If `t`'s own uncollided timestamp slot was guarded for an unrelated colliding/swapped turn OR a non-exact
+    # punctuated sibling (NOT an exact-content same-timestamp twin!), allow exact content matches (Steps 1/2)
+    # to suppress exact erased text returning alone to `slot_k`, while Step 3 still protects punctuated siblings!
     if exact_content_phase and t.primary_spec is not None:
         slot_k = _primary_ts_slot_key(t)
         only_slot_guard = bool(slot_k and t.sib_h8s == frozenset({_msg_key_h8(slot_k)}))
-        if only_slot_guard and (bool(t.alias_h16s) or slot_k != t.primary_spec[0]):
+        allow_exact_on_slot = bool(
+            slot_k
+            and (
+                (only_slot_guard and (bool(t.alias_h16s) or slot_k != t.primary_spec[0]))
+                or (slot_k != t.primary_spec[0] and not _has_exact_same_ts_twin(t))
+            )
+        )
+        if allow_exact_on_slot:
             if mk == slot_k:
                 return False
             if explicit_ts > 0.0 and not mk.startswith(("h:", "ht:")) and _DUP_TS_SUFFIX_RE.search(mk) is None:
@@ -2100,7 +2121,6 @@ def reconcile_turn_tombstones(
     # Step 1: Direct primary_spec / alias / from_h8 / orig_legacy_h8 match WITH exact content hash (or exact h12).
     same_ts_family_satisfied: set[str] = set()
     primary_ts_suppressed: set[str] = set()
-    trim_collision_suppressed: set[str] = set()
     matched_ts_by_tkey: dict[str, set[tuple[str, float]]] = {}
 
     for idx, (mk, role, content) in enumerate(messages):
@@ -2222,7 +2242,7 @@ def reconcile_turn_tombstones(
         for idx, (mk, role, content) in enumerate(messages):
             if idx in suppressed_indices:
                 continue
-            if _is_protected_sibling(mk, role, norm_ts[idx], t, exact_content_phase=True):
+            if _is_protected_sibling(mk, role, norm_ts[idx], t, exact_content_phase=False):
                 continue
             if not _same_ts_key_family(t, mk):
                 continue
@@ -2320,7 +2340,6 @@ def reconcile_turn_tombstones(
             ts_collision_trim_match = bool(
                 not is_prot_sib
                 and at_target_ts
-                and t.tomb_key not in trim_collision_suppressed
                 and (
                     t.tomb_key not in primary_ts_suppressed
                     or not _text_matches_turn_hashes(content, hmac_key, set(t.hashes))
@@ -2380,8 +2399,6 @@ def reconcile_turn_tombstones(
             satisfied_tkeys.add(t.tomb_key)
             if _at_primary_ts(t, role, ts_i):
                 primary_ts_suppressed.add(t.tomb_key)
-            if ts_collision_trim_match:
-                trim_collision_suppressed.add(t.tomb_key)
             if idx not in suppressed_by_tomb_key:
                 suppressed_by_tomb_key[idx] = t.tomb_key
             if (
@@ -2587,10 +2604,12 @@ def _ledger_session_guards(
                     tc = int(er["token_count"])
                     hm = str(er["phrase_hmac"] or "")
                     if tc >= 1 and hm:
+                        eff_k = -tc if hm.startswith("sub:") else tc
+                        eff_hm = hm[4:] if hm.startswith("sub:") else hm
                         if sfk:
-                            hmacs_by_session.setdefault(sfk, {}).setdefault(tc, set()).add(hm)
+                            hmacs_by_session.setdefault(sfk, {}).setdefault(eff_k, set()).add(eff_hm)
                         else:
-                            hmacs_global.setdefault(tc, set()).add(hm)
+                            hmacs_global.setdefault(eff_k, set()).add(eff_hm)
             except sqlite3.OperationalError:
                 pass
 
@@ -6193,10 +6212,12 @@ def _check_ledger_lifecycle_suppression(
                     tc = int(er["token_count"])
                     hm = str(er["phrase_hmac"] or "")
                     if tc >= 1 and hm:
+                        eff_k = -tc if hm.startswith("sub:") else tc
+                        eff_hm = hm[4:] if hm.startswith("sub:") else hm
                         if sfk:
-                            hmacs_by_session.setdefault(sfk, {}).setdefault(tc, set()).add(hm)
+                            hmacs_by_session.setdefault(sfk, {}).setdefault(eff_k, set()).add(eff_hm)
                         else:
-                            hmacs_global.setdefault(tc, set()).add(hm)
+                            hmacs_global.setdefault(eff_k, set()).add(eff_hm)
             except sqlite3.OperationalError:
                 pass
 

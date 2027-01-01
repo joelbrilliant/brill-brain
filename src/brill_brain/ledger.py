@@ -281,15 +281,17 @@ def _filter_erasure_canaries(raw_values: list[str] | tuple[str, ...]) -> list[st
 
 
 def _is_safe_digit_echo_canary(val: str) -> bool:
-    """Return True only for digit-bearing codes that phrase_tokens preserves without losing a sign or operator."""
-    from brill_brain.truth import phrase_tokens as _ptok
+    """Return True only for digit-bearing codes that phrase_tokens preserves without losing a sign, currency, or operator."""
+    import unicodedata
+
+    from brill_brain.truth import _CURR_RE_CLS, phrase_tokens as _ptok
 
     s = str(val or "").strip()
     if len(s) < 4 or not any(ch.isdigit() for ch in s):
         return False
-    if s[0] in "+-\u2212#$%<>=~" or s[-1] in "+#%<>=~":
+    if s[0] in "+-\u2212#$%<>=~" or unicodedata.category(s[0]) == "Sc" or s[-1] in "+#%<>=~" or unicodedata.category(s[-1]) == "Sc":
         return False
-    if re.search(r"(?:^|[\s(\[])(?:[A-Za-z]{0,3}[$€£¥₹])?[+\-\u2212](?:[A-Za-z]{0,3}[$€£¥₹])?\d", s):
+    if re.search(rf"(?:^|[\s(\[])(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212](?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})?\d", s):
         return False
     low = s.lower()
     if any(op in low for op in ("++", "--", "+=", "-=", "!=", "==", "<=", ">=", "c#", "f#")):
