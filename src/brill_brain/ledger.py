@@ -1398,18 +1398,29 @@ def _finalize_forget_everywhere(
                     )
                 for (rth_sid, rth_tk), rth_vals in recon_th_mirror.items():
                     if rth_vals:
-                        _upsert_session_turn_tombstone_in_tx(
-                            rcon,
-                            space=space,
-                            sid=rth_sid,
-                            orig_mk=rth_tk,
-                            h12=None,
-                            add_title_hashes=sorted(rth_vals),
-                            reason_code=reason_code,
-                            actor=actor,
-                            now=now,
-                            insert_if_missing=False,
-                        )
+                        if not rth_tk:
+                            _upsert_session_title_tombstone_in_tx(
+                                rcon,
+                                space=space,
+                                sid=rth_sid,
+                                add_title_hashes=sorted(rth_vals),
+                                reason_code=reason_code,
+                                actor=actor,
+                                now=now,
+                            )
+                        else:
+                            _upsert_session_turn_tombstone_in_tx(
+                                rcon,
+                                space=space,
+                                sid=rth_sid,
+                                orig_mk=rth_tk,
+                                h12=None,
+                                add_title_hashes=sorted(rth_vals),
+                                reason_code=reason_code,
+                                actor=actor,
+                                now=now,
+                                insert_if_missing=False,
+                            )
                 if matching_phrase_vals:
                     record_erased_phrase_tombstones_in_tx(
                         rcon,

@@ -19,9 +19,9 @@ from urllib.parse import unquote, urlparse
 from brill_brain.truth import _SECRET_RES as SECRET_PATTERNS, contains_secret as _truth_contains_secret
 
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
-ADAPTER_VERSION = 9  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
-CURRENT_WORKSPACE_VERSION = 1  # Independent workspace provenance version (0 = legacy pre-Pass-14 lossy caches).
-VERIFIED_ANTIGRAVITY_ADAPTER_VERSION = 9  # Earliest version with strict fail-closed Antigravity workspace URI validation.
+ADAPTER_VERSION = 10  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
+CURRENT_WORKSPACE_VERSION = 2  # Independent workspace provenance version (0/1 = legacy pre-Pass-17 lossy caches).
+VERIFIED_ANTIGRAVITY_ADAPTER_VERSION = 10  # Earliest version with strict fail-closed Antigravity workspace URI validation.
 UNSAFE_CWD_SENTINEL = "<redacted-cwd>"
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
