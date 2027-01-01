@@ -16,6 +16,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -73,57 +74,104 @@ def remove_vault_potion_adapter(instance_dir: str | Path) -> bool:
     return removed
 
 
+def _brain_toml_bytes(root: Path) -> bytes:
+    """Read raw `brain.toml` bytes (empty if absent) to detect mid-operation workspace config edits."""
+    p = root / "brain.toml"
+    try:
+        if p.is_symlink() or not p.is_file():
+            return b""
+        return p.read_bytes()
+    except OSError:
+        return b""
+
+
 def _vault_erase_epoch(
     root: Path,
     lcon: sqlite3.Connection | None,
     scon: sqlite3.Connection | None,
 ) -> tuple[Any, ...]:
-    """Read an atomic fingerprint of erasure, tombstone, and workspace-boundary state."""
+    """Read an atomic cryptographic fingerprint of vault erasure, session content, and workspace state."""
     cfg = load_config(root)
+    toml_raw = _brain_toml_bytes(root)
     ws_sig = (
         str(getattr(cfg, "scope", "shared") or "shared"),
         tuple(cfg.sessions.include_cwd_prefixes or ()),
         tuple(cfg.sessions.exclude_cwd_prefixes or ()),
+        hashlib.sha256(toml_raw).hexdigest(),
     )
-    max_seq = 0
-    red_cnt = 0
-    ct_cnt = 0
-    ept_cnt = 0
-    pend_cnt = 0
+    h_ledger = hashlib.sha256()
     if lcon is not None:
         max_seq = int(lcon.execute("SELECT COALESCE(MAX(seq), 0) FROM write_log").fetchone()[0])
-        red_cnt = int(lcon.execute("SELECT COUNT(*) FROM redactions").fetchone()[0])
-        ct_cnt = int(lcon.execute("SELECT COUNT(*) FROM content_tombstones").fetchone()[0])
+        h_ledger.update(f"seq:{max_seq}\n".encode("utf-8"))
+        for r in lcon.execute(
+            "SELECT target_type, target_id, space FROM redactions ORDER BY id ASC"
+        ).fetchall():
+            h_ledger.update(f"red:{r[0]}|{r[1]}|{r[2]}\n".encode("utf-8"))
+        for r in lcon.execute(
+            "SELECT target_type, target_id, content_sha256 FROM content_tombstones ORDER BY id ASC"
+        ).fetchall():
+            h_ledger.update(f"ct:{r[0]}|{r[1]}|{r[2]}\n".encode("utf-8"))
         try:
-            ept_cnt = int(lcon.execute("SELECT COUNT(*) FROM erased_phrase_tombstones").fetchone()[0])
+            cols_ep = {str(c[1]) for c in lcon.execute("PRAGMA table_info(erased_phrase_tombstones)").fetchall()}
+            if "session_fk" in cols_ep:
+                ep_rows = lcon.execute(
+                    "SELECT session_fk, token_count, phrase_hmac FROM erased_phrase_tombstones "
+                    "ORDER BY session_fk, token_count, phrase_hmac"
+                ).fetchall()
+            else:
+                ep_rows = [
+                    ("", r[0], r[1])
+                    for r in lcon.execute(
+                        "SELECT token_count, phrase_hmac FROM erased_phrase_tombstones ORDER BY token_count, phrase_hmac"
+                    ).fetchall()
+                ]
+            for r in ep_rows:
+                h_ledger.update(f"ep:{r[0]}|{r[1]}|{r[2]}\n".encode("utf-8"))
         except sqlite3.OperationalError:
-            ept_cnt = 0
+            pass
         try:
             row = lcon.execute(
                 "SELECT value FROM maintenance_state WHERE key = 'pending_session_scrubs'"
             ).fetchone()
-            if row is not None and str(row[0] or "").strip() not in ("", "[]"):
-                pend_cnt = len(json.loads(str(row[0])))
-        except (sqlite3.OperationalError, ValueError):
-            pend_cnt = 0
-    fgt_s_cnt = 0
-    sess_cnt = 0
-    msg_cnt = 0
-    msg_max_id = 0
-    fb_cnt = 0
-    fb_max_id = 0
+            h_ledger.update(f"pend:{str(row[0]) if row is not None else ''}\n".encode("utf-8"))
+        except sqlite3.OperationalError:
+            pass
+
+    h_sess = hashlib.sha256()
+    sp = root / "sessions.sqlite3"
+    try:
+        st = sp.stat()
+        h_sess.update(f"stat:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+    except OSError:
+        h_sess.update(b"stat:missing\n")
     if scon is not None:
-        fgt_s_cnt = int(scon.execute("SELECT COUNT(*) FROM forgotten_sessions").fetchone()[0])
-        sess_cnt = int(scon.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
-        msg_cnt = int(scon.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
-        msg_max_id = int(scon.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0])
+        scols = _sessions_table_cols(scon)
+        c_expr = "cwds_json" if "cwds_json" in scols else "'[]'"
+        a_expr = "adapter_version" if "adapter_version" in scols else "1"
+        w_expr = "workspace_version" if "workspace_version" in scols else "0"
+        for r in scon.execute(
+            f"SELECT id, title, cwd, {c_expr}, updated_at, {a_expr}, {w_expr} FROM sessions ORDER BY id ASC"
+        ).fetchall():
+            h_sess.update(
+                f"s:{r[0]}|{r[1]}|{r[2]}|{r[3]}|{r[4]}|{r[5]}|{r[6]}\n".encode("utf-8", errors="surrogatepass")
+            )
+        for r in scon.execute(
+            "SELECT id, session_fk, seq, msg_key, role, content, timestamp FROM messages ORDER BY id ASC"
+        ).fetchall():
+            h_sess.update(
+                f"m:{r[0]}|{r[1]}|{r[2]}|{r[3]}|{r[4]}|{r[6]}|{r[5]}\n".encode("utf-8", errors="surrogatepass")
+            )
+        for r in scon.execute("SELECT id FROM forgotten_sessions ORDER BY id ASC").fetchall():
+            h_sess.update(f"f:{r[0]}\n".encode("utf-8"))
         has_fb = scon.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_feedback'"
         ).fetchone()
         if has_fb is not None:
-            fb_cnt = int(scon.execute("SELECT COUNT(*) FROM session_feedback").fetchone()[0])
-            fb_max_id = int(scon.execute("SELECT COALESCE(MAX(id), 0) FROM session_feedback").fetchone()[0])
-    return (ws_sig, max_seq, red_cnt, ct_cnt, ept_cnt, pend_cnt, fgt_s_cnt, sess_cnt, msg_cnt, msg_max_id, fb_cnt, fb_max_id)
+            for r in scon.execute(
+                "SELECT id, session_fk, query_text FROM session_feedback ORDER BY id ASC"
+            ).fetchall():
+                h_sess.update(f"fb:{r[0]}|{r[1]}|{r[2]}\n".encode("utf-8", errors="surrogatepass"))
+    return (ws_sig, h_ledger.hexdigest(), h_sess.hexdigest())
 
 
 def _live_session_texts_from_con(
@@ -253,9 +301,11 @@ def record_session_feedback(
         if clean_sid in fgt_sessions:
             raise ValueError(f"session {clean_sid!r} is forgotten")
         sess_hm = _merge_session_hmacs(clean_sid, hmacs_global, hmacs_by_session)
-        if _text_hits_erased_phrase(clean_q, hmac_key, sess_hm):
+        fb_hm = _merge_session_hmacs("__feedback__", hmacs_global, hmacs_by_session)
+        if _text_hits_erased_phrase(clean_q, hmac_key, sess_hm) or _text_hits_erased_phrase(clean_q, hmac_key, fb_hm):
             raise ValueError("feedback query matches an erased phrase tombstone")
 
+        toml_before = _brain_toml_bytes(root)
         live_sessions = _live_session_texts_from_con(
             root,
             scon,
@@ -273,6 +323,9 @@ def record_session_feedback(
             "SELECT id FROM session_feedback WHERE query_text = ? AND session_fk = ? LIMIT 1",
             (clean_q, clean_sid),
         ).fetchone()
+        if _brain_toml_bytes(root) != toml_before:
+            scon.rollback()
+            raise StoreError("vault workspace configuration changed while recording feedback; retry")
         if existing is not None:
             total = int(scon.execute("SELECT count(*) FROM session_feedback").fetchone()[0])
             scon.rollback()
@@ -287,12 +340,22 @@ def record_session_feedback(
             "INSERT INTO session_feedback(query_text, session_fk, created_at) VALUES (?, ?, ?)",
             (clean_q, clean_sid, now),
         )
+        inserted_id = int(cur.lastrowid)
+        if _brain_toml_bytes(root) != toml_before:
+            scon.rollback()
+            raise StoreError("vault workspace configuration changed while recording feedback; retry")
         scon.commit()
+        if _brain_toml_bytes(root) != toml_before:
+            # Concurrent brain.toml edit raced with commit: immediately roll back the inserted row.
+            scon.execute("BEGIN IMMEDIATE")
+            scon.execute("DELETE FROM session_feedback WHERE id = ?", (inserted_id,))
+            scon.commit()
+            raise StoreError("vault workspace configuration changed during feedback commit; retry")
         total = int(scon.execute("SELECT count(*) FROM session_feedback").fetchone()[0])
         return {
             "recorded": True,
             "duplicate": False,
-            "id": int(cur.lastrowid),
+            "id": inserted_id,
             "session_id": clean_sid,
             "total_pairs": total,
         }
@@ -389,6 +452,7 @@ def train_vault_potion_adapter(
         if pending_scrubs:
             raise StoreError("cannot train potion adapter while pending session erasure scrubs remain")
         epoch_before = _vault_erase_epoch(root, lcon, scon)
+        toml_before_train = _brain_toml_bytes(root)
         live_sessions = _live_session_texts_from_con(
             root,
             scon,
@@ -422,6 +486,7 @@ def train_vault_potion_adapter(
     seen_pairs: set[tuple[str, str]] = set()
     clean_pairs: list[tuple[str, str]] = []
     skipped_pairs = 0
+    fb_global_hm = _merge_session_hmacs("__feedback__", hmacs_global, hmacs_by_session)
     for q_raw, sid_raw in raw_pairs:
         q = " ".join(str(q_raw or "").split()).strip()
         sid = str(sid_raw or "").strip()
@@ -429,7 +494,7 @@ def train_vault_potion_adapter(
             skipped_pairs += 1
             continue
         sess_hm = _merge_session_hmacs(sid, hmacs_global, hmacs_by_session)
-        if _text_hits_erased_phrase(q, hmac_key, sess_hm):
+        if _text_hits_erased_phrase(q, hmac_key, sess_hm) or _text_hits_erased_phrase(q, hmac_key, fb_global_hm):
             skipped_pairs += 1
             continue
         pair_key = (q, sid)
@@ -529,7 +594,21 @@ def train_vault_potion_adapter(
         with tmp_path.open("wb") as fh:
             np.save(fh, W, allow_pickle=False)
         os.chmod(tmp_path, 0o600)
+        if _brain_toml_bytes(root) != toml_before_train:
+            raise StoreError(
+                "vault workspace configuration changed during adapter training; retry adapt"
+            )
+        reject_vault_symlinks(root, ADAPTER_FILENAME)
         os.replace(tmp_path, out_path)
+        if _brain_toml_bytes(root) != toml_before_train:
+            try:
+                if not out_path.is_symlink() and out_path.is_file():
+                    out_path.unlink()
+            except OSError:
+                pass
+            raise StoreError(
+                "vault workspace configuration changed during adapter publish; retry adapt"
+            )
         adapter_bytes = out_path.stat().st_size
     finally:
         try:

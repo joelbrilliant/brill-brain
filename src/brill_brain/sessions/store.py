@@ -175,27 +175,34 @@ def _connect_rw(instance_dir: str | Path, *, timeout: float = 5.0) -> sqlite3.Co
         con.execute("ALTER TABLE reconciled_tombstones ADD COLUMN title_hashes_json TEXT NOT NULL DEFAULT '[]'")
     if rt_cols and "ledger_synced" not in rt_cols:
         con.execute("ALTER TABLE reconciled_tombstones ADD COLUMN ledger_synced INTEGER NOT NULL DEFAULT 0")
-    # Migrate session_feedback off ON DELETE CASCADE so INSERT OR REPLACE on sessions preserves feedback.
+    # Migrate session_feedback off ON DELETE CASCADE atomically (recovers cleanly from interrupted prior runs).
     fb_fks = con.execute("PRAGMA foreign_key_list(session_feedback)").fetchall()
     if fb_fks:
-        con.execute(
-            """
-            CREATE TABLE session_feedback_new (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                query_text TEXT NOT NULL,
-                session_fk TEXT NOT NULL,
-                created_at TEXT NOT NULL
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.execute("DROP TABLE IF EXISTS session_feedback_new")
+            con.execute(
+                """
+                CREATE TABLE session_feedback_new (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    query_text TEXT NOT NULL,
+                    session_fk TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
-        con.execute(
-            "INSERT INTO session_feedback_new (id, query_text, session_fk, created_at) "
-            "SELECT id, query_text, session_fk, created_at FROM session_feedback"
-        )
-        con.execute("DROP TABLE session_feedback")
-        con.execute("ALTER TABLE session_feedback_new RENAME TO session_feedback")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_session_feedback_session ON session_feedback(session_fk)")
-        con.commit()
+            con.execute(
+                "INSERT INTO session_feedback_new (id, query_text, session_fk, created_at) "
+                "SELECT id, query_text, session_fk, created_at FROM session_feedback"
+            )
+            con.execute("DROP TABLE session_feedback")
+            con.execute("ALTER TABLE session_feedback_new RENAME TO session_feedback")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_session_feedback_session ON session_feedback(session_fk)")
+            con.commit()
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -906,31 +913,26 @@ def _primary_ts_slot_key(t_obj: TurnTombstone) -> str:
     return ""
 
 
-def _exact_same_ts_twin_key(t: TurnTombstone) -> str:
-    """Return the protected surviving exact-twin key in `t.sib_h8s` (`~2`..`~5` or base of `~<n>`), or ''."""
+def _exact_same_ts_twin_keys(t: TurnTombstone) -> list[str]:
+    """Return all protected surviving exact-twin keys in `t.sib_h8s` (`base`, `~2`..`~63`) in canonical order."""
     if not t.sib_h8s or t.primary_spec is None:
-        return ""
+        return []
     pmk = t.primary_spec[0]
     m_occ = re.search(r"~(\d+)$", pmk)
-    if m_occ is not None:
-        base_occ = pmk[: m_occ.start()]
-        if _msg_key_h8(base_occ) in t.sib_h8s:
-            return base_occ
-        for k in range(2, 6):
-            cand = f"{base_occ}~{k}"
-            if cand != pmk and _msg_key_h8(cand) in t.sib_h8s:
-                return cand
-        return ""
-    for k in range(2, 6):
-        cand = f"{pmk}~{k}"
-        if _msg_key_h8(cand) in t.sib_h8s:
-            return cand
-    return ""
+    base_occ = pmk[: m_occ.start()] if m_occ is not None else pmk
+    out: list[str] = []
+    if base_occ != pmk and _msg_key_h8(base_occ) in t.sib_h8s:
+        out.append(base_occ)
+    for k in range(2, 64):
+        cand = f"{base_occ}~{k}"
+        if cand != pmk and _msg_key_h8(cand) in t.sib_h8s:
+            out.append(cand)
+    return out
 
 
 def _has_exact_same_ts_twin(t: TurnTombstone) -> bool:
     """True iff `t.sib_h8s` records an exact-content twin at `t`'s own collided timestamp (`~2`..`~n` or base of `~<n>`)."""
-    return bool(_exact_same_ts_twin_key(t))
+    return bool(_exact_same_ts_twin_keys(t))
 
 
 def _is_protected_sibling(
@@ -2165,13 +2167,16 @@ def reconcile_turn_tombstones(
     primary_ts_suppressed: set[str] = set()
     orig_exact_satisfied: set[str] = set()
 
-    # Exact-twin slot swap guard (`[X@t1, X@t1] -> forget #1 -> [X.@t1, X@t1]`):
-    # When `#2` was a surviving exact same-timestamp twin (`~2` in `sib_h8s`) and `#1` is later edited to `X.@t1`
-    # alongside the unchanged `#2` (`X@t1`), the lone unchanged `X@t1` inherits `#1`'s unsuffixed key. Protect that
-    # unchanged survivor while letting the edited `X.@t1` satisfy the tombstone in Step 3.
-    twin_slot_protected: dict[str, int] = {}
+    # Exact-twin slot swap guard (`[X@t1, X@t1, ...] -> forget #1 -> [X.@t1, X@t1, ...]`):
+    # When surviving exact same-timestamp twins (`~2`..`~n` in `sib_h8s`) shift down into `#1`'s primary key slot
+    # after `#1` is edited to `X.@t1`, protect all unchanged surviving twins (up to `len(twin_mks)`) while letting
+    # the edited `X.@t1` satisfy the tombstone in Step 3.
+    twin_slot_protected: dict[str, set[int]] = {}
     for t in body_tombs:
-        if not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1] and _has_exact_same_ts_twin(t)):
+        if not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1]):
+            continue
+        twin_mks = _exact_same_ts_twin_keys(t)
+        if not twin_mks:
             continue
         exact_at_t1: list[int] = []
         edited_at_t1: list[int] = []
@@ -2187,15 +2192,15 @@ def reconcile_turn_tombstones(
                 and _text_matches_trim_hashes(cont_c, hmac_key, t.trim_hashes)
             ):
                 edited_at_t1.append(i_chk)
-        if len(exact_at_t1) == 1 and len(edited_at_t1) >= 1:
-            twin_slot_protected[t.tomb_key] = exact_at_t1[0]
+        if 1 <= len(exact_at_t1) <= len(twin_mks) and len(edited_at_t1) >= 1:
+            twin_slot_protected[t.tomb_key] = set(exact_at_t1)
 
     for idx, (mk, role, content) in enumerate(messages):
         mk_h16 = _msg_key_h16(mk)
         mk_h8 = _msg_key_h8(mk)
         ts_i = norm_ts[idx]
         for t in body_tombs:
-            if twin_slot_protected.get(t.tomb_key) == idx:
+            if idx in twin_slot_protected.get(t.tomb_key, ()):
                 continue
             if _is_protected_sibling(mk, role, ts_i, t, exact_content_phase=True):
                 continue
@@ -2509,7 +2514,7 @@ def reconcile_turn_tombstones(
         for idx, (mk, role, content) in enumerate(messages):
             if idx in suppressed_indices:
                 continue
-            if twin_slot_protected.get(t.tomb_key) == idx:
+            if idx in twin_slot_protected.get(t.tomb_key, ()):
                 continue
             hit_sib = bool(t_hashes and _text_matches_turn_hashes(content, hmac_key, t_hashes))
             if not hit_sib and h12_want and content and not truth.is_trivial_scalar_value(content):
@@ -2970,13 +2975,13 @@ def _filter_incoming_messages_against_tombstones(
         _normalize_epoch_seconds(float(m.timestamp or 0.0)) if m.has_explicit_timestamp else 0.0
         for m in msgs
     ]
-    # Preserve the surviving exact twin's canonical `~2` key when `#1` is edited in place (`[X., X]`):
-    # without this, `#2` inherits `#1`'s unsuffixed key during dedupe, hiding `#2` on reads or polluting `sib_h8s`.
+    # Preserve surviving exact twins' canonical `~2`..`~n` keys when `#1` is edited in place (`[X., X, ...]`):
+    # without this, surviving twins shift down into `#1`'s unsuffixed key during dedupe, hiding a survivor or polluting `sib_h8s`.
     for t in eff_tombstones:
         if t.title_only or not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1]):
             continue
-        twin_mk = _exact_same_ts_twin_key(t)
-        if not twin_mk:
+        twin_mks = _exact_same_ts_twin_keys(t)
+        if not twin_mks:
             continue
         exact_at_t1: list[int] = []
         edited_at_t1: list[int] = []
@@ -2992,17 +2997,17 @@ def _filter_incoming_messages_against_tombstones(
                 and _text_matches_trim_hashes(m_chk.content, live_hmac_key, t.trim_hashes)
             ):
                 edited_at_t1.append(i_chk)
-        if len(exact_at_t1) == 1 and len(edited_at_t1) >= 1:
-            e_idx = exact_at_t1[0]
-            em = msgs[e_idx]
-            if em.message_key == t.primary_spec[0]:
-                msgs[e_idx] = RawMessage(
-                    message_key=twin_mk,
-                    role=em.role,
-                    content=em.content,
-                    timestamp=em.timestamp,
-                    has_explicit_timestamp=em.has_explicit_timestamp,
-                )
+        if 1 <= len(exact_at_t1) <= len(twin_mks) and len(edited_at_t1) >= 1:
+            for e_idx, target_mk in zip(exact_at_t1, twin_mks):
+                em = msgs[e_idx]
+                if em.message_key != target_mk:
+                    msgs[e_idx] = RawMessage(
+                        message_key=target_mk,
+                        role=em.role,
+                        content=em.content,
+                        timestamp=em.timestamp,
+                        has_explicit_timestamp=em.has_explicit_timestamp,
+                    )
 
     tuples = [(m.message_key, m.role, m.content) for m in msgs]
     sup_idx, discovered_updates, sup_by_tk, sat_tkeys = reconcile_turn_tombstones(
@@ -3127,6 +3132,55 @@ def _filter_incoming_messages_against_tombstones(
     return remaining_indexed, discovered_updates, known_erased_seqs
 
 
+def _scrub_feedback_rows_in_tx(
+    con: sqlite3.Connection,
+    *,
+    purged_sids: list[str] | tuple[str, ...] = (),
+    purged_texts: list[str] | tuple[str, ...] = (),
+    hmac_key: bytes | None = None,
+    hmacs_global: dict[int, set[str]] | None = None,
+    hmacs_by_session: dict[str, dict[int, set[str]]] | None = None,
+) -> bool:
+    """Delete any session_feedback rows referencing purged sessions or matching erased phrases/texts."""
+    has_fb = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_feedback'"
+    ).fetchone()
+    if has_fb is None:
+        return False
+    purged_sid_set = {str(s) for s in purged_sids if s}
+    clean_texts = [str(t) for t in purged_texts if t and not truth.is_trivial_scalar_value(str(t))]
+    fb_matchers = _compile_canary_matchers(clean_texts) if clean_texts else []
+    fb_tok_seqs = _compile_canary_phrase_tokens(clean_texts) if clean_texts else []
+    fb_global_hm = (
+        _merge_session_hmacs("__feedback__", hmacs_global or {}, hmacs_by_session or {})
+        if hmac_key is not None
+        else {}
+    )
+    if not (purged_sid_set or fb_matchers or fb_tok_seqs or fb_global_hm or (hmac_key is not None and hmacs_by_session)):
+        return False
+    deleted_any = False
+    for fb_row in con.execute("SELECT id, session_fk, query_text FROM session_feedback").fetchall():
+        fb_id = int(fb_row["id"])
+        fb_sid = str(fb_row["session_fk"] or "")
+        fb_q = str(fb_row["query_text"] or "")
+        hit = fb_sid in purged_sid_set
+        if not hit and fb_q:
+            if (
+                (fb_matchers and any(rx.search(fb_q) for rx in fb_matchers))
+                or (fb_tok_seqs and _text_matches_canary_tokens(fb_q, fb_tok_seqs))
+                or (fb_global_hm and _text_hits_erased_phrase(fb_q, hmac_key, fb_global_hm))
+            ):
+                hit = True
+            elif hmac_key is not None and hmacs_by_session:
+                sid_hm = hmacs_by_session.get(fb_sid)
+                if sid_hm and _text_hits_erased_phrase(fb_q, hmac_key, sid_hm):
+                    hit = True
+        if hit:
+            con.execute("DELETE FROM session_feedback WHERE id = ?", (fb_id,))
+            deleted_any = True
+    return deleted_any
+
+
 def _purge_unpurged_session_turns_in_archive(
     con: sqlite3.Connection,
     *,
@@ -3137,20 +3191,21 @@ def _purge_unpurged_session_turns_in_archive(
     now: str,
     skip_sids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[bool, dict[tuple[str, str], tuple[set[str], set[str], set[str]]]]:
-    """Purge any stale messages/titles in sessions.sqlite3 already tombstoned in brain.sqlite3 (restored-archive guard)."""
+    """Purge any stale messages/titles/feedback in sessions.sqlite3 already tombstoned in brain.sqlite3."""
     all_discovered: dict[tuple[str, str], tuple[set[str], set[str], set[str]]] = {}
     if not (tombstones_by_sid or hmacs_global or hmacs_by_session):
         return False, all_discovered
     sess_rows = con.execute(
         "SELECT id, harness, session_id, title, adapter_version, source_path, started_at FROM sessions"
     ).fetchall()
-    if not sess_rows:
-        return False, all_discovered
     msgs_by_sess: dict[str, list[sqlite3.Row]] = {}
-    for mr in con.execute("SELECT id, session_fk, seq, msg_key, role, content, timestamp FROM messages ORDER BY seq ASC").fetchall():
-        msgs_by_sess.setdefault(str(mr["session_fk"]), []).append(mr)
+    if sess_rows:
+        for mr in con.execute("SELECT id, session_fk, seq, msg_key, role, content, timestamp FROM messages ORDER BY seq ASC").fetchall():
+            msgs_by_sess.setdefault(str(mr["session_fk"]), []).append(mr)
 
     purged_any = False
+    purged_fb_sids: list[str] = []
+    purged_fb_texts: list[str] = []
     if not con.in_transaction:
         con.execute("BEGIN IMMEDIATE")
     try:
@@ -3260,6 +3315,12 @@ def _purge_unpurged_session_turns_in_archive(
             if not hit_msgs and not title_bad:
                 continue
             purged_any = True
+            for mr in hit_msgs:
+                mc_h = str(mr["content"] or "")
+                if mc_h:
+                    purged_fb_texts.append(mc_h)
+            if title_bad and title:
+                purged_fb_texts.append(title)
             for idx_h in sorted(sup_idx):
                 mr = s_msgs[idx_h]
                 mk = str(mr["msg_key"] or "")
@@ -3273,7 +3334,9 @@ def _purge_unpurged_session_turns_in_archive(
                     (sid, fm_mk, ch_m, now),
                 )
             if not remaining:
+                purged_fb_sids.append(sid)
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
+                con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (sid,))
                 con.execute("DELETE FROM messages WHERE session_fk = ?", (sid,))
                 con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
             else:
@@ -3288,6 +3351,15 @@ def _purge_unpurged_session_turns_in_archive(
                     "UPDATE sessions SET title = ?, message_count = ?, fingerprint = '' WHERE id = ?",
                     (new_title, len(remaining), sid),
                 )
+        if _scrub_feedback_rows_in_tx(
+            con,
+            purged_sids=purged_fb_sids,
+            purged_texts=purged_fb_texts,
+            hmac_key=hmac_key,
+            hmacs_global=hmacs_global,
+            hmacs_by_session=hmacs_by_session,
+        ):
+            purged_any = True
         if purged_any:
             mark_pending_physical_scrub_in_tx(con, "purged stale restored-archive forgotten turns")
         con.commit()
@@ -3607,8 +3679,7 @@ def sync_sessions(
         deferred_matching_sids = {
             str(pe.get("target_session_id") or "")
             for pe in pending_scrubs
-            if str(pe.get("purge_mode") or "") == "matching"
-            and str(pe.get("target_session_id") or "")
+            if str(pe.get("target_session_id") or "")
         }
         physical_scrub_ok = True
         physical_scrub_warning = ""
@@ -3627,15 +3698,25 @@ def sync_sessions(
                     _save_reconciled_tombstones_in_tx(con, sid=m_sid, updates=upd_m, now=now)
             con.commit()
         if ledger_fgt:
+            fgt_purged_sids: list[str] = []
+            fgt_purged_texts: list[str] = []
             for fsid in ledger_fgt:
                 if fsid in deferred_matching_sids:
-                    # Preserve target session rows until pending matching forget retry can collect its canaries!
+                    # Preserve target session rows until pending forget retry can collect its canaries!
                     continue
                 had_rows = (
                     con.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (fsid,)).fetchone() is not None
                     or con.execute("SELECT 1 FROM messages WHERE session_fk = ? LIMIT 1", (fsid,)).fetchone() is not None
                     or con.execute("SELECT 1 FROM messages_fts WHERE session_fk = ? LIMIT 1", (fsid,)).fetchone() is not None
                 )
+                if had_rows:
+                    sr_f = con.execute("SELECT title FROM sessions WHERE id = ?", (fsid,)).fetchone()
+                    if sr_f is not None and sr_f["title"]:
+                        fgt_purged_texts.append(str(sr_f["title"]))
+                    for mr_f in con.execute("SELECT content FROM messages WHERE session_fk = ?", (fsid,)).fetchall():
+                        if mr_f["content"]:
+                            fgt_purged_texts.append(str(mr_f["content"]))
+                fgt_purged_sids.append(fsid)
                 con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (fsid, now))
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (fsid,))
                 con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (fsid,))
@@ -3643,6 +3724,15 @@ def sync_sessions(
                 con.execute("DELETE FROM sessions WHERE id = ?", (fsid,))
                 if had_rows:
                     purged_any = True
+            if _scrub_feedback_rows_in_tx(
+                con,
+                purged_sids=fgt_purged_sids,
+                purged_texts=fgt_purged_texts,
+                hmac_key=hmac_key,
+                hmacs_global=hmacs_global,
+                hmacs_by_session=hmacs_by_session,
+            ):
+                purged_any = True
             con.commit()
         purged_turns, purge_disc = _purge_unpurged_session_turns_in_archive(
             con,
@@ -4199,8 +4289,7 @@ def import_sessions_jsonl(
         deferred_matching_sids = {
             str(pe.get("target_session_id") or "")
             for pe in pending_scrubs
-            if str(pe.get("purge_mode") or "") == "matching"
-            and str(pe.get("target_session_id") or "")
+            if str(pe.get("target_session_id") or "")
         }
         physical_scrub_ok = True
         physical_scrub_warning = ""
@@ -4219,15 +4308,25 @@ def import_sessions_jsonl(
                     _save_reconciled_tombstones_in_tx(con, sid=m_sid, updates=upd_m, now=now)
             con.commit()
         if ledger_fgt:
+            fgt_purged_sids: list[str] = []
+            fgt_purged_texts: list[str] = []
             for fsid in ledger_fgt:
                 if fsid in deferred_matching_sids:
-                    # Preserve target session rows until pending matching forget retry can collect its canaries!
+                    # Preserve target session rows until pending forget retry can collect its canaries!
                     continue
                 had_rows = (
                     con.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (fsid,)).fetchone() is not None
                     or con.execute("SELECT 1 FROM messages WHERE session_fk = ? LIMIT 1", (fsid,)).fetchone() is not None
                     or con.execute("SELECT 1 FROM messages_fts WHERE session_fk = ? LIMIT 1", (fsid,)).fetchone() is not None
                 )
+                if had_rows:
+                    sr_f = con.execute("SELECT title FROM sessions WHERE id = ?", (fsid,)).fetchone()
+                    if sr_f is not None and sr_f["title"]:
+                        fgt_purged_texts.append(str(sr_f["title"]))
+                    for mr_f in con.execute("SELECT content FROM messages WHERE session_fk = ?", (fsid,)).fetchall():
+                        if mr_f["content"]:
+                            fgt_purged_texts.append(str(mr_f["content"]))
+                fgt_purged_sids.append(fsid)
                 con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (fsid, now))
                 con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (fsid,))
                 con.execute("DELETE FROM session_feedback WHERE session_fk = ?", (fsid,))
@@ -4235,6 +4334,15 @@ def import_sessions_jsonl(
                 con.execute("DELETE FROM sessions WHERE id = ?", (fsid,))
                 if had_rows:
                     purged_any = True
+            if _scrub_feedback_rows_in_tx(
+                con,
+                purged_sids=fgt_purged_sids,
+                purged_texts=fgt_purged_texts,
+                hmac_key=hmac_key,
+                hmacs_global=hmacs_global,
+                hmacs_by_session=hmacs_by_session,
+            ):
+                purged_any = True
             con.commit()
         purged_turns, purge_disc = _purge_unpurged_session_turns_in_archive(
             con,

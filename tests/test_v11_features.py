@@ -826,3 +826,327 @@ def test_v11_pass2_adapter_race_exclusions_trailing_space_and_int32(tmp_path: Pa
     assert not (v_plain / adapter.ADAPTER_FILENAME).exists()
     assert not list(v_plain.glob(".potion-adapter-*"))
 
+
+def test_v11_pass3_archive_swap_same_counts_and_mid_op_exclusion(tmp_path: Path, monkeypatch):
+    """P0: Same-vault archive swap with identical counts/max IDs aborts publish; P1: mid-op brain.toml exclusion aborts both feedback and adapt."""
+    import shutil
+
+    pytest.importorskip("numpy")
+    pytest.importorskip("safetensors")
+    pytest.importorskip("tokenizers")
+
+    vocab = [
+        "kestrel", "nats", "jetstream", "billing", "queue", "payment", "broker", "pipeline",
+        "bramble", "rainwater", "pump", "october", "council", "rates", "rental", "property",
+        "quartz", "signing", "keys", "secret", "work", "private", "project", "garden",
+    ]
+    model_dir = _make_tiny_potion_model(tmp_path / "tiny-potion", vocab, dim=16)
+
+    vault = tmp_path / "personal"
+    init_instance(vault, name="personal", principal="Alex Rivera", scope="personal")
+    jl1 = tmp_path / "s1.jsonl"
+    jl1.write_text(
+        "\n".join([
+            json.dumps({"session_id": "s1", "cwd": "/Personal/home", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "kestrel billing queue nats jetstream"}]}),
+            json.dumps({"session_id": "s2", "cwd": "/Personal/home", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "m2", "role": "user", "content": "bramble rainwater pump october council rates"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(vault, jl1)
+    adapter.record_session_feedback(vault, "payment broker pipeline", "import:s1")
+    adapter.record_session_feedback(vault, "rental property rainwater", "import:s2")
+
+    # Prepare an alternate archive with DIFFERENT content but IDENTICAL counts & max IDs
+    alt_vault = tmp_path / "alt"
+    init_instance(alt_vault, name="alt", principal="Alex Rivera", scope="personal")
+    jl2 = tmp_path / "s2.jsonl"
+    jl2.write_text(
+        "\n".join([
+            json.dumps({"session_id": "s1", "cwd": "/Personal/home", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "quartz signing keys work project"}]}),
+            json.dumps({"session_id": "s2", "cwd": "/Personal/home", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "m2", "role": "user", "content": "garden private rainwater pump"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(alt_vault, jl2)
+    adapter.record_session_feedback(alt_vault, "payment broker pipeline", "import:s1")
+    adapter.record_session_feedback(alt_vault, "rental property rainwater", "import:s2")
+    alt_db = alt_vault / "sessions.sqlite3"
+
+    orig_perf = adapter.time.perf_counter
+    calls = {"n": 0}
+
+    def _swap_archive_mid_train():
+        v = orig_perf()
+        calls["n"] += 1
+        if calls["n"] == 2:
+            shutil.copy2(alt_db, vault / "sessions.sqlite3")
+        return v
+
+    monkeypatch.setattr(adapter.time, "perf_counter", _swap_archive_mid_train)
+    with pytest.raises(adapter.StoreError, match="changed during adapter training"):
+        adapter.train_vault_potion_adapter(vault, model_spec=str(model_dir), l2=0.05, epochs=10)
+    assert not (vault / adapter.ADAPTER_FILENAME).exists()
+    monkeypatch.setattr(adapter.time, "perf_counter", orig_perf)
+
+    # Mid-op workspace exclusion right before feedback INSERT and right before adapter os.replace
+    vault2 = tmp_path / "ws_race"
+    init_instance(vault2, name="ws_race", principal="Alex Rivera", scope="personal")
+    jl_ws = tmp_path / "ws.jsonl"
+    jl_ws.write_text(
+        "\n".join([
+            json.dumps({"session_id": "s1", "cwd": "/Personal/home", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "kestrel billing queue nats jetstream"}]}),
+            json.dumps({"session_id": "s2", "cwd": "/Work/secret", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "m2", "role": "user", "content": "quartz signing keys secret work project"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(vault2, jl_ws)
+    toml2 = vault2 / "brain.toml"
+    orig_toml_text = toml2.read_text(encoding="utf-8")
+
+    # 1) Exclude /Work between validation (`_live_session_texts_from_con`) and INSERT (`utc_now`)
+    orig_utc = adapter.utc_now
+    injected_fb = {"done": False}
+
+    def _utc_exclude():
+        if not injected_fb["done"]:
+            injected_fb["done"] = True
+            toml2.write_text(orig_toml_text + '\nexclude_cwd_prefixes = ["/Work"]\n', encoding="utf-8")
+        return orig_utc()
+
+    monkeypatch.setattr(adapter, "utc_now", _utc_exclude)
+    with pytest.raises(adapter.StoreError, match="workspace configuration changed"):
+        adapter.record_session_feedback(vault2, "secret work query", "import:s2")
+    monkeypatch.setattr(adapter, "utc_now", orig_utc)
+    con_fb = adapter._connect_ro(vault2)
+    try:
+        assert int(con_fb.execute("SELECT count(*) FROM session_feedback").fetchone()[0]) == 0
+    finally:
+        con_fb.close()
+
+    # 2) Restore brain.toml, add valid feedback on s1 & s2, then exclude /Work right before os.replace in adapt!
+    toml2.write_text(orig_toml_text, encoding="utf-8")
+    adapter.record_session_feedback(vault2, "payment broker pipeline", "import:s1")
+    adapter.record_session_feedback(vault2, "quartz signing keys", "import:s2")
+    orig_chmod = adapter.os.chmod
+    injected_ad = {"done": False}
+
+    def _chmod_exclude(p, mode):
+        out = orig_chmod(p, mode)
+        if not injected_ad["done"] and ".potion-adapter-" in str(p):
+            injected_ad["done"] = True
+            toml2.write_text(orig_toml_text + '\nexclude_cwd_prefixes = ["/Work"]\n', encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(adapter.os, "chmod", _chmod_exclude)
+    with pytest.raises(adapter.StoreError, match="workspace configuration changed"):
+        adapter.train_vault_potion_adapter(vault2, model_spec=str(model_dir), l2=0.05, epochs=10)
+    monkeypatch.setattr(adapter.os, "chmod", orig_chmod)
+    assert not (vault2 / adapter.ADAPTER_FILENAME).exists()
+
+
+def test_v11_pass3_restored_archive_feedback_purge_and_pending_session_drains(tmp_path: Path):
+    """P0: Restored pre-forget archive purges cross-session feedback; P1: locked session forget drains cleanly on unrelated forget AND sync-before-retry verifies."""
+    import shutil
+    import sqlite3
+    from brill_brain.sessions.adapters import SessionRoots
+    from brill_brain.sessions.store import sessions_query, sync_sessions
+
+    vault = tmp_path / "restore_fb"
+    init_instance(vault, name="restore_fb", principal="Alex Rivera", scope="personal")
+    jl = tmp_path / "ab.jsonl"
+    a_text = "Secret tunnel keyword CrimsonFinch772"
+    jl.write_text(
+        "\n".join([
+            json.dumps({"session_id": "sA", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "a1", "role": "user", "content": a_text}]}),
+            json.dumps({"session_id": "sB", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "b1", "role": "user", "content": "Weekend sourdough starter schedule"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(vault, jl)
+    adapter.record_session_feedback(vault, a_text, "import:sB")
+    adapter.record_session_feedback(vault, "sourdough starter", "import:sB")
+
+    # Back up pre-forget sessions.sqlite3, then forget sA cleanly
+    pre_forget_db = tmp_path / "pre_forget_sessions.sqlite3"
+    shutil.copy2(vault / "sessions.sqlite3", pre_forget_db)
+    fgt = ledger.forget(vault, "import:sA", reason="user_forget")
+    assert fgt["erasure_proof"]["verified_zero_bytes"] is True
+
+    # Restore pre-forget archive -> sync must purge BOTH sA AND B's feedback containing CrimsonFinch772!
+    shutil.copy2(pre_forget_db, vault / "sessions.sqlite3")
+    empty_dir = tmp_path / "empty_roots"
+    empty_dir.mkdir()
+    empty_roots = SessionRoots(
+        claude_root=empty_dir,
+        codex_root=empty_dir,
+        grok_root=empty_dir,
+        hermes_db=empty_dir / "none.db",
+        antigravity_root=empty_dir,
+    )
+    sync_sessions(vault, roots=empty_roots, force=True)
+    assert b"CrimsonFinch772" not in (vault / "sessions.sqlite3").read_bytes()
+    con_chk = adapter._connect_ro(vault)
+    try:
+        rem_fb = [str(r[0]) for r in con_chk.execute("SELECT query_text FROM session_feedback").fetchall()]
+    finally:
+        con_chk.close()
+    assert rem_fb == ["sourdough starter"]
+
+    # Also test: restore pre-forget archive -> reimport unrelated JSONL purges B's feedback too!
+    shutil.copy2(pre_forget_db, vault / "sessions.sqlite3")
+    jl_c = tmp_path / "c.jsonl"
+    jl_c.write_text(
+        json.dumps({"session_id": "sC", "started_at": "2027-01-01T10:15:00Z", "messages": [{"id": "c1", "role": "user", "content": "Unrelated bicycle maintenance"}]}),
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(vault, jl_c)
+    assert b"CrimsonFinch772" not in (vault / "sessions.sqlite3").read_bytes()
+
+    # P1: Lock archive -> forget sA -> unlock -> forget unrelated fact MUST drain pending scrub cleanly!
+    v_drain = tmp_path / "drain_v"
+    init_instance(v_drain, name="drain_v", principal="Alex Rivera", scope="personal")
+    import_sessions_jsonl(v_drain, jl)
+    adapter.record_session_feedback(v_drain, a_text, "import:sB")
+    ledger.remember(v_drain, "Temporary unrelated note.", key="misc.note", value="BlueNotebook88", confirmed=True)
+    lk = sqlite3.connect(str(v_drain / "sessions.sqlite3"), timeout=0.1)
+    lk.isolation_level = None
+    lk.execute("BEGIN EXCLUSIVE")
+    try:
+        f_locked = ledger.forget(v_drain, "import:sA", reason="user_forget")
+        assert f_locked["erasure_proof"]["pending_session_scrubs"] >= 1
+    finally:
+        lk.execute("ROLLBACK")
+        lk.close()
+    f_unrel = ledger.forget(v_drain, "misc.note", reason="user_forget")
+    assert f_unrel["erasure_proof"]["pending_session_scrubs"] == 0
+    assert f_unrel["erasure_proof"]["verified_zero_bytes"] is True
+    assert b"CrimsonFinch772" not in (v_drain / "sessions.sqlite3").read_bytes()
+    q_ok = sessions_query(v_drain, "SELECT id FROM sessions")
+    assert q_ok["count"] == 1
+
+    # P1: Lock archive -> forget sA -> unlock -> sync BEFORE retrying sA -> retry sA MUST verify with canaries > 0!
+    for lock_sql in ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"):
+        v_sync = tmp_path / f"sync_retry_{lock_sql.split()[1]}"
+        init_instance(v_sync, name="sync_retry", principal="Alex Rivera", scope="personal")
+        import_sessions_jsonl(v_sync, jl)
+        adapter.record_session_feedback(v_sync, a_text, "import:sB")
+        lk2 = sqlite3.connect(str(v_sync / "sessions.sqlite3"), timeout=0.1)
+        lk2.isolation_level = None
+        lk2.execute(lock_sql)
+        try:
+            f_l2 = ledger.forget(v_sync, "import:sA", reason="user_forget")
+            assert f_l2["erasure_proof"]["pending_session_scrubs"] >= 1
+        finally:
+            lk2.execute("ROLLBACK")
+            lk2.close()
+        sync_sessions(v_sync, roots=empty_roots, force=True)
+        f_retry = ledger.forget(v_sync, "import:sA", reason="user_forget")
+        assert f_retry["erasure_proof"]["erasure_status"] == "verified"
+        assert f_retry["erasure_proof"]["verified_zero_bytes"] is True
+        assert f_retry["erasure_proof"]["canaries_checked"] > 0
+        assert f_retry["erasure_proof"]["pending_session_scrubs"] == 0
+        assert b"CrimsonFinch772" not in (v_sync / "sessions.sqlite3").read_bytes()
+
+
+def test_v11_pass3_interrupted_fk_migration_and_triple_twins(tmp_path: Path):
+    """P1: Interrupted FK migration with leftover `session_feedback_new` recovers; P1: `[X,X,X] -> forget #1 -> [X.,X,X]` keeps 2 survivors."""
+    import sqlite3
+    from brill_brain.sessions.store import _connect_rw, get_session, sessions_query
+
+    # 1. Interrupted FK migration recovery
+    v_mig = tmp_path / "mig_vault"
+    init_instance(v_mig, name="mig_vault", principal="Alex Rivera", scope="personal")
+    jl = tmp_path / "m.jsonl"
+    jl.write_text(
+        json.dumps({"session_id": "s1", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "Regular notes"}]}),
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(v_mig, jl)
+    # Simulate old ON DELETE CASCADE schema + crashed partial `session_feedback_new` table
+    raw_con = sqlite3.connect(str(v_mig / "sessions.sqlite3"))
+    raw_con.executescript(
+        """
+        DROP TABLE session_feedback;
+        CREATE TABLE session_feedback (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query_text TEXT NOT NULL,
+            session_fk TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO session_feedback (query_text, session_fk, created_at) VALUES ('saved query', 'import:s1', '2027-01-01T10:00:00Z');
+        CREATE TABLE session_feedback_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query_text TEXT NOT NULL,
+            session_fk TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    raw_con.commit()
+    raw_con.close()
+
+    con_ok = _connect_rw(v_mig)
+    try:
+        assert con_ok.execute("PRAGMA foreign_key_list(session_feedback)").fetchall() == []
+        rows = [str(r[0]) for r in con_ok.execute("SELECT query_text FROM session_feedback").fetchall()]
+        assert rows == ["saved query"]
+        leftover = con_ok.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_feedback_new'"
+        ).fetchone()
+        assert leftover is None
+    finally:
+        con_ok.close()
+
+    # 2. Triple exact twins `[X, X, X] -> forget #1 -> [X., X, X] -> [X, X, X]` preserves 2 survivors!
+    for use_dup_id in (True, False):
+        vt = tmp_path / f"triple_{use_dup_id}"
+        init_instance(vt, name="triple", principal="Alex Rivera", scope="personal")
+        x = "Harbour ferry leaves at 0745 sharp"
+        t1 = "2027-01-01T08:00:00Z"
+
+        def _msg(content: str) -> dict:
+            d = {"role": "user", "content": content, "timestamp": t1}
+            if use_dup_id:
+                d["id"] = "dup"
+            return d
+
+        f_j = vt / "t.jsonl"
+        f_j.write_text(
+            json.dumps({"session_id": "s3", "started_at": t1, "messages": [_msg(x), _msg(x), _msg(x)]}) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(vt, f_j)
+        ledger.remember(
+            vt,
+            "Ferry departs 0745.",
+            key="ferry.time",
+            value="0745",
+            source_text=x,
+            source_location="import:s3#1",
+            confirmed=True,
+        )
+        fg = ledger.forget(vt, "ferry.time", purge_sessions="linked", reason="user_forget")
+        assert fg["erasure_proof"]["turns_scrubbed"] == 1
+        assert len(get_session(vt, "import:s3")["item"]["messages"]) == 2
+
+        # Reimport `[X., X, X]` -> edited #1 suppressed, BOTH unchanged twins survive!
+        f_j.write_text(
+            json.dumps({"session_id": "s3", "started_at": t1, "messages": [_msg(x + "."), _msg(x), _msg(x)]}) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(vt, f_j)
+        after_edit = [m["content"] for m in get_session(vt, "import:s3")["item"]["messages"]]
+        assert after_edit == [x, x]
+        assert sessions_query(vt, "SELECT content FROM messages")["count"] == 2
+
+        # Replay `[X, X, X]` -> STILL 2 survivors (never resurrects 3rd, never drops to 1)!
+        f_j.write_text(
+            json.dumps({"session_id": "s3", "started_at": t1, "messages": [_msg(x), _msg(x), _msg(x)]}) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(vt, f_j)
+        after_replay = [m["content"] for m in get_session(vt, "import:s3")["item"]["messages"]]
+        assert after_replay == [x, x]
+        assert sessions_query(vt, "SELECT content FROM messages")["count"] == 2
+
+

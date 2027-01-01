@@ -8,6 +8,7 @@ and refreshes OVERVIEW.md.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import secrets
@@ -249,6 +250,31 @@ def _enforce_remember_slot_cutoff(
             raise LedgerError("ERR_TOMBSTONED_REPLAY: pre-deletion valid_from replay to a forgotten slot is blocked")
     if eff_source_type != "user_direct" or not confirmed or is_tentative:
         raise LedgerError("ERR_TOMBSTONED_REPLAY: re-populating a forgotten slot requires a confirmed user_direct write")
+
+
+def _call_forget_session(
+    forget_session_fn,
+    instance_dir: str | Path,
+    sid: str,
+    *,
+    extra_canaries: list[str] | tuple[str, ...] = (),
+    hmac_key: bytes | None = None,
+    target_hmacs: dict[int, set[str]] | None = None,
+) -> dict:
+    """Call `forget_session`, passing feedback-scrub kwargs only if supported (preserves 2-arg monkeypatch compat)."""
+    try:
+        params = inspect.signature(forget_session_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "extra_canaries" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return forget_session_fn(
+            instance_dir,
+            sid,
+            extra_canaries=extra_canaries,
+            hmac_key=hmac_key,
+            target_hmacs=target_hmacs,
+        )
+    return forget_session_fn(instance_dir, sid)
 
 
 def _remove_vault_adapter_checked(instance_dir: str | Path) -> bool:
@@ -1352,7 +1378,8 @@ def _finalize_forget_everywhere(
                         pe_canaries_live: list[str] = []
                         if pe_tsid:
                             pe_canaries_live = collect_session_canaries(root, pe_tsid)
-                            f_res_p = forget_session(
+                            f_res_p = _call_forget_session(
+                                forget_session,
                                 root,
                                 pe_tsid,
                                 extra_canaries=_filter_erasure_canaries(pe_canaries_live),
@@ -1436,8 +1463,9 @@ def _finalize_forget_everywhere(
                     has_whole = any("#" not in ref for ref in pe_refs)
                     has_explicit = any("#" in ref for ref in pe_refs)
                     # Pre-Pass-7 pending whole-links lacked whole_link_hmacs_by_sid: NEVER pass global pe_hmacs to them!
-                    legacy_unknown_whole = bool(has_whole and not isinstance(pe_whole_raw, dict))
-                    if has_whole and not pe_hmacs and not has_explicit:
+                    # A direct session forget (`pe_tsid` set) is NOT an unknown legacy whole-link!
+                    legacy_unknown_whole = bool((not pe_tsid) and has_whole and not isinstance(pe_whole_raw, dict))
+                    if (not pe_tsid) and has_whole and not pe_hmacs and not has_explicit:
                         if pe.get("has_unverifiable_trivial") or isinstance(pe_whole_raw, dict):
                             # Known trivial whole-link (nothing non-trivial to scrub): drain cleanly and report not_checked!
                             has_unverifiable_trivial = True
@@ -1453,7 +1481,8 @@ def _finalize_forget_everywhere(
                         has_unverifiable_trivial = True
                     if pe_tsid:
                         pe_canaries_l = collect_session_canaries(root, pe_tsid)
-                        f_res_l = forget_session(
+                        f_res_l = _call_forget_session(
+                            forget_session,
                             root,
                             pe_tsid,
                             extra_canaries=_filter_erasure_canaries(pe_canaries_l),
@@ -1658,6 +1687,7 @@ def _finalize_forget_everywhere(
         rcon = connect_rw(root)
         try:
             matching_phrase_vals = _filter_erasure_canaries([*raw_canaries, *extra_scrubbed_matching]) if mode == "matching" else []
+            feedback_phrase_vals = _filter_erasure_canaries([*raw_canaries, *extra_scrubbed_all])
             linked_echo_by_sid: dict[str, list[str]] = {}
             if mode == "linked" and sessions_scrub_ok and linked_refs:
                 from brill_brain.sessions.store import session_has_surviving_match
@@ -1689,6 +1719,7 @@ def _finalize_forget_everywhere(
                 or recon_mirror_updates
                 or recon_th_mirror
                 or matching_phrase_vals
+                or feedback_phrase_vals
                 or linked_echo_by_sid
                 or retry_digit_echo_entries
             ):
@@ -1843,6 +1874,15 @@ def _finalize_forget_everywhere(
                         now=now,
                         include_plain_single_words=True,
                         session_fk="",
+                    )
+                if feedback_phrase_vals:
+                    record_erased_phrase_tombstones_in_tx(
+                        rcon,
+                        space=space,
+                        values=feedback_phrase_vals,
+                        now=now,
+                        include_plain_single_words=True,
+                        session_fk="__feedback__",
                     )
                 if linked_echo_by_sid:
                     for lsid, lvals in linked_echo_by_sid.items():
@@ -5027,6 +5067,15 @@ def forget(
                     now=now,
                     include_plain_single_words=True,
                 )
+            if cfg.scope in ("personal", "work") and (sess_canaries or cascaded_canaries):
+                record_erased_phrase_tombstones_in_tx(
+                    con,
+                    space=sess_space,
+                    values=_filter_erasure_canaries([*sess_canaries, *cascaded_canaries]),
+                    now=now,
+                    include_plain_single_words=True,
+                    session_fk="__feedback__",
+                )
             if cascaded_any_ledger:
                 ledger_scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending session-cascade ledger physical scrub")
                 con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
@@ -5100,6 +5149,14 @@ def forget(
                                     include_plain_single_words=True,
                                     session_fk="",
                                 )
+                            record_erased_phrase_tombstones_in_tx(
+                                ucon,
+                                space=sess_space,
+                                values=_filter_erasure_canaries(sess_canaries),
+                                now=now,
+                                include_plain_single_words=True,
+                                session_fk="__feedback__",
+                            )
                             ucon.commit()
                         finally:
                             ucon.close()
@@ -5117,7 +5174,8 @@ def forget(
             except Exception:
                 fb_hmac_key = None
                 fb_prior_hmacs = {}
-            fres = forget_session(
+            fres = _call_forget_session(
+                forget_session,
                 instance_dir,
                 sid,
                 extra_canaries=_filter_erasure_canaries([*sess_canaries, *cascaded_canaries]),
@@ -5126,6 +5184,21 @@ def forget(
             )
             if fres.get("scrubbed_texts"):
                 sess_canaries = list(dict.fromkeys([*sess_canaries, *(fres.get("scrubbed_texts") or ())]))
+                if cfg.scope in ("personal", "work"):
+                    fb_tcon = connect_rw(instance_dir)
+                    try:
+                        fb_tcon.execute("BEGIN IMMEDIATE")
+                        record_erased_phrase_tombstones_in_tx(
+                            fb_tcon,
+                            space=sess_space,
+                            values=_filter_erasure_canaries(fres.get("scrubbed_texts") or ()),
+                            now=now,
+                            include_plain_single_words=True,
+                            session_fk="__feedback__",
+                        )
+                        fb_tcon.commit()
+                    finally:
+                        fb_tcon.close()
             phys_ok = bool(fres.get("physical_scrub_complete", False))
             sess_override = {
                 "sessions_scrubbed": int(fres.get("sessions_scrubbed", 1 if phys_ok else 0)),
@@ -5135,6 +5208,8 @@ def forget(
                 "physical_scrub_complete": phys_ok,
                 "target_session_id": sid,
             }
+            if fb_prior_hmacs:
+                sess_override["verify_canary_hmacs"] = fb_prior_hmacs
             # If caller explicitly asked purge_sessions="matching" or "all" (or recovered a pending matching session forget)
             # on a dedicated vault, also scrub duplicate/matching turns across other sessions!
             if eff_sess_purge in ("matching", "all") and cfg.scope in ("personal", "work"):
