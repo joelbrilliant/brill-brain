@@ -599,21 +599,49 @@ def _decode_workspace_uri(raw: str) -> str:
     if not s:
         return ""
     if s.lower().startswith("file:"):
-        parsed = urlparse(s)
+        try:
+            parsed = urlparse(s)
+        except ValueError:
+            return ""
         return unquote(parsed.path or "").strip()
     return s
 
 
 def _is_valid_workspace_uri_or_path(raw: str) -> bool:
-    """Return True only for explicit file: URIs with absolute paths or explicit absolute/home paths."""
+    """Return True only for explicit local file: URIs (no foreign netloc) or explicit absolute/current-user paths."""
     s = str(raw or "").strip()
-    if not s or s.startswith("{") or s.startswith("["):
+    if not s or s.startswith("{") or s.startswith("[") or "\x00" in s:
         return False
     if s.lower().startswith("file:"):
-        parsed = urlparse(s)
+        try:
+            parsed = urlparse(s)
+        except ValueError:
+            return False
+        netloc = str(parsed.netloc or "").strip().lower()
+        if netloc not in ("", "localhost"):
+            return False
         decoded_path = unquote(parsed.path or "").strip()
-        return bool(decoded_path.startswith("/") or (len(decoded_path) >= 3 and decoded_path[1] == ":" and decoded_path[2] in ("/", "\\")))
-    return bool(s.startswith("/") or s.startswith("~") or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\")))
+        if not decoded_path or "\x00" in decoded_path:
+            return False
+        return bool(
+            decoded_path.startswith("/")
+            or (
+                len(decoded_path) >= 3
+                and decoded_path[0].isalpha()
+                and decoded_path[1] == ":"
+                and decoded_path[2] in ("/", "\\")
+                and not decoded_path[2:].startswith("//")
+            )
+        )
+    if "://" in s:
+        return False
+    if s.startswith("/"):
+        return True
+    if s == "~" or s.startswith("~/"):
+        return True
+    if len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("/", "\\") and not s[2:].startswith("//"):
+        return True
+    return False
 
 
 def _parse_workspace_uris(raw_val: object) -> tuple[str, ...]:

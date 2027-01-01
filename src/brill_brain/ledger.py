@@ -39,6 +39,7 @@ from brill_brain.store import (
     record_erased_phrase_tombstones_in_tx,
     record_raw_phrase_hmacs_in_tx,
     save_unlinked_forget_hint,
+    slot_stem_token_macs_in_tx,
     slot_token_macs_in_tx,
     tombstone_content_hashes_for_lookup,
     update_pending_session_scrub,
@@ -442,13 +443,16 @@ def _scan_decoded_dbs_for_canaries(
     """Scan decoded SQLite rows across brain.sqlite3, sessions.sqlite3, and OVERVIEW.md (catches >4KB overflow pages & retry HMACs)."""
     from brill_brain.sessions.store import (
         _compile_canary_matchers,
+        _compile_canary_phrase_tokens,
         _text_hits_erased_phrase,
+        _text_matches_canary_tokens,
         scan_sessions_decoded_for_canaries,
     )
 
     matchers = _compile_canary_matchers(canaries)
+    canary_tok_seqs = _compile_canary_phrase_tokens(canaries)
     has_hmacs = bool(hmac_key is not None and canary_hmacs)
-    if not matchers and not has_hmacs:
+    if not matchers and not canary_tok_seqs and not has_hmacs:
         return 0, []
     total_hits = 0
     hit_files: list[str] = []
@@ -478,8 +482,10 @@ def _scan_decoded_dbs_for_canaries(
             for r in rows:
                 for val in r:
                     for s in _expand_decoded_scan_values(val):
-                        if (matchers and any(rx.search(s) for rx in matchers)) or (
-                            has_hmacs and _text_hits_erased_phrase(s, hmac_key, canary_hmacs or {})
+                        if (
+                            (matchers and any(rx.search(s) for rx in matchers))
+                            or (canary_tok_seqs and _text_matches_canary_tokens(s, canary_tok_seqs))
+                            or (has_hmacs and _text_hits_erased_phrase(s, hmac_key, canary_hmacs or {}))
                         ):
                             ledger_hits += 1
                             break
@@ -765,6 +771,7 @@ def _finalize_forget_everywhere(
 
         purged_sids: list[str] = []
         forgotten_turns: list[tuple[str, str, str]] = []
+        renamed_aliases: list[tuple[str, str, str, str]] = []
         clear_tomb_hashes: list[tuple[str, str]] = []
         extra_scrubbed_all: list[str] = []
         extra_scrubbed_matching: list[str] = []
@@ -834,10 +841,12 @@ def _finalize_forget_everywhere(
                                 extra_scrubbed_matching.extend(pe_canaries_live)
                         has_explicit_m = any("#" in r for r in pe_refs)
                         if not pe_hmacs and not pe_canaries_live and not has_explicit_m:
-                            # Known trivial-only matching entry (e.g. standalone whole-link 'true' with needs_substring_scan=False):
-                            # drain cleanly and report not_checked without permanently blocking searches!
-                            if not needs_sub and (pe.get("has_unverifiable_trivial") or isinstance(pe_whole_raw_m, dict)):
-                                has_unverifiable_trivial = True
+                            # Known trivial-only OR empty no-op matching entry (e.g. standalone whole-link 'true' or
+                            # repeated forget of an already-forgotten row with needs_substring_scan=False):
+                            # drain cleanly without permanently blocking searches!
+                            if not needs_sub and (pe.get("has_unverifiable_trivial") or isinstance(pe_whole_raw_m, dict) or not pe_refs):
+                                if pe.get("has_unverifiable_trivial") or isinstance(pe_whole_raw_m, dict):
+                                    has_unverifiable_trivial = True
                                 if pe_gen:
                                     prior_clearable_gens.add(pe_gen)
                             elif pe_gen:
@@ -875,6 +884,7 @@ def _finalize_forget_everywhere(
                         scrubbed_turn_ids.extend(pres.get("scrubbed_turn_ids") or ())
                         purged_sids.extend(pres.get("purged_session_ids") or ())
                         forgotten_turns.extend(pres.get("forgotten_turn_records") or ())
+                        renamed_aliases.extend(pres.get("renamed_turn_aliases") or ())
                         clear_tomb_hashes.extend(pres.get("clear_tombstone_hashes") or ())
                         extra_scrubbed_all.extend(pres.get("scrubbed_texts") or ())
                         extra_scrubbed_matching.extend(pres.get("scrubbed_texts") or ())
@@ -892,7 +902,8 @@ def _finalize_forget_everywhere(
                         has_unverifiable_trivial = True
                     has_whole = any("#" not in ref for ref in pe_refs)
                     has_explicit = any("#" in ref for ref in pe_refs)
-                    legacy_unknown_whole = bool(has_whole and not pe_hmacs and not isinstance(pe_whole_raw, dict))
+                    # Pre-Pass-7 pending whole-links lacked whole_link_hmacs_by_sid: NEVER pass global pe_hmacs to them!
+                    legacy_unknown_whole = bool(has_whole and not isinstance(pe_whole_raw, dict))
                     if has_whole and not pe_hmacs and not has_explicit:
                         if pe.get("has_unverifiable_trivial") or isinstance(pe_whole_raw, dict):
                             # Known trivial whole-link (nothing non-trivial to scrub): drain cleanly and report not_checked!
@@ -905,6 +916,8 @@ def _finalize_forget_everywhere(
                                 prior_lost_gens.add(pe_gen)
                         continue
                     eff_pe_refs = [r for r in pe_refs if "#" in r] if legacy_unknown_whole else pe_refs
+                    if legacy_unknown_whole:
+                        has_unverifiable_trivial = True
                     if pe_tsid:
                         f_res_l = forget_session(root, pe_tsid)
                         sessions_scrub_ok = bool(sessions_scrub_ok and f_res_l.get("physical_scrub_complete", False))
@@ -947,6 +960,7 @@ def _finalize_forget_everywhere(
                         scrubbed_turn_ids.extend(pres.get("scrubbed_turn_ids") or ())
                         purged_sids.extend(pres.get("purged_session_ids") or ())
                         forgotten_turns.extend(pres.get("forgotten_turn_records") or ())
+                        renamed_aliases.extend(pres.get("renamed_turn_aliases") or ())
                         clear_tomb_hashes.extend(pres.get("clear_tombstone_hashes") or ())
                         p_unlinked = list(pres.get("unlinked_session_matches") or ())
                         unlinked_session_matches.extend(p_unlinked)
@@ -1004,6 +1018,7 @@ def _finalize_forget_everywhere(
                 scrubbed_turn_ids.extend(sres.get("scrubbed_turn_ids") or ())
                 purged_sids.extend(sres.get("purged_session_ids") or ())
                 forgotten_turns.extend(sres.get("forgotten_turn_records") or ())
+                renamed_aliases.extend(sres.get("renamed_turn_aliases") or ())
                 clear_tomb_hashes.extend(sres.get("clear_tombstone_hashes") or ())
                 scrubbed_turn_set = set(scrubbed_turn_ids)
                 purged_sids_set = set(purged_sids)
@@ -1072,13 +1087,21 @@ def _finalize_forget_everywhere(
                     # Mirror ALL erased msg_keys from sessions.sqlite3.forgotten_messages into brain.sqlite3.content_tombstones
                     # so renamed turns purged during an intervening import never resurrect after a ledger-only backup restore!
                     existing_ft_keys = {(t[0], t[1]) for t in forgotten_turns}
+                    renamed_orig_keys = {(ra[0], ra[1]) for ra in renamed_aliases}
+                    renamed_new_keys = {(ra[0], ra[2]) for ra in renamed_aliases}
                     for fm_all in scon_bf.execute(
                         "SELECT session_fk, msg_key, content_sha256 FROM forgotten_messages"
                     ).fetchall():
                         sf_m = str(fm_all["session_fk"] or "")
                         mk_m = str(fm_all["msg_key"] or "")
                         ch_m = str(fm_all["content_sha256"] or "")
-                        if sf_m and mk_m and (sf_m, mk_m) not in existing_ft_keys:
+                        if (
+                            sf_m
+                            and mk_m
+                            and (sf_m, mk_m) not in existing_ft_keys
+                            and (sf_m, mk_m) not in renamed_orig_keys
+                            and (sf_m, mk_m) not in renamed_new_keys
+                        ):
                             mirrored_ch = "" if ch_m == "_sibling_kept_" else ch_m
                             if (sf_m, mirrored_ch) in set(clear_tomb_hashes):
                                 mirrored_ch = ""
@@ -1118,19 +1141,39 @@ def _finalize_forget_everywhere(
                             safe_v = [v for v in filt_d_all if not session_has_surviving_match(root, lsid, canaries=[v])]
                             if safe_v:
                                 linked_echo_by_sid[lsid] = safe_v
-            if purged_sids or forgotten_turns or clear_tomb_hashes or backfill_turn_hashes or matching_phrase_vals or linked_echo_by_sid or retry_digit_echo_entries:
+            if purged_sids or forgotten_turns or renamed_aliases or clear_tomb_hashes or backfill_turn_hashes or matching_phrase_vals or linked_echo_by_sid or retry_digit_echo_entries:
+                from brill_brain.sessions.store import _msg_key_h8 as _sess_msg_key_h8, _split_tomb_hashes as _split_sess_tomb_hashes
+
+                def _merge_ch(existing_ch: str, add_ch: str) -> str:
+                    parts = _split_sess_tomb_hashes(existing_ch)
+                    for item in _split_sess_tomb_hashes(add_ch):
+                        if item not in parts:
+                            parts.append(item)
+                    return ",".join(parts)
+
+                def _strip_ch(existing_ch: str, rm_ch: str) -> str:
+                    parts = [p for p in _split_sess_tomb_hashes(existing_ch) if p != rm_ch]
+                    return ",".join(parts)
+
                 rcon.execute("BEGIN IMMEDIATE")
                 for c_sid, c_hash in clear_tomb_hashes:
                     c_pref = f"{c_sid}#"
-                    rcon.execute(
+                    c_rows = rcon.execute(
                         """
-                        UPDATE content_tombstones
-                        SET content_sha256 = ''
+                        SELECT rowid, content_sha256 FROM content_tombstones
                         WHERE space = ? AND target_type = 'session'
-                          AND (target_id = ? OR substr(target_id, 1, length(?)) = ?) AND content_sha256 = ?
+                          AND (target_id = ? OR substr(target_id, 1, length(?)) = ?) AND content_sha256 != ''
                         """,
-                        (space, c_sid, c_pref, c_pref, c_hash),
-                    )
+                        (space, c_sid, c_pref, c_pref),
+                    ).fetchall()
+                    for crow in c_rows:
+                        old_c = str(crow["content_sha256"] or "")
+                        new_c = _strip_ch(old_c, c_hash)
+                        if new_c != old_c:
+                            rcon.execute(
+                                "UPDATE content_tombstones SET content_sha256 = ? WHERE rowid = ?",
+                                (new_c, int(crow[0])),
+                            )
                 for bf_hash, bf_sp, bf_tid in backfill_turn_hashes:
                     rcon.execute(
                         """
@@ -1151,33 +1194,77 @@ def _finalize_forget_everywhere(
                         """,
                         (psid, reason_code, actor, now, space, psid),
                     )
+                for r_sid, orig_mk, new_mk, r_chash in renamed_aliases:
+                    # Transfer the 1-turn hash budget from orig_mk -> new_mk|from:<h8(orig_mk)> so restore NEVER double-deletes!
+                    orig_tid = f"{r_sid}#key:{quote(orig_mk, safe=':_-.')}"
+                    orig_at = f"{orig_tid}@"
+                    orig_pipe = f"{orig_tid}|"
+                    rcon.execute(
+                        """
+                        UPDATE content_tombstones
+                        SET content_sha256 = ''
+                        WHERE space = ? AND target_type = 'session'
+                          AND (target_id = ? OR substr(target_id, 1, length(?)) = ? OR substr(target_id, 1, length(?)) = ?)
+                        """,
+                        (space, orig_tid, orig_at, orig_at, orig_pipe, orig_pipe),
+                    )
+                    new_tid_base = f"{r_sid}#key:{quote(new_mk, safe=':_-.')}"
+                    new_tid_alias = f"{new_tid_base}|from:{_sess_msg_key_h8(orig_mk)}"
+                    new_at = f"{new_tid_base}@"
+                    new_pipe = f"{new_tid_base}|"
+                    ex_new = rcon.execute(
+                        """
+                        SELECT rowid, content_sha256 FROM content_tombstones
+                        WHERE space = ? AND target_type = 'session'
+                          AND (target_id = ? OR substr(target_id, 1, length(?)) = ? OR substr(target_id, 1, length(?)) = ?)
+                        """,
+                        (space, new_tid_base, new_at, new_at, new_pipe, new_pipe),
+                    ).fetchall()
+                    if ex_new:
+                        if r_chash:
+                            for erow in ex_new:
+                                merged_v = _merge_ch(str(erow["content_sha256"] or ""), r_chash)
+                                rcon.execute("UPDATE content_tombstones SET content_sha256 = ? WHERE rowid = ?", (merged_v, int(erow[0])))
+                    else:
+                        rcon.execute(
+                            """
+                            INSERT INTO content_tombstones (
+                                space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
+                            ) VALUES (?, 'session', ?, ?, NULL, ?, ?, ?)
+                            """,
+                            (space, new_tid_alias, r_chash, reason_code, actor, now),
+                        )
                 for tsid, tmkey, tchash in forgotten_turns:
                     tid_full = f"{tsid}#key:{quote(tmkey, safe=':_-.')}" if tmkey else tsid
                     tid_at = f"{tid_full}@"
-                    if tchash:
+                    tid_pipe = f"{tid_full}|"
+                    ex_rows = rcon.execute(
+                        """
+                        SELECT rowid, content_sha256 FROM content_tombstones
+                        WHERE space = ? AND target_type = 'session'
+                          AND (target_id = ? OR substr(target_id, 1, length(?)) = ? OR substr(target_id, 1, length(?)) = ?)
+                        """,
+                        (space, tid_full, tid_at, tid_at, tid_pipe, tid_pipe),
+                    ).fetchall()
+                    if ex_rows:
+                        if tchash:
+                            for erow in ex_rows:
+                                old_c = str(erow["content_sha256"] or "")
+                                merged_c = _merge_ch(old_c, tchash)
+                                if merged_c != old_c:
+                                    rcon.execute(
+                                        "UPDATE content_tombstones SET content_sha256 = ? WHERE rowid = ?",
+                                        (merged_c, int(erow[0])),
+                                    )
+                    else:
                         rcon.execute(
                             """
-                            UPDATE content_tombstones
-                            SET content_sha256 = ?
-                            WHERE space = ? AND target_type = 'session'
-                              AND (target_id = ? OR substr(target_id, 1, length(?)) = ?) AND content_sha256 = ''
+                            INSERT INTO content_tombstones (
+                                space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
+                            ) VALUES (?, 'session', ?, ?, NULL, ?, ?, ?)
                             """,
-                            (tchash, space, tid_full, tid_at, tid_at),
+                            (space, tid_full, tchash, reason_code, actor, now),
                         )
-                    rcon.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        )
-                        SELECT ?, 'session', ?, ?, NULL, ?, ?, ?
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM content_tombstones
-                            WHERE space = ? AND target_type = 'session'
-                              AND (target_id = ? OR substr(target_id, 1, length(?)) = ?)
-                        )
-                        """,
-                        (space, tid_full, tchash, reason_code, actor, now, space, tid_full, tid_at, tid_at),
-                    )
                 if matching_phrase_vals:
                     record_erased_phrase_tombstones_in_tx(
                         rcon,
@@ -3743,6 +3830,15 @@ def _redact_fact_in_tx(
             """,
             (fspace, f"__slotmacs__:{fkey}", sm_f, reason_code, actor, now),
         )
+    sm_f_stem = slot_stem_token_macs_in_tx(con, fkey)
+    if sm_f_stem:
+        con.execute(
+            """
+            INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at)
+            VALUES (?, 'fact', ?, '', ?, ?, ?, ?)
+            """,
+            (fspace, f"__slotmacs_stem__:{fkey}", sm_f_stem, reason_code, actor, now),
+        )
     for eh in sorted(extra_hashes):
         con.execute(
             """
@@ -3892,6 +3988,15 @@ def _redact_record_in_tx(
             VALUES (?, 'record', ?, '', ?, ?, ?, ?)
             """,
             (rspace, f"__slotmacs__:{rid}", sm_r, reason_code, actor, now),
+        )
+    sm_r_stem = slot_stem_token_macs_in_tx(con, eff_slot)
+    if sm_r_stem:
+        con.execute(
+            """
+            INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at)
+            VALUES (?, 'record', ?, '', ?, ?, ?, ?)
+            """,
+            (rspace, f"__slotmacs_stem__:{rid}", sm_r_stem, reason_code, actor, now),
         )
     for eh in sorted(extra_hashes):
         con.execute(
@@ -4672,7 +4777,15 @@ def forget(
                                 needs_substring_scan=True,
                                 canary_hmacs=hint_pairs_f,
                             )
-                if pending_sess_gen is None and has_sessions_archive and (linked_refs or purge_mode != "linked"):
+                if (
+                    pending_sess_gen is None
+                    and has_sessions_archive
+                    and (
+                        linked_refs
+                        or purge_mode == "all"
+                        or (purge_mode == "matching" and (filt_canaries_f or followup_hmacs_f or fact_val_trivial))
+                    )
+                ):
                     c_hmacs_f = compute_canary_hmacs_in_tx(con, filt_canaries_f)
                     if followup_hmacs_f:
                         for tc_fh, s_fh in followup_hmacs_f.items():
@@ -4818,7 +4931,15 @@ def forget(
                                 needs_substring_scan=True,
                                 canary_hmacs=hint_pairs_r,
                             )
-                if pending_sess_gen is None and has_sessions_archive and (linked_refs or purge_mode != "linked"):
+                if (
+                    pending_sess_gen is None
+                    and has_sessions_archive
+                    and (
+                        linked_refs
+                        or purge_mode == "all"
+                        or (purge_mode == "matching" and (filt_canaries_r or followup_hmacs_r or rec_val_trivial))
+                    )
+                ):
                     c_hmacs_r = compute_canary_hmacs_in_tx(con, filt_canaries_r)
                     if followup_hmacs_r:
                         for tc_rh, s_rh in followup_hmacs_r.items():
