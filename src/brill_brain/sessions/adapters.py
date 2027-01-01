@@ -604,6 +604,18 @@ def _decode_workspace_uri(raw: str) -> str:
     return s
 
 
+def _is_valid_workspace_uri_or_path(raw: str) -> bool:
+    """Return True only for explicit file: URIs with absolute paths or explicit absolute/home paths."""
+    s = str(raw or "").strip()
+    if not s or s.startswith("{") or s.startswith("["):
+        return False
+    if s.lower().startswith("file:"):
+        parsed = urlparse(s)
+        decoded_path = unquote(parsed.path or "").strip()
+        return bool(decoded_path.startswith("/") or (len(decoded_path) >= 3 and decoded_path[1] == ":" and decoded_path[2] in ("/", "\\")))
+    return bool(s.startswith("/") or s.startswith("~") or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\")))
+
+
 def _parse_workspace_uris(raw_val: object) -> tuple[str, ...]:
     """Parse Antigravity conversation_summaries.workspace_uris cleanly and fail-closed on malformed/secret data."""
     if raw_val is None:
@@ -623,19 +635,15 @@ def _parse_workspace_uris(raw_val: object) -> tuple[str, ...]:
         if not isinstance(loaded, list):
             return (UNSAFE_CWD_SENTINEL,)
         for item in loaded:
-            if not isinstance(item, str):
-                # Fail closed on malformed/unexpected workspace metadata objects so excluded URIs can never slip past!
+            if not isinstance(item, str) or not _is_valid_workspace_uri_or_path(item):
+                # Fail closed on non-string, relative, or stringified-JSON workspace entries so excluded URIs can never slip past!
                 return (UNSAFE_CWD_SENTINEL,)
             decoded = _decode_workspace_uri(item)
             _record_cwd(decoded, observed, seen)
-    elif s.startswith("{"):
-        # Fail closed on JSON object metadata (e.g. {"uri": "file:///Work/secret"}).
-        return (UNSAFE_CWD_SENTINEL,)
-    else:
-        # Bare non-JSON string must be an explicit file: URI or absolute/home path; otherwise fail closed!
-        if not (s.lower().startswith("file:") or s.startswith("/") or s.startswith("~") or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"))):
-            return (UNSAFE_CWD_SENTINEL,)
+    elif _is_valid_workspace_uri_or_path(s):
         _record_cwd(_decode_workspace_uri(s), observed, seen)
+    else:
+        return (UNSAFE_CWD_SENTINEL,)
     return tuple(observed)
 
 

@@ -39,6 +39,7 @@ from brill_brain.store import (
     record_erased_phrase_tombstones_in_tx,
     record_raw_phrase_hmacs_in_tx,
     save_unlinked_forget_hint,
+    slot_token_macs_in_tx,
     tombstone_content_hashes_for_lookup,
     update_pending_session_scrub,
     update_pending_session_scrub_hmacs_in_tx,
@@ -583,9 +584,11 @@ def _scan_live_vault_files(
 
 def _strip_ref_hmac(ref: str) -> str:
     clean = str(ref or "").strip()
-    if "|hmac:" in clean:
-        return clean.split("|hmac:", 1)[0]
-    return clean
+    if "|" not in clean:
+        return clean
+    parts = clean.split("|")
+    kept = [parts[0], *(p for p in parts[1:] if not p.strip().startswith("hmac:"))]
+    return "|".join(kept)
 
 
 def _mirror_linked_turn_tombstones_in_tx(
@@ -597,18 +600,23 @@ def _mirror_linked_turn_tombstones_in_tx(
     actor: str,
     now: str,
 ) -> None:
-    """Persist durable partial-turn tombstones (including precomputed keyed turn content HMAC) inside the ledger forget tx."""
+    """Persist durable partial-turn tombstones (including precomputed keyed turn content HMAC & |sib: tags) inside the ledger forget tx."""
     for ref in linked_refs:
         raw = str(ref or "").strip()
         if "#key:" not in raw:
             continue
         chash = ""
-        clean = raw
-        if "|hmac:" in raw:
-            clean, raw_mac = raw.split("|hmac:", 1)
-            raw_mac = raw_mac.strip()
-            if raw_mac:
-                chash = f"hmac:{raw_mac}"
+        parts = raw.split("|")
+        kept_parts = [parts[0]]
+        for tag in parts[1:]:
+            t = tag.strip()
+            if t.startswith("hmac:"):
+                raw_mac = t[5:].strip()
+                if raw_mac:
+                    chash = f"hmac:{raw_mac}"
+            elif t:
+                kept_parts.append(t)
+        clean = "|".join(kept_parts)
         if chash:
             con.execute(
                 """
@@ -800,7 +808,13 @@ def _finalize_forget_everywhere(
                         if mode != "matching":
                             # Never escalate an explicit linked forget to matching; leave pending.
                             continue
-                        if bool(pe.get("substring_scan_lost")) or (not pe_hmacs and not pe_tsid):
+                        if pe.get("has_unverifiable_trivial"):
+                            has_unverifiable_trivial = True
+                        pe_whole_raw_m = pe.get("whole_link_hmacs_by_sid")
+                        if isinstance(pe_whole_raw_m, dict) and any(not wp for wp in pe_whole_raw_m.values()):
+                            has_unverifiable_trivial = True
+                        needs_sub = bool(pe.get("needs_substring_scan", True))
+                        if bool(pe.get("substring_scan_lost")) or (needs_sub and not pe_hmacs and not pe_tsid):
                             if pe_gen:
                                 prior_lost_gens.add(pe_gen)
                             continue
@@ -818,29 +832,56 @@ def _finalize_forget_everywhere(
                             if pe_canaries_live:
                                 extra_scrubbed_all.extend(pe_canaries_live)
                                 extra_scrubbed_matching.extend(pe_canaries_live)
-                        if pe_hmacs or pe_canaries_live or pe_refs:
-                            pres = scrub_sessions_for_forget(
-                                root,
-                                linked_refs=pe_refs,
-                                canary_values=pe_canaries_live,
-                                purge_mode="matching",
-                                hmac_key=vault_hmac_key,
-                                target_hmacs=pe_hmacs,
-                            )
-                            sessions_scrub_ok = bool(sessions_scrub_ok and pres.get("physical_scrub_complete", True))
-                            turns_scrubbed += int(pres.get("turns_scrubbed", 0))
-                            scrubbed_sids_set.update(pres.get("scrubbed_session_ids") or ())
-                            scrubbed_turn_ids.extend(pres.get("scrubbed_turn_ids") or ())
-                            purged_sids.extend(pres.get("purged_session_ids") or ())
-                            forgotten_turns.extend(pres.get("forgotten_turn_records") or ())
-                            extra_scrubbed_all.extend(pres.get("scrubbed_texts") or ())
-                            extra_scrubbed_matching.extend(pres.get("scrubbed_texts") or ())
-                            remaining_messages = int(pres.get("remaining_messages", 0))
-                            _merge_hmac_maps(verify_canary_hmacs, pe_hmacs)
-                            if pe_gen:
-                                prior_clearable_gens.add(pe_gen)
-                        elif pe_gen:
-                            prior_lost_gens.add(pe_gen)
+                        has_explicit_m = any("#" in r for r in pe_refs)
+                        if not pe_hmacs and not pe_canaries_live and not has_explicit_m:
+                            # Known trivial-only matching entry (e.g. standalone whole-link 'true' with needs_substring_scan=False):
+                            # drain cleanly and report not_checked without permanently blocking searches!
+                            if not needs_sub and (pe.get("has_unverifiable_trivial") or isinstance(pe_whole_raw_m, dict)):
+                                has_unverifiable_trivial = True
+                                if pe_gen:
+                                    prior_clearable_gens.add(pe_gen)
+                            elif pe_gen:
+                                prior_lost_gens.add(pe_gen)
+                            continue
+                        pe_whole_map_m: dict[str, dict[int, set[str]]] | None = None
+                        if isinstance(pe_whole_raw_m, dict):
+                            pe_whole_map_m = {
+                                str(wsid): _hmac_pairs_to_map(wpairs)
+                                for wsid, wpairs in pe_whole_raw_m.items()
+                                if wsid
+                            }
+                        pe_legacy_seq_map_m: dict[str, dict[int, set[str]]] | None = None
+                        if isinstance(pe.get("legacy_seq_hmacs_by_ref"), dict):
+                            pe_legacy_seq_map_m = {
+                                str(lref): _hmac_pairs_to_map(lpairs)
+                                for lref, lpairs in pe["legacy_seq_hmacs_by_ref"].items()
+                                if lref
+                            }
+                        pres = scrub_sessions_for_forget(
+                            root,
+                            linked_refs=pe_refs,
+                            canary_values=pe_canaries_live,
+                            purge_mode="matching",
+                            hmac_key=vault_hmac_key,
+                            target_hmacs=pe_hmacs,
+                            whole_link_hmacs_by_sid=pe_whole_map_m,
+                            legacy_seq_hmacs_by_ref=pe_legacy_seq_map_m,
+                        )
+                        sessions_scrub_ok = bool(sessions_scrub_ok and pres.get("physical_scrub_complete", True))
+                        if pres.get("legacy_positional_unverified"):
+                            has_unverifiable_trivial = True
+                        turns_scrubbed += int(pres.get("turns_scrubbed", 0))
+                        scrubbed_sids_set.update(pres.get("scrubbed_session_ids") or ())
+                        scrubbed_turn_ids.extend(pres.get("scrubbed_turn_ids") or ())
+                        purged_sids.extend(pres.get("purged_session_ids") or ())
+                        forgotten_turns.extend(pres.get("forgotten_turn_records") or ())
+                        clear_tomb_hashes.extend(pres.get("clear_tombstone_hashes") or ())
+                        extra_scrubbed_all.extend(pres.get("scrubbed_texts") or ())
+                        extra_scrubbed_matching.extend(pres.get("scrubbed_texts") or ())
+                        remaining_messages = int(pres.get("remaining_messages", 0))
+                        _merge_hmac_maps(verify_canary_hmacs, pe_hmacs)
+                        if pe_gen:
+                            prior_clearable_gens.add(pe_gen)
                         continue
 
                     # pe_mode == "linked": drain ONLY its own linked_refs + own target_hmacs (NEVER write phrase tombstones!)
@@ -850,7 +891,9 @@ def _finalize_forget_everywhere(
                     if isinstance(pe_whole_raw, dict) and any(not wp for wp in pe_whole_raw.values()):
                         has_unverifiable_trivial = True
                     has_whole = any("#" not in ref for ref in pe_refs)
-                    if has_whole and not pe_hmacs:
+                    has_explicit = any("#" in ref for ref in pe_refs)
+                    legacy_unknown_whole = bool(has_whole and not pe_hmacs and not isinstance(pe_whole_raw, dict))
+                    if has_whole and not pe_hmacs and not has_explicit:
                         if pe.get("has_unverifiable_trivial") or isinstance(pe_whole_raw, dict):
                             # Known trivial whole-link (nothing non-trivial to scrub): drain cleanly and report not_checked!
                             has_unverifiable_trivial = True
@@ -861,6 +904,7 @@ def _finalize_forget_everywhere(
                             if pe_gen:
                                 prior_lost_gens.add(pe_gen)
                         continue
+                    eff_pe_refs = [r for r in pe_refs if "#" in r] if legacy_unknown_whole else pe_refs
                     if pe_tsid:
                         f_res_l = forget_session(root, pe_tsid)
                         sessions_scrub_ok = bool(sessions_scrub_ok and f_res_l.get("physical_scrub_complete", False))
@@ -870,7 +914,7 @@ def _finalize_forget_everywhere(
                             purged_sids.append(pe_tsid)
                         if f_res_l.get("scrubbed_texts"):
                             extra_scrubbed_all.extend(f_res_l.get("scrubbed_texts") or ())
-                    elif pe_refs:
+                    elif eff_pe_refs:
                         pe_whole_map: dict[str, dict[int, set[str]]] | None = None
                         if isinstance(pe_whole_raw, dict):
                             pe_whole_map = {
@@ -887,7 +931,7 @@ def _finalize_forget_everywhere(
                             }
                         pres = scrub_sessions_for_forget(
                             root,
-                            linked_refs=pe_refs,
+                            linked_refs=eff_pe_refs,
                             canary_values=(),
                             purge_mode="linked",
                             hmac_key=vault_hmac_key,
@@ -926,7 +970,7 @@ def _finalize_forget_everywhere(
                                     if safe_dp:
                                         retry_digit_echo_entries.append((str(lsid_p), safe_dp))
                             elif pe.get("digit_echo_hmacs"):
-                                for lsid_p in _linked_session_ids(pe_refs):
+                                for lsid_p in _linked_session_ids(eff_pe_refs):
                                     safe_dp = [
                                         pair for pair in (pe.get("digit_echo_hmacs") or ())
                                         if not session_has_surviving_match(root, str(lsid_p), hmac_key=vault_hmac_key, hmac_pairs=[pair])
@@ -935,7 +979,10 @@ def _finalize_forget_everywhere(
                                         retry_digit_echo_entries.append((lsid_p, safe_dp))
                     _merge_hmac_maps(verify_canary_hmacs, pe_hmacs)
                     if pe_gen:
-                        prior_clearable_gens.add(pe_gen)
+                        if legacy_unknown_whole:
+                            prior_lost_gens.add(pe_gen)
+                        else:
+                            prior_clearable_gens.add(pe_gen)
 
                 sres = scrub_sessions_for_forget(
                     root,
@@ -1022,6 +1069,21 @@ def _finalize_forget_everywhere(
                             bf_ch = str(fm_r["content_sha256"])
                             if (sid_e, bf_ch) not in set(clear_tomb_hashes):
                                 backfill_turn_hashes.append((bf_ch, str(etr["space"]), tid_e))
+                    # Mirror ALL erased msg_keys from sessions.sqlite3.forgotten_messages into brain.sqlite3.content_tombstones
+                    # so renamed turns purged during an intervening import never resurrect after a ledger-only backup restore!
+                    existing_ft_keys = {(t[0], t[1]) for t in forgotten_turns}
+                    for fm_all in scon_bf.execute(
+                        "SELECT session_fk, msg_key, content_sha256 FROM forgotten_messages"
+                    ).fetchall():
+                        sf_m = str(fm_all["session_fk"] or "")
+                        mk_m = str(fm_all["msg_key"] or "")
+                        ch_m = str(fm_all["content_sha256"] or "")
+                        if sf_m and mk_m and (sf_m, mk_m) not in existing_ft_keys:
+                            mirrored_ch = "" if ch_m == "_sibling_kept_" else ch_m
+                            if (sf_m, mirrored_ch) in set(clear_tomb_hashes):
+                                mirrored_ch = ""
+                            forgotten_turns.append((sf_m, mk_m, mirrored_ch))
+                            existing_ft_keys.add((sf_m, mk_m))
                 finally:
                     scon_bf.close()
         except sqlite3.Error:
@@ -1091,8 +1153,8 @@ def _finalize_forget_everywhere(
                     )
                 for tsid, tmkey, tchash in forgotten_turns:
                     tid_full = f"{tsid}#key:{quote(tmkey, safe=':_-.')}" if tmkey else tsid
+                    tid_at = f"{tid_full}@"
                     if tchash:
-                        tid_at = f"{tid_full}@"
                         rcon.execute(
                             """
                             UPDATE content_tombstones
@@ -1110,10 +1172,11 @@ def _finalize_forget_everywhere(
                         SELECT ?, 'session', ?, ?, NULL, ?, ?, ?
                         WHERE NOT EXISTS (
                             SELECT 1 FROM content_tombstones
-                            WHERE space = ? AND target_type = 'session' AND target_id = ?
+                            WHERE space = ? AND target_type = 'session'
+                              AND (target_id = ? OR substr(target_id, 1, length(?)) = ?)
                         )
                         """,
-                        (space, tid_full, tchash, reason_code, actor, now, space, tid_full),
+                        (space, tid_full, tchash, reason_code, actor, now, space, tid_full, tid_at, tid_at),
                     )
                 if matching_phrase_vals:
                     record_erased_phrase_tombstones_in_tx(
@@ -3671,6 +3734,15 @@ def _redact_fact_in_tx(
             """,
             (fspace, f"__slotbag__:{fkey}", bag_f, reason_code, actor, now),
         )
+    sm_f = slot_token_macs_in_tx(con, fkey)
+    if sm_f:
+        con.execute(
+            """
+            INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at)
+            VALUES (?, 'fact', ?, '', ?, ?, ?, ?)
+            """,
+            (fspace, f"__slotmacs__:{fkey}", sm_f, reason_code, actor, now),
+        )
     for eh in sorted(extra_hashes):
         con.execute(
             """
@@ -3811,6 +3883,15 @@ def _redact_record_in_tx(
             VALUES (?, 'record', ?, '', ?, ?, ?, ?)
             """,
             (rspace, f"__slotbag__:{rid}", bag_r, reason_code, actor, now),
+        )
+    sm_r = slot_token_macs_in_tx(con, eff_slot)
+    if sm_r:
+        con.execute(
+            """
+            INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at)
+            VALUES (?, 'record', ?, '', ?, ?, ?, ?)
+            """,
+            (rspace, f"__slotmacs__:{rid}", sm_r, reason_code, actor, now),
         )
     for eh in sorted(extra_hashes):
         con.execute(

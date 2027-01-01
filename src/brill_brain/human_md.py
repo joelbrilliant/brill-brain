@@ -51,6 +51,7 @@ from brill_brain.store import (
     migrate_legacy_unlinked_hints_in_tx,
     read_vault_hmac_key,
     record_erased_phrase_tombstones_in_tx,
+    slot_token_macs_in_tx,
     tombstone_content_hashes_for_lookup,
     utc_now,
 )
@@ -3417,6 +3418,16 @@ def commit_edit_apply(
                         """,
                         (sp, f"__slotbag__:{fkey}", bag_f_md, forget_reason_code, clean_actor, now),
                     )
+                sm_f_md = slot_token_macs_in_tx(con, fkey)
+                if sm_f_md:
+                    con.execute(
+                        """
+                        INSERT INTO content_tombstones (
+                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
+                        ) VALUES (?, 'fact', ?, '', ?, ?, ?, ?)
+                        """,
+                        (sp, f"__slotmacs__:{fkey}", sm_f_md, forget_reason_code, clean_actor, now),
+                    )
                 for eh in sorted(extra_f_hashes):
                     con.execute(
                         """
@@ -3567,6 +3578,16 @@ def commit_edit_apply(
                         ) VALUES (?, 'record', ?, '', ?, ?, ?, ?)
                         """,
                         (sp, f"__slotbag__:{rid}", bag_r_md, forget_reason_code, clean_actor, now),
+                    )
+                sm_r_md = slot_token_macs_in_tx(con, eff_slot_r)
+                if sm_r_md:
+                    con.execute(
+                        """
+                        INSERT INTO content_tombstones (
+                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
+                        ) VALUES (?, 'record', ?, '', ?, ?, ?, ?)
+                        """,
+                        (sp, f"__slotmacs__:{rid}", sm_r_md, forget_reason_code, clean_actor, now),
                     )
                 con.execute(
                     """

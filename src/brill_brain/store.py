@@ -206,6 +206,24 @@ def make_tombstone_content_hash_in_tx(con: sqlite3.Connection, text: str) -> str
     return compute_content_hmac(key_bytes, s)
 
 
+def slot_token_macs_in_tx(con: sqlite3.Connection, slot: str | None) -> str | None:
+    """Return a content-free per-vault keyed token-MAC set ('sm:<h16>,...') for O(N) arbitrary-length slot suppression."""
+    from brill_brain.truth import is_single_valued_slot, normalize_slot_bag_token, normalize_slug
+
+    clean = normalize_slug(slot)
+    if not clean or not is_single_valued_slot(clean):
+        return None
+    parts = sorted({normalize_slot_bag_token(p) for p in re.split(r"[._-]+", clean) if len(p) >= 2})
+    if len(parts) < 2:
+        return None
+    key_bytes = get_or_create_vault_hmac_key(con)
+    macs = sorted({
+        hmac.new(key_bytes, f"slottok:{p}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+        for p in parts
+    })
+    return "sm:" + ",".join(macs)
+
+
 def tombstone_content_hashes_for_lookup(con: sqlite3.Connection, text: str) -> list[str]:
     """Return candidate content tombstone digests (per-vault keyed HMAC + legacy SHA-256) for lookup."""
     from brill_brain.truth import is_trivial_scalar_value, normalize_content_hash

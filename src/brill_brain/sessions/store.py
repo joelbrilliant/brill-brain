@@ -4,6 +4,7 @@ and ledger-synced tombstoning for past sessions.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -154,15 +155,40 @@ def _connect_ro(instance_dir: str | Path) -> sqlite3.Connection | None:
 
 
 def _parse_key_spec(encoded_key_spec: str) -> tuple[str, str | None]:
-    """Decode `#key:<quote(mk)>[@<h12>][|hmac:<hex>]` into `(msg_key, content_hash12_or_None)`."""
+    """Decode `#key:<quote(mk)>[@<h12>][|sib:...][|hmac:<hex>]` into `(msg_key, content_hash12_or_None)`."""
     raw = str(encoded_key_spec or "")
-    if "|hmac:" in raw:
-        raw = raw.split("|hmac:", 1)[0]
+    if "|" in raw:
+        raw = raw.split("|", 1)[0]
     if "@" in raw:
         enc_mk, h_part = raw.rsplit("@", 1)
         if len(h_part) == 12 and all(ch in "0123456789abcdef" for ch in h_part):
             return unquote(enc_mk), h_part
     return unquote(raw), None
+
+
+def _parse_key_spec_meta(encoded_key_spec: str) -> tuple[tuple[str, str | None], str, frozenset[str]]:
+    """Parse `#key:` spec into `(spec, 'hmac:<hex>' or '', frozenset(sibling_mk_h8))`."""
+    raw = str(encoded_key_spec or "")
+    parts = raw.split("|")
+    spec = _parse_key_spec(parts[0])
+    hmac_val = ""
+    sibs: set[str] = set()
+    for tag in parts[1:]:
+        t = tag.strip()
+        if t.startswith("hmac:"):
+            mv = t[5:].strip()
+            if mv:
+                hmac_val = f"hmac:{mv}"
+        elif t.startswith("sib:"):
+            for sh in t[4:].split(","):
+                sh_c = sh.strip()
+                if sh_c:
+                    sibs.add(sh_c)
+    return spec, hmac_val, frozenset(sibs)
+
+
+def _msg_key_h8(msg_key: str) -> str:
+    return hashlib.sha256(str(msg_key or "").encode("utf-8")).hexdigest()[:8]
 
 
 def _turn_content_h12(role: str, content: str) -> str:
@@ -438,8 +464,8 @@ def _ledger_session_turn_specs_with_hashes(
     instance_dir: str | Path,
     *,
     sessions_con: sqlite3.Connection | None = None,
-) -> dict[str, list[tuple[tuple[str, str | None] | None, str]]]:
-    """Return per-session list of `(spec_or_None, content_sha256)` from brain.sqlite3.content_tombstones."""
+) -> dict[str, list[tuple[tuple[str, str | None] | None, str, frozenset[str]]]]:
+    """Return deduplicated per-session list of `(spec_or_None, content_sha256, sib_h8s)` from brain.sqlite3.content_tombstones."""
     try:
         cfg = load_config(instance_dir)
     except Exception:
@@ -458,7 +484,8 @@ def _ledger_session_turn_specs_with_hashes(
                     cleared_fgt_mkeys.setdefault(sfk_c, set()).add(mk_c)
         except sqlite3.OperationalError:
             pass
-    out: dict[str, list[tuple[tuple[str, str | None] | None, str]]] = {}
+    out: dict[str, list[tuple[tuple[str, str | None] | None, str, frozenset[str]]]] = {}
+    seen_canonical: dict[str, dict[tuple[str | None, str], int]] = {}
     try:
         lcon = connect_ledger_ro(instance_dir)
     except Exception:
@@ -476,14 +503,26 @@ def _ledger_session_turn_specs_with_hashes(
             if not sid_part:
                 continue
             spec_k: tuple[str, str | None] | None = None
+            sib_k: frozenset[str] = frozenset()
             if "#key:" in tid:
                 sid_k, key_part = tid.split("#key:", 1)
-                decoded_key, h12 = _parse_key_spec(key_part)
-                if sid_k and decoded_key:
-                    spec_k = (decoded_key, h12)
+                parsed_sp, _hm, parsed_sibs = _parse_key_spec_meta(key_part)
+                if sid_k and parsed_sp[0]:
+                    spec_k = parsed_sp
+                    sib_k = parsed_sibs
             if spec_k is not None and _key_spec_already_forgotten(spec_k, cleared_fgt_mkeys.get(sid_part, set())):
                 continue
-            out.setdefault(sid_part, []).append((spec_k, ch))
+            # Deduplicate `a` and `a@h12` rows for the exact same physical turn key so one forgotten turn never consumes two siblings!
+            canon_key = (spec_k[0] if spec_k is not None else None, ch)
+            sid_seen = seen_canonical.setdefault(sid_part, {})
+            if canon_key in sid_seen:
+                idx_old = sid_seen[canon_key]
+                old_sp, old_ch, old_sib = out[sid_part][idx_old]
+                merged_sp = old_sp if (old_sp and old_sp[1]) else spec_k
+                out[sid_part][idx_old] = (merged_sp, old_ch, old_sib | sib_k)
+                continue
+            sid_seen[canon_key] = len(out.get(sid_part, []))
+            out.setdefault(sid_part, []).append((spec_k, ch, sib_k))
     except sqlite3.OperationalError:
         pass
     finally:
@@ -559,7 +598,7 @@ def _purge_unpurged_session_turns_in_archive(
             entries_for_sid = spec_hash_entries.get(sid)
             used_fallback = False
             if entries_for_sid:
-                for sp_or_none, ch_e in entries_for_sid:
+                for sp_or_none, ch_e, sib_h8s in entries_for_sid:
                     if sp_or_none is not None and (
                         sp_or_none in matched_specs_pass1
                         or _key_spec_already_forgotten(sp_or_none, existing_fgt_mkeys)
@@ -568,6 +607,8 @@ def _purge_unpurged_session_turns_in_archive(
                     for mr in s_msgs:
                         mid_i = int(mr["id"])
                         if mid_i in direct_hit_ids:
+                            continue
+                        if sib_h8s and _msg_key_h8(str(mr["msg_key"] or "")) in sib_h8s:
                             continue
                         if _text_matches_turn_hashes(str(mr["content"] or ""), hmac_key, {ch_e}):
                             direct_hit_ids.add(mid_i)
@@ -2282,9 +2323,16 @@ def resolve_session_turn_ref_with_content(instance_dir: str | Path, raw_ref: str
             content = str(row["content"] or "")
             if mk and not contains_secret(mk):
                 h12 = _turn_content_h12(str(row["role"] or ""), content)
-                # Always return turn content so precomputed keyed HMAC supports renamed turns even with
-                # identical siblings (sibling preservation is enforced via direct_key_hit_ids & _sibling_kept_).
-                return f"{sid}#key:{quote(mk, safe=':_-.')}@{h12}", (content or None)
+                # Record short content-free hashes of any pre-existing identical sibling msg_keys so
+                # removing a promoted turn never deletes an untouched pre-existing sibling, while renaming
+                # a promoted turn to a new key still matches cleanly!
+                sib_rows = con.execute(
+                    "SELECT msg_key FROM messages WHERE session_fk = ? AND content = ? AND msg_key != ?",
+                    (sid, content, mk),
+                ).fetchall()
+                sib_h8s = sorted({_msg_key_h8(str(r[0])) for r in sib_rows if r[0]})
+                sib_tag = f"|sib:{','.join(sib_h8s)}" if sib_h8s else ""
+                return f"{sid}#key:{quote(mk, safe=':_-.')}@{h12}{sib_tag}", (content or None)
     except sqlite3.Error:
         pass
     finally:
@@ -2437,6 +2485,11 @@ def session_has_surviving_match(
     finally:
         con.close()
     matchers = _compile_canary_matchers(canaries) if canaries else []
+    phrase_tok_targets: list[tuple[str, ...]] = []
+    for c_val in canaries:
+        pt = truth.phrase_tokens(c_val)
+        if pt and not truth.is_trivial_scalar_value(c_val):
+            phrase_tok_targets.append(tuple(pt))
     hmap: dict[int, set[str]] = {}
     if hmac_key is not None and hmac_pairs:
         for p in hmac_pairs:
@@ -2447,6 +2500,15 @@ def session_has_surviving_match(
             continue
         if matchers and any(rx.search(txt) for rx in matchers):
             return True
+        if phrase_tok_targets:
+            txt_toks = truth.phrase_tokens(txt)
+            if txt_toks:
+                for tgt in phrase_tok_targets:
+                    n_t = len(tgt)
+                    if n_t <= len(txt_toks):
+                        for i in range(len(txt_toks) - n_t + 1):
+                            if tuple(txt_toks[i : i + n_t]) == tgt:
+                                return True
         if hmap and _text_hits_erased_phrase(txt, hmac_key, hmap):
             return True
     return False
@@ -2474,25 +2536,6 @@ def scrub_sessions_for_forget(
       - 'all': purge every archived session/turn in this dedicated vault (for forget_all_in_space).
     """
     path = reject_vault_symlinks(instance_dir, SESSIONS_FILENAME)
-    if not path.is_file():
-        return {
-            "sessions_scrubbed": 0,
-            "turns_scrubbed": 0,
-            "scrubbed_session_ids": [],
-            "scrubbed_turn_ids": [],
-            "purged_session_ids": [],
-            "title_scrubbed_session_ids": [],
-            "forgotten_turn_records": [],
-            "clear_tombstone_hashes": [],
-            "legacy_positional_unverified": False,
-            "unlinked_session_matches": [],
-            "scrubbed_texts": [],
-            "scrubbed_texts_by_session": [],
-            "remaining_messages": 0,
-            "physical_scrub_complete": True,
-            "physical_scrub_detail": "absent",
-        }
-
     mode = str(purge_mode or "linked").strip().lower()
     if mode not in ("linked", "matching", "all"):
         raise ValueError(f"invalid purge_mode {purge_mode!r}; expected 'linked', 'matching', or 'all'")
@@ -2500,7 +2543,7 @@ def scrub_sessions_for_forget(
     whole_targets: set[str] = set()
     seq_targets: dict[str, set[int]] = {}
     key_targets: dict[str, set[tuple[str, str | None]]] = {}
-    key_ref_hmacs: dict[str, list[tuple[tuple[str, str | None], str]]] = {}
+    key_ref_hmac_dedup: dict[str, dict[tuple[tuple[str, str | None], str], set[str]]] = {}
     for ref in linked_refs:
         raw_ref_s = str(ref or "").strip()
         m = _SESSION_REF_RE.match(raw_ref_s)
@@ -2511,14 +2554,37 @@ def scrub_sessions_for_forget(
             whole_targets.add(sid)
         elif suffix.startswith("key:"):
             raw_kspec = suffix[4:]
-            parsed_spec = _parse_key_spec(raw_kspec)
+            parsed_spec, parsed_hmac, parsed_sibs = _parse_key_spec_meta(raw_kspec)
             key_targets.setdefault(sid, set()).add(parsed_spec)
-            if "|hmac:" in raw_kspec:
-                mac_part = raw_kspec.split("|hmac:", 1)[1].strip()
-                if mac_part:
-                    key_ref_hmacs.setdefault(sid, []).append((parsed_spec, f"hmac:{mac_part}"))
+            if parsed_hmac:
+                d_sid = key_ref_hmac_dedup.setdefault(sid, {})
+                d_sid.setdefault((parsed_spec, parsed_hmac), set()).update(parsed_sibs)
         else:
             seq_targets.setdefault(sid, set()).add(int(suffix))
+
+    key_ref_hmacs: dict[str, list[tuple[tuple[str, str | None], str, frozenset[str]]]] = {
+        sid_k: [(sp_k, hm_k, frozenset(sb_k)) for (sp_k, hm_k), sb_k in d_map.items()]
+        for sid_k, d_map in key_ref_hmac_dedup.items()
+    }
+
+    if not path.is_file():
+        return {
+            "sessions_scrubbed": 0,
+            "turns_scrubbed": 0,
+            "scrubbed_session_ids": [],
+            "scrubbed_turn_ids": [],
+            "purged_session_ids": [],
+            "title_scrubbed_session_ids": [],
+            "forgotten_turn_records": [],
+            "clear_tombstone_hashes": [],
+            "legacy_positional_unverified": bool(mode != "all" and seq_targets),
+            "unlinked_session_matches": [],
+            "scrubbed_texts": [],
+            "scrubbed_texts_by_session": [],
+            "remaining_messages": 0,
+            "physical_scrub_complete": True,
+            "physical_scrub_detail": "absent",
+        }
 
     matchers = _compile_canary_matchers(canary_values)
     has_target_hmacs = bool(hmac_key is not None and target_hmacs)
@@ -2661,7 +2727,7 @@ def scrub_sessions_for_forget(
                         (sid,),
                     ).fetchall()
                 }
-                for ref_spec, ref_chash in s_ref_hmacs:
+                for ref_spec, ref_chash, ref_sib_h8s in s_ref_hmacs:
                     if _key_spec_already_forgotten(ref_spec, already_fgt_mkeys):
                         if any(
                             str(mr["content"] or "")
@@ -2680,6 +2746,9 @@ def scrub_sessions_for_forget(
                     for mr in s_msgs:
                         mid_i = int(mr["id"])
                         if mid_i in direct_key_hit_ids or mid_i in fallback_hmac_hit_ids:
+                            continue
+                        if ref_sib_h8s and _msg_key_h8(str(mr["msg_key"] or "")) in ref_sib_h8s:
+                            # Pre-existing unpromoted sibling turn — NEVER treat as a rename of the deleted promoted turn!
                             continue
                         rc_i = str(mr["content"] or "")
                         if rc_i and not truth.is_trivial_scalar_value(rc_i) and compute_content_hmac(eff_hmac_key, rc_i) == ref_chash:
@@ -2702,23 +2771,17 @@ def scrub_sessions_for_forget(
                 in_legacy_seq = seq_i in s_seqs
                 if in_legacy_seq:
                     ref_k = f"{sid}#{seq_i}"
-                    seq_m = (
-                        legacy_seq_matchers_by_ref.get(ref_k, [])
-                        if legacy_seq_canaries_by_ref is not None
-                        else matchers
-                    )
-                    seq_hm = (
-                        legacy_seq_hmacs_by_ref.get(ref_k, {})
-                        if legacy_seq_hmacs_by_ref is not None
-                        else target_hmacs
-                    )
+                    # NEVER fall back to global batch matchers/target_hmacs for bare legacy #seq links:
+                    # require explicit per-ref matchers or HMACs so upgraded pending scrubs never delete unrelated turns!
+                    seq_m = legacy_seq_matchers_by_ref.get(ref_k, []) if legacy_seq_canaries_by_ref is not None else []
+                    seq_hm = legacy_seq_hmacs_by_ref.get(ref_k, {}) if legacy_seq_hmacs_by_ref is not None else {}
                     in_seq_canary = bool(
                         (seq_m and any(rx.search(raw_c) for rx in seq_m))
                         or (eff_hmac_key is not None and seq_hm and _text_hits_erased_phrase(raw_c, eff_hmac_key, seq_hm))
                     )
                 else:
                     in_seq_canary = False
-                if in_legacy_seq and (in_exact_key_link or in_seq_canary):
+                if in_legacy_seq and in_seq_canary:
                     matched_legacy_seqs.add(seq_i)
                 in_link = in_exact_key_link or (in_legacy_seq and in_seq_canary)
                 if in_link:
@@ -2775,10 +2838,6 @@ def scrub_sessions_for_forget(
             if title_canary_hit and not should_scrub_title and mode == "linked":
                 unlinked_matches.append(sid)
 
-            if not hit_msgs and not should_scrub_title:
-                continue
-
-            touched_sessions.add(sid)
             hit_ids = {int(mr["id"]) for mr in hit_msgs}
             rem_msgs = [mr for mr in s_msgs if int(mr["id"]) not in hit_ids]
             surviving_hashes: set[str] = set()
@@ -2788,6 +2847,16 @@ def scrub_sessions_for_forget(
                     h_r = compute_content_hmac(eff_hmac_key, rc_r) if eff_hmac_key is not None else truth.normalize_content_hash(rc_r)
                     if h_r:
                         surviving_hashes.add(h_r)
+            # Clear any pre-edit or removed-turn ref_chash matching a surviving identical sibling so it is never hidden or deleted!
+            if surviving_hashes and s_ref_hmacs:
+                for _sp_r, ref_ch_r, _sib_r in s_ref_hmacs:
+                    if ref_ch_r in surviving_hashes:
+                        clear_tombstone_hashes.append((sid, ref_ch_r))
+
+            if not hit_msgs and not should_scrub_title:
+                continue
+
+            touched_sessions.add(sid)
 
             for mr in hit_msgs:
                 raw_c = str(mr["content"] or "")
@@ -3085,6 +3154,7 @@ def _check_ledger_lifecycle_suppression(
             sp_params,
         ).fetchall()
         tomb_subj_hashes: set[str] = set()
+        tomb_slot_mac_sets: list[frozenset[str]] = []
         for tr in tomb_rows:
             ttype = str(tr["target_type"] or "")
             raw_tid = str(tr["target_id"] or "")
@@ -3098,13 +3168,37 @@ def _check_ledger_lifecycle_suppression(
                     tomb_hashes.add(ch)
             sh = str(tr["subject_hash"] or "")
             if sh:
-                tomb_subj_hashes.add(sh)
+                if sh.startswith("sm:"):
+                    sm_parts = frozenset(x for x in sh[3:].split(",") if x)
+                    if len(sm_parts) >= 2:
+                        tomb_slot_mac_sets.append(sm_parts)
+                else:
+                    tomb_subj_hashes.add(sh)
             tid = raw_tid
-            for prefix in ("__retired__:", "__hist__:", "__slotbag__:"):
+            for prefix in ("__retired__:", "__hist__:", "__slotbag__:", "__slotmacs__:"):
                 if tid.startswith(prefix):
                     tid = tid[len(prefix):]
             if ttype == "fact" and "." in tid and _slot_matches_query(tid, q_dotted, q_forms, has_first_person=has_first_person):
                 return True, set(), {}, hmac_key, hmacs_global, hmacs_by_session
+
+        # Exact O(N) keyed token-MAC set check: handles arbitrary slot lengths (6+ tokens), stopwords like 'on' in
+        # 'on-call', and arbitrary query lengths (20+ tokens with scattered slot terms) with zero combinatorics!
+        if tomb_slot_mac_sets and hmac_key is not None:
+            q_all_norm: set[str] = set()
+            for raw_pt in (*truth.phrase_tokens(query), *q_ordered_tokens):
+                if len(raw_pt) >= 2:
+                    q_all_norm.add(truth.normalize_slot_bag_token(raw_pt))
+                    q_all_norm.add(raw_pt.lower())
+            if has_first_person:
+                for pref in _SELF_SLOT_PREFIXES:
+                    q_all_norm.add(truth.normalize_slot_bag_token(pref))
+            q_slot_macs = {
+                hmac.new(hmac_key, f"slottok:{t}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+                for t in q_all_norm
+            }
+            for sm_set in tomb_slot_mac_sets:
+                if sm_set.issubset(q_slot_macs):
+                    return True, set(), {}, hmac_key, hmacs_global, hmacs_by_session
 
         if tomb_subj_hashes:
             proj_ids = {"general"}
