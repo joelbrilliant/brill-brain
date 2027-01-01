@@ -1135,6 +1135,7 @@ def init_instance(
                 """,
                 (pid, eff_space, pid, title, desc),
             )
+        get_or_create_vault_hmac_key(con)
         con.commit()
     finally:
         con.close()

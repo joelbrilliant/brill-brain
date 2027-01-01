@@ -556,13 +556,42 @@ def _load_unsynced_reconciled_tombstones(
                     dst.update(str(x).strip() for x in loaded if str(x).strip())
             except ValueError:
                 pass
+        if tk == "__scrubbed_title__" and not aliases and not sibs and not hashes and ths:
+            title_hashes_out.setdefault((sid, ""), set()).update(ths)
+            timestamps[(sid, tk)] = str(r["updated_at"] or "")
+            continue
         if tk and (aliases or sibs or hashes):
             updates[(sid, tk)] = (aliases, sibs, hashes)
         if ths:
-            title_hashes_out[(sid, tk)] = ths
+            title_hashes_out.setdefault((sid, tk), set()).update(ths)
         if tk or ths:
             timestamps[(sid, tk)] = str(r["updated_at"] or "")
     return updates, timestamps, title_hashes_out
+
+
+def _save_session_vault_hmac_key_in_tx(con: sqlite3.Connection, hmac_key: bytes | None) -> None:
+    """Mirror the per-vault HMAC key into sessions.sqlite3.maintenance_state so pre-key ledger restores stay verifiable."""
+    if not hmac_key:
+        return
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO maintenance_state (key, value, updated_at) VALUES ('vault_hmac_key', ?, ?)",
+            (hmac_key.hex(), utc_now()),
+        )
+    except sqlite3.OperationalError:
+        pass
+
+
+def _read_session_vault_hmac_key(con: sqlite3.Connection | None) -> bytes | None:
+    if con is None:
+        return None
+    try:
+        row = con.execute("SELECT value FROM maintenance_state WHERE key = 'vault_hmac_key'").fetchone()
+        if row and row[0]:
+            return bytes.fromhex(str(row[0]))
+    except (sqlite3.OperationalError, ValueError):
+        pass
+    return None
 
 
 def _mark_reconciled_tombstones_synced(
@@ -655,6 +684,7 @@ def _mirror_reconciled_updates_to_ledger(
     legacy_title_folds: list[tuple[str, str, list[str]]] = (),
     title_hashes_by_sid: dict[tuple[str, str], set[str]] | None = None,
     missing_keys: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
+    session_hmac_key: bytes | None = None,
     now: str | None = None,
 ) -> tuple[bool, str]:
     """Persist reconciled aliases, sibling guards, observed post-edit hashes, scrubbed title hashes, and legacy folds durably into brain.sqlite3.
@@ -678,14 +708,34 @@ def _mirror_reconciled_updates_to_ledger(
         _upsert_session_title_tombstone_in_tx,
         _upsert_session_turn_tombstone_in_tx,
     )
+    from brill_brain.store import ensure_maintenance_table
 
     ts = now or utc_now()
+    has_keyed_digests = bool(
+        th_map
+        or any(h.startswith("hmac:") for _al, _sb, hs in updates_by_sid.values() for h in hs)
+    )
     try:
         lcon = connect_ledger_rw(instance_dir)
     except Exception as exc:
         return False, str(exc)
     try:
         lcon.execute("BEGIN IMMEDIATE")
+        ledger_hmac_key = read_vault_hmac_key(lcon)
+        if has_keyed_digests:
+            if ledger_hmac_key is None:
+                if session_hmac_key is not None:
+                    ensure_maintenance_table(lcon)
+                    lcon.execute(
+                        "INSERT OR IGNORE INTO maintenance_state (key, value, updated_at) VALUES ('vault_hmac_key', ?, ?)",
+                        (session_hmac_key.hex(), ts),
+                    )
+                else:
+                    lcon.rollback()
+                    return False, "target ledger is missing vault_hmac_key required to verify mirrored HMAC tombstones"
+            elif session_hmac_key is not None and ledger_hmac_key != session_hmac_key:
+                lcon.rollback()
+                return False, "vault_hmac_key mismatch between brain.sqlite3 and sessions.sqlite3"
         for f_sid, parent_tk, bare_alias_mk in legacy_folds:
             p_base = f"{f_sid}#key:{quote(parent_tk, safe=':_-.')}"
             p_at = f"{p_base}@"
@@ -1129,6 +1179,13 @@ def _load_session_turn_tombstones_from_con(
                 for tk, ent in s_map.items()
             ):
                 sids_needing_recovery.append(sid)
+        try:
+            seq_row = sessions_con.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'messages'"
+            ).fetchone()
+            msg_seq_counter = int(seq_row[0]) if (seq_row is not None and seq_row[0] is not None) else 0
+        except sqlite3.OperationalError:
+            msg_seq_counter = 0
         for sid in sids_needing_recovery:
             try:
                 srow_meta = sessions_con.execute(
@@ -1136,7 +1193,7 @@ def _load_session_turn_tombstones_from_con(
                     (sid,),
                 ).fetchone()
                 surv_rows = sessions_con.execute(
-                    "SELECT seq, msg_key, role, content, timestamp FROM messages WHERE session_fk = ? ORDER BY seq ASC",
+                    "SELECT id, seq, msg_key, role, content, timestamp FROM messages WHERE session_fk = ? ORDER BY seq ASC",
                     (sid,),
                 ).fetchall()
             except sqlite3.OperationalError:
@@ -1221,6 +1278,18 @@ def _load_session_turn_tombstones_from_con(
                             non_jsonl_reimported = True
                 known_sib_absent = bool(ent["sibs"] and not any(smk_h8 in ent["sibs"] for smk_h8, _ in h12_matches))
                 has_seq_gap = [int(r["seq"]) for r in surv_rows] != list(range(1, len(surv_rows) + 1))
+                max_msg_id = max(int(r["id"]) for r in surv_rows)
+                has_deleted_tail_id = False
+                if not has_seq_gap and msg_seq_counter > max_msg_id:
+                    try:
+                        next_id_row = sessions_con.execute(
+                            "SELECT 1 FROM messages WHERE id = ? LIMIT 1",
+                            (max_msg_id + 1,),
+                        ).fetchone()
+                        has_deleted_tail_id = (next_id_row is None)
+                    except sqlite3.OperationalError:
+                        has_deleted_tail_id = False
+                was_deleted_in_place = has_seq_gap or has_deleted_tail_id
                 is_untouched_legacy_post_forget = (
                     not orig_mk_present
                     and matched_fm_key is not None
@@ -1230,9 +1299,7 @@ def _load_session_turn_tombstones_from_con(
                 )
                 rec_hs: set[str] = set()
                 rec_sbs: set[str] = set()
-                if is_untouched_legacy_post_forget and (
-                    has_seq_gap or (not ent["sibs"] and len(h12_matches) == 1)
-                ):
+                if is_untouched_legacy_post_forget and was_deleted_in_place:
                     for smk_h8, scont in h12_matches:
                         rh = compute_content_hmac(eff_hmac_key, scont)
                         if rh:
@@ -1412,7 +1479,7 @@ def reconcile_turn_tombstones(
 
 
 def _title_backed_by_turn(title: str, turn_content: str) -> bool:
-    """True ONLY when the entire title (minus trailing '...') matches whole token boundaries in turn_content."""
+    """True ONLY when the entire title (minus trailing '...') matches whole Unicode word boundaries in turn_content."""
     t_norm = " ".join(wording.fold(str(title or "")).split())
     c_norm = " ".join(wording.fold(str(turn_content or "")).split())
     if not t_norm or not c_norm:
@@ -1420,8 +1487,8 @@ def _title_backed_by_turn(title: str, turn_content: str) -> bool:
     t_core = t_norm[:-3].rstrip() if t_norm.endswith("...") else t_norm
     if not t_core:
         return False
-    pre = r"(?<![a-z0-9])" if t_core[0].isalnum() else ""
-    suf = r"(?![a-z0-9])" if t_core[-1].isalnum() else ""
+    pre = r"(?<![^\W_])" if t_core[0].isalnum() else ""
+    suf = r"(?![^\W_])" if t_core[-1].isalnum() else ""
     return bool(re.search(f"{pre}{re.escape(t_core)}{suf}", c_norm))
 
 
@@ -1430,12 +1497,12 @@ def _title_has_scrubbed_only_token(
     hit_texts: list[str],
     rem_texts: list[str],
 ) -> bool:
-    """True if any non-trivial token in title appears in scrubbed turns and NOT as a whole token in surviving turns."""
+    """True if any non-stopword token (>=2 chars) in title appears in scrubbed turns and NOT as a whole token in surviving turns."""
     if not title or not hit_texts:
         return False
     t_toks = {
         w for w in wording.words(title)
-        if (len(w) >= 4 or (len(w) >= 3 and any(ch.isdigit() for ch in w))) and w not in wording.ASKING
+        if len(w) >= 2 and w not in wording.ASKING
     }
     if not t_toks:
         return False
@@ -1522,6 +1589,8 @@ def _ledger_session_guards(
         fgt_sessions = {str(r["target_id"]) for r in rows if r["target_id"]}
 
         hmac_key = read_vault_hmac_key(lcon)
+        if hmac_key is None and sessions_con is not None and not is_shared_vault:
+            hmac_key = _read_session_vault_hmac_key(sessions_con)
         tombstones_by_sid = _load_session_turn_tombstones_from_con(
             lcon,
             sessions_con=sessions_con,
@@ -2408,6 +2477,11 @@ def sync_sessions(
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
         for (th_sid, th_tk), th_set in unsynced_th.items():
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
+        if hmac_key is not None and _read_session_vault_hmac_key(con) is None:
+            con.execute("BEGIN IMMEDIATE")
+            _save_session_vault_hmac_key_in_tx(con, hmac_key)
+            con.commit()
+        session_hmac_key_saved = _read_session_vault_hmac_key(con)
 
         totals = sessions_status(instance_dir)
     finally:
@@ -2428,6 +2502,7 @@ def sync_sessions(
             legacy_title_folds=pending_ledger_title_folds,
             title_hashes_by_sid=pending_ledger_th,
             missing_keys=pending_missing_keys,
+            session_hmac_key=session_hmac_key_saved,
             now=now,
         )
         if ledger_sync_ok and unsynced_ts:
@@ -2951,6 +3026,11 @@ def import_sessions_jsonl(
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
         for (th_sid, th_tk), th_set in unsynced_th.items():
             pending_ledger_th.setdefault((th_sid, th_tk), set()).update(th_set)
+        if hmac_key is not None and _read_session_vault_hmac_key(con) is None:
+            con.execute("BEGIN IMMEDIATE")
+            _save_session_vault_hmac_key_in_tx(con, hmac_key)
+            con.commit()
+        session_hmac_key_saved = _read_session_vault_hmac_key(con)
 
         totals = sessions_status(instance_dir)
     finally:
@@ -2971,6 +3051,7 @@ def import_sessions_jsonl(
             legacy_title_folds=pending_ledger_title_folds,
             title_hashes_by_sid=pending_ledger_th,
             missing_keys=pending_missing_keys,
+            session_hmac_key=session_hmac_key_saved,
             now=now,
         )
         if ledger_sync_ok and unsynced_ts:
@@ -4084,6 +4165,8 @@ def scrub_sessions_for_forget(
     con = _connect_rw(instance_dir, timeout=timeout)
     try:
         con.execute("BEGIN IMMEDIATE")
+        if eff_hmac_key is not None:
+            _save_session_vault_hmac_key_in_tx(con, eff_hmac_key)
         recon_local_map = _load_reconciled_tombstones_map(con)
         sess_rows = con.execute("SELECT id, harness, title FROM sessions").fetchall()
         msgs_by_sess: dict[str, list[sqlite3.Row]] = {}
