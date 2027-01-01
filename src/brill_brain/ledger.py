@@ -1181,10 +1181,12 @@ def _finalize_forget_everywhere(
         # Mirror durable reconciled aliases/siblings from sessions.sqlite3.reconciled_tombstones (and any missing
         # hashes for legacy pre-HMAC tombstones) IN PLACE onto existing brain.sqlite3.content_tombstones rows!
         recon_mirror_updates: list[tuple[str, str, list[str], list[str], list[str]]] = []
+        recon_synced_ts: dict[tuple[str, str], str] = {}
         try:
             from brill_brain.sessions.store import (
                 _connect_ro as _connect_sess_ro,
                 _load_reconciled_tombstones_map as _load_sess_recon_map,
+                _load_unsynced_reconciled_tombstones as _load_sess_unsynced_recon,
                 _parse_key_spec as _parse_sess_key_spec,
             )
 
@@ -1192,6 +1194,7 @@ def _finalize_forget_everywhere(
             if scon_bf is not None:
                 try:
                     recon_map_bf = _load_sess_recon_map(scon_bf)
+                    _uns_bf, recon_synced_ts = _load_sess_unsynced_recon(scon_bf)
                     for (r_sid, r_tk), (r_al, r_sb, r_hs) in recon_map_bf.items():
                         if r_al or r_sb or r_hs:
                             recon_mirror_updates.append((r_sid, r_tk, sorted(r_hs), sorted(r_al), sorted(r_sb)))
@@ -1328,6 +1331,10 @@ def _finalize_forget_everywhere(
                             session_fk=lsid_r,
                         )
                 rcon.commit()
+                if recon_synced_ts:
+                    from brill_brain.sessions.store import _mark_reconciled_tombstones_synced
+
+                    _mark_reconciled_tombstones_synced(root, recon_synced_ts)
                 try:
                     rcon.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.OperationalError:

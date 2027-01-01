@@ -19,8 +19,9 @@ from urllib.parse import unquote, urlparse
 from brill_brain.truth import _SECRET_RES as SECRET_PATTERNS, contains_secret as _truth_contains_secret
 
 HARNESSES = ("claude", "codex", "grok", "hermes", "antigravity")
-ADAPTER_VERSION = 8  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
-VERIFIED_ANTIGRAVITY_ADAPTER_VERSION = 8  # Earliest version with strict fail-closed Antigravity workspace URI validation.
+ADAPTER_VERSION = 9  # Bump whenever extraction/title cleaning/cwd/scrubbing changes to refresh cached sessions.
+CURRENT_WORKSPACE_VERSION = 1  # Independent workspace provenance version (0 = legacy pre-Pass-14 lossy caches).
+VERIFIED_ANTIGRAVITY_ADAPTER_VERSION = 9  # Earliest version with strict fail-closed Antigravity workspace URI validation.
 UNSAFE_CWD_SENTINEL = "<redacted-cwd>"
 DIALOGUE_ROLES = ("user", "assistant")
 MAX_LINE_BYTES = 2 * 1024 * 1024
@@ -44,7 +45,7 @@ def _extract_explicit_msg_id(mapping: Mapping[str, object], *fields: str) -> str
 
 
 def _record_cwd(raw_val, observed: list[str], seen: set[str]) -> None:
-    """Record a cleaned cwd (preserving root '/'), substituting UNSAFE_CWD_SENTINEL on non-string or secret-shaped values."""
+    """Record a cleaned cwd (preserving POSIX '/' and Windows drive roots), using UNSAFE_CWD_SENTINEL on non-string or secret values."""
     if raw_val is None:
         return
     if not isinstance(raw_val, str):
@@ -53,7 +54,13 @@ def _record_cwd(raw_val, observed: list[str], seen: set[str]) -> None:
         raw_s = raw_val.strip()
         if not raw_s:
             return
-        rc = "/" if raw_s.rstrip("/") == "" else raw_s.rstrip("/")
+        if raw_s.rstrip("/") == "":
+            rc = "/"
+        elif len(raw_s) >= 3 and raw_s[0].isalpha() and raw_s[1] == ":" and raw_s[2] in ("/", "\\"):
+            trimmed_w = raw_s.rstrip("/\\")
+            rc = f"{raw_s[:2]}/" if len(trimmed_w) == 2 else trimmed_w
+        else:
+            rc = raw_s.rstrip("/")
         val = UNSAFE_CWD_SENTINEL if contains_secret(rc) else rc
     if val not in seen:
         seen.add(val)
@@ -178,6 +185,7 @@ class SessionDescriptor:
     adapter_version: int = ADAPTER_VERSION
     cwds: tuple[str, ...] = ()
     skip_reindex: bool = False
+    workspace_version: int = CURRENT_WORKSPACE_VERSION
 
 
 # Map from (source_path, native_or_full_session_id) OR source_path (for single-session files) -> descriptor.
@@ -314,7 +322,12 @@ def _joined(parts: list[str]) -> str:
 
 def _unchanged(known: Known, cache_key: str, path: Path, fingerprint: str) -> SessionDescriptor | None:
     prior = (known or {}).get(cache_key)
-    if prior is None or prior.fingerprint != fingerprint or prior.adapter_version < ADAPTER_VERSION:
+    if (
+        prior is None
+        or prior.fingerprint != fingerprint
+        or prior.adapter_version < ADAPTER_VERSION
+        or prior.workspace_version < CURRENT_WORKSPACE_VERSION
+    ):
         return None
     if "<t3_code_instructions>" in (prior.title or "").lower():
         return None
@@ -604,7 +617,10 @@ def _decode_workspace_uri(raw: str) -> str:
             parsed = urlparse(s)
         except ValueError:
             return ""
-        return unquote(parsed.path or "").strip()
+        decoded = unquote(parsed.path or "").strip()
+        if len(decoded) >= 4 and decoded[0] == "/" and decoded[1].isalpha() and decoded[2] == ":" and decoded[3] in ("/", "\\"):
+            decoded = decoded[1:]
+        return decoded
     return s
 
 
@@ -724,8 +740,12 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
         session_id = folder.name
         if summaries is None:
             prev = known.get(str(path)) if known else None
-            # Only preserve cached Antigravity sessions offline when indexed with strict fail-closed URI parsing (v8+).
-            if prev is not None and prev.adapter_version >= VERIFIED_ANTIGRAVITY_ADAPTER_VERSION:
+            # Only preserve cached Antigravity sessions offline when indexed with strict fail-closed workspace provenance.
+            if (
+                prev is not None
+                and prev.workspace_version >= CURRENT_WORKSPACE_VERSION
+                and prev.adapter_version >= VERIFIED_ANTIGRAVITY_ADAPTER_VERSION
+            ):
                 descriptors.append(
                     SessionDescriptor(
                         harness=prev.harness,
@@ -740,6 +760,7 @@ def discover_antigravity(root: Path, known: Known = None) -> list[SessionDescrip
                         adapter_version=prev.adapter_version,
                         cwds=prev.cwds,
                         skip_reindex=True,
+                        workspace_version=prev.workspace_version,
                     )
                 )
                 continue

@@ -8,6 +8,7 @@ import hmac
 import json
 import math
 import os
+import posixpath
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from brill_brain import truth, wording
 from brill_brain.config import load_config
 from brill_brain.sessions.adapters import (
     ADAPTER_VERSION,
+    CURRENT_WORKSPACE_VERSION,
     DIALOGUE_ROLES,
     MAX_LINE_BYTES,
     SECRET_PATTERNS as _SECRET_PATTERNS,
@@ -40,6 +42,7 @@ from brill_brain.sessions.adapters import (
     text_parts,
 )
 from brill_brain.store import (
+    _GENERIC_SLOT_LEAVES,
     SESSIONS_FILENAME,
     StoreError,
     complete_pending_physical_scrub,
@@ -72,7 +75,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     started_at        REAL NOT NULL DEFAULT 0,
     updated_at        REAL NOT NULL DEFAULT 0,
     message_count     INTEGER NOT NULL DEFAULT 0,
-    adapter_version   INTEGER NOT NULL DEFAULT 1
+    adapter_version   INTEGER NOT NULL DEFAULT 1,
+    workspace_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -104,6 +108,7 @@ CREATE TABLE IF NOT EXISTS reconciled_tombstones (
     alias_h16s_json TEXT NOT NULL DEFAULT '[]',
     sib_h8s_json    TEXT NOT NULL DEFAULT '[]',
     hashes_json     TEXT NOT NULL DEFAULT '[]',
+    ledger_synced   INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL,
     PRIMARY KEY (session_fk, tomb_key)
 );
@@ -150,9 +155,13 @@ def _connect_rw(instance_dir: str | Path, *, timeout: float = 5.0) -> sqlite3.Co
         con.execute("ALTER TABLE sessions ADD COLUMN adapter_version INTEGER NOT NULL DEFAULT 1")
     if "cwds_json" not in cols:
         con.execute("ALTER TABLE sessions ADD COLUMN cwds_json TEXT NOT NULL DEFAULT '[]'")
+    if "workspace_version" not in cols:
+        con.execute("ALTER TABLE sessions ADD COLUMN workspace_version INTEGER NOT NULL DEFAULT 0")
     rt_cols = {r[1] for r in con.execute("PRAGMA table_info(reconciled_tombstones)").fetchall()}
     if rt_cols and "hashes_json" not in rt_cols:
         con.execute("ALTER TABLE reconciled_tombstones ADD COLUMN hashes_json TEXT NOT NULL DEFAULT '[]'")
+    if rt_cols and "ledger_synced" not in rt_cols:
+        con.execute("ALTER TABLE reconciled_tombstones ADD COLUMN ledger_synced INTEGER NOT NULL DEFAULT 0")
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -306,6 +315,7 @@ class TurnTombstone:
     sib_h8s: frozenset[str] = frozenset()
     hashes: frozenset[str] = frozenset()
     from_h8s: frozenset[str] = frozenset()
+    allow_h12_fallback: bool = False
 
 
 def _turn_content_h12(role: str, content: str) -> str:
@@ -430,6 +440,77 @@ def _load_reconciled_tombstones_map(
     return out
 
 
+def _load_unsynced_reconciled_tombstones(
+    con: sqlite3.Connection,
+) -> tuple[dict[tuple[str, str], tuple[set[str], set[str], set[str]]], dict[tuple[str, str], str]]:
+    """Load all reconciled_tombstones rows with ledger_synced = 0 along with their CAS updated_at timestamps."""
+    updates: dict[tuple[str, str], tuple[set[str], set[str], set[str]]] = {}
+    timestamps: dict[tuple[str, str], str] = {}
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(reconciled_tombstones)").fetchall()}
+        if not cols:
+            return updates, timestamps
+        has_hashes = "hashes_json" in cols
+        has_synced = "ledger_synced" in cols
+        h_expr = "hashes_json" if has_hashes else "'[]' AS hashes_json"
+        where_clause = "WHERE ledger_synced = 0" if has_synced else ""
+        rows = con.execute(
+            f"SELECT session_fk, tomb_key, alias_h16s_json, sib_h8s_json, {h_expr}, updated_at "
+            f"FROM reconciled_tombstones {where_clause}"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return updates, timestamps
+    for r in rows:
+        sid = str(r["session_fk"] or "")
+        tk = str(r["tomb_key"] or "")
+        if not sid or not tk:
+            continue
+        aliases: set[str] = set()
+        sibs: set[str] = set()
+        hashes: set[str] = set()
+        for raw_j, dst in (
+            (r["alias_h16s_json"], aliases),
+            (r["sib_h8s_json"], sibs),
+            (r["hashes_json"], hashes),
+        ):
+            try:
+                loaded = json.loads(str(raw_j or "[]"))
+                if isinstance(loaded, list):
+                    dst.update(str(x).strip() for x in loaded if str(x).strip())
+            except ValueError:
+                pass
+        if aliases or sibs or hashes:
+            updates[(sid, tk)] = (aliases, sibs, hashes)
+        timestamps[(sid, tk)] = str(r["updated_at"] or "")
+    return updates, timestamps
+
+
+def _mark_reconciled_tombstones_synced(
+    instance_dir: str | Path,
+    synced_timestamps: dict[tuple[str, str], str],
+) -> None:
+    """CAS-mark reconciled_tombstones rows ledger_synced = 1 only when updated_at still matches the mirrored version."""
+    if not synced_timestamps:
+        return
+    try:
+        con = _connect_rw(instance_dir, timeout=2.0)
+    except Exception:
+        return
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        for (sid, tk), ts_val in synced_timestamps.items():
+            con.execute(
+                "UPDATE reconciled_tombstones SET ledger_synced = 1 WHERE session_fk = ? AND tomb_key = ? AND updated_at = ?",
+                (sid, tk, ts_val),
+            )
+        con.commit()
+    except sqlite3.Error:
+        if con.in_transaction:
+            con.rollback()
+    finally:
+        con.close()
+
+
 def _save_reconciled_tombstones_in_tx(
     con: sqlite3.Connection,
     *,
@@ -468,8 +549,8 @@ def _save_reconciled_tombstones_in_tx(
         con.execute(
             """
             INSERT OR REPLACE INTO reconciled_tombstones (
-                session_fk, tomb_key, alias_h16s_json, sib_h8s_json, hashes_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                session_fk, tomb_key, alias_h16s_json, sib_h8s_json, hashes_json, ledger_synced, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 0, ?)
             """,
             (sid, tk, json.dumps(merged_al), json.dumps(merged_sb), json.dumps(merged_hs), now),
         )
@@ -481,23 +562,28 @@ def _mirror_reconciled_updates_to_ledger(
     updates_by_sid: dict[tuple[str, str], tuple[set[str], set[str], set[str]]],
     legacy_folds: list[tuple[str, str, str]] = (),
     now: str | None = None,
-) -> None:
-    """Persist reconciled aliases, sibling guards, observed post-edit hashes, and legacy folds durably into brain.sqlite3."""
+) -> tuple[bool, str]:
+    """Persist reconciled aliases, sibling guards, observed post-edit hashes, and legacy folds durably into brain.sqlite3.
+
+    Returns `(True, "")` on durable commit (or when nothing needs mirroring) and `(False, reason)` on lock/write error.
+    """
     if not updates_by_sid and not legacy_folds:
-        return
-    try:
-        cfg = load_config(instance_dir)
-    except Exception:
-        return
-    if str(getattr(cfg, "scope", "shared") or "shared").strip().lower() not in ("personal", "work"):
-        return
+        return True, ""
+    toml_path = Path(instance_dir) / "brain.toml"
+    if toml_path.is_file():
+        try:
+            cfg = load_config(instance_dir)
+        except Exception as exc:
+            return False, str(exc)
+        if str(getattr(cfg, "scope", "shared") or "shared").strip().lower() not in ("personal", "work"):
+            return True, ""
     from brill_brain.ledger import _upsert_session_turn_tombstone_in_tx
 
     ts = now or utc_now()
     try:
         lcon = connect_ledger_rw(instance_dir)
-    except Exception:
-        return
+    except Exception as exc:
+        return False, str(exc)
     try:
         lcon.execute("BEGIN IMMEDIATE")
         for f_sid, parent_tk, bare_alias_mk in legacy_folds:
@@ -570,9 +656,11 @@ def _mirror_reconciled_updates_to_ledger(
                 insert_if_missing=False,
             )
         lcon.commit()
-    except sqlite3.Error:
+        return True, ""
+    except sqlite3.Error as exc:
         if lcon.in_transaction:
             lcon.rollback()
+        return False, str(exc)
     finally:
         lcon.close()
 
@@ -736,10 +824,20 @@ def _load_session_turn_tombstones_from_con(
             if sid in acc_order and rtk in acc_order[sid]:
                 acc_order[sid].remove(rtk)
 
-    # 3. Merge durable local reconciled_tombstones (alias_h16s, sib_h8s, observed post-edit hashes) into matching TurnTombstones
+    # 3. Merge durable local reconciled_tombstones (alias_h16s, sib_h8s, observed post-edit hashes) into matching TurnTombstones,
+    #    and queue any drift missing from brain.sqlite3 (covers 05f77ca upgrades, locked retries, and older-ledger restores).
     for (r_sid, r_tk), (r_al, r_sb, r_hs) in recon_map.items():
         s_map = acc.get(r_sid)
         if s_map and r_tk in s_map:
+            missing_al = r_al - s_map[r_tk]["aliases"]
+            missing_sb = r_sb - s_map[r_tk]["sibs"]
+            missing_hs = (r_hs - s_map[r_tk]["hashes"]) if not is_shared_vault else set()
+            if (missing_al or missing_sb or missing_hs) and collect_migrations is not None:
+                upd_map = collect_migrations.setdefault("updates", {})
+                slot = upd_map.setdefault((r_sid, r_tk), (set(), set(), set()))
+                slot[0].update(missing_al)
+                slot[1].update(missing_sb)
+                slot[2].update(missing_hs)
             s_map[r_tk]["aliases"].update(r_al)
             s_map[r_tk]["sibs"].update(r_sb)
             if not is_shared_vault:
@@ -776,14 +874,15 @@ def _load_session_turn_tombstones_from_con(
             _add_entry(sfk, fmk, (fmk, None), h_set, set(r_al), set(r_sb), set())
 
     # 5. Legacy sibling hash recovery (`115e9d2`, `a2c8931`, `c728d56`): those builds cleared content_sha256 to ''
-    #    when an identical surviving sibling `b` remained in sessions.sqlite3.messages! Recover BOTH the exact content
-    #    HMAC and `sib_h8s` from the surviving sibling matching `sib_h8s` or `@h12`!
+    #    when an identical surviving sibling `b` remained in sessions.sqlite3.messages! Always require exact `@h12`
+    #    parity so edited siblings (`b:Y`) NEVER pollute `hashes`, respect pre-existing `sib_h8s`, and only auto-mark
+    #    a surviving sibling when `len(h12_matches) == 1` (so restored `[z:X, b:X]` archives still purge `z:X`!).
     if sessions_con is not None and not is_shared_vault and eff_hmac_key is not None:
         sids_needing_recovery: list[str] = []
         for sid, s_map in acc.items():
             if any(
                 (not ent["hashes"])
-                and (ent["sibs"] or ent["has_h12"] or (sid, tk) in fm_sib_kept_keys)
+                and ent["has_h12"]
                 for tk, ent in s_map.items()
             ):
                 sids_needing_recovery.append(sid)
@@ -804,30 +903,37 @@ def _load_session_turn_tombstones_from_con(
                 sp = ent["spec"]
                 h12_want = sp[1] if (sp is not None and sp[1]) else None
                 orig_mk_want = sp[0] if sp is not None else tk
-                if not (ent["sibs"] or h12_want or (sid, tk) in fm_sib_kept_keys):
+                if not h12_want:
                     continue
-                rec_hs: set[str] = set()
-                rec_sbs: set[str] = set()
+                h12_matches: list[tuple[str, str]] = []
                 for sr in surv_rows:
                     smk = str(sr["msg_key"] or "")
                     srole = str(sr["role"] or "")
                     scont = str(sr["content"] or "")
-                    if not smk or not scont or truth.is_trivial_scalar_value(scont):
+                    if not smk or smk == orig_mk_want or not scont or truth.is_trivial_scalar_value(scont):
                         continue
-                    smk_h8 = _msg_key_h8(smk)
-                    is_sib = (
-                        (smk_h8 in ent["sibs"])
-                        or (
-                            h12_want is not None
-                            and smk != orig_mk_want
-                            and any(_turn_content_h12(r_try, scont) == h12_want for r_try in (srole, "user", "assistant"))
-                        )
-                    )
-                    if is_sib:
+                    if any(_turn_content_h12(r_try, scont) == h12_want for r_try in (srole, "user", "assistant")):
+                        h12_matches.append((_msg_key_h8(smk), scont))
+                if not h12_matches:
+                    continue
+                rec_hs: set[str] = set()
+                rec_sbs: set[str] = set()
+                if ent["sibs"]:
+                    for smk_h8, scont in h12_matches:
+                        if smk_h8 in ent["sibs"]:
+                            rh = compute_content_hmac(eff_hmac_key, scont)
+                            if rh:
+                                rec_hs.add(rh)
+                else:
+                    for smk_h8, scont in h12_matches:
                         rh = compute_content_hmac(eff_hmac_key, scont)
                         if rh:
                             rec_hs.add(rh)
-                            rec_sbs.add(smk_h8)
+                    # Only mark as protected surviving sibling when BOTH this archive explicitly recorded
+                    # `_sibling_kept_` for `orig_mk_want` (live upgraded 115e9d2 archive, NOT a restored pre-forget
+                    # archive!) AND unambiguously 1 surviving match exists.
+                    if len(h12_matches) == 1 and (sid, orig_mk_want) in fm_sib_kept_keys:
+                        rec_sbs.add(h12_matches[0][0])
                 if rec_hs:
                     ent["hashes"].update(rec_hs)
                     ent["sibs"].update(rec_sbs)
@@ -849,6 +955,12 @@ def _load_session_turn_tombstones_from_con(
                 sib_h8s=frozenset(s_map[tk]["sibs"]),
                 hashes=frozenset(s_map[tk]["hashes"]),
                 from_h8s=frozenset(s_map[tk]["froms"]),
+                allow_h12_fallback=bool(
+                    not is_shared_vault
+                    and not s_map[tk]["hashes"]
+                    and s_map[tk]["spec"] is not None
+                    and s_map[tk]["spec"][1]
+                ),
             )
             for tk in order
             if tk in s_map
@@ -890,39 +1002,75 @@ def reconcile_turn_tombstones(
                 if idx not in suppressed_by_tomb_key:
                     suppressed_by_tomb_key[idx] = t.tomb_key
 
-    # Step 2: Bounded 1-turn content-hash fallback for UNSATISFIED tombstones (honouring sib_h8s)
+    # Step 2: Bounded 1-turn content-hash (or legacy empty-hash `@h12`) fallback for UNSATISFIED tombstones
     for t in tombstones:
-        if t.tomb_key in satisfied_tkeys or not t.hashes:
+        if t.tomb_key in satisfied_tkeys:
             continue
-        t_hashes = set(t.hashes)
-        for idx, (mk, _role, content) in enumerate(messages):
-            if idx in suppressed_indices:
-                continue
-            if t.sib_h8s and _msg_key_h8(mk) in t.sib_h8s:
-                continue
-            if _text_matches_turn_hashes(content, hmac_key, t_hashes):
-                suppressed_indices.add(idx)
-                satisfied_tkeys.add(t.tomb_key)
-                suppressed_by_tomb_key[idx] = t.tomb_key
-                mk_h16 = _msg_key_h16(mk)
-                if mk_h16 not in t.alias_h16s and (t.primary_spec is None or mk != t.primary_spec[0]):
+        if t.hashes:
+            t_hashes = set(t.hashes)
+            for idx, (mk, _role, content) in enumerate(messages):
+                if idx in suppressed_indices:
+                    continue
+                if t.sib_h8s and _msg_key_h8(mk) in t.sib_h8s:
+                    continue
+                if _text_matches_turn_hashes(content, hmac_key, t_hashes):
+                    suppressed_indices.add(idx)
+                    satisfied_tkeys.add(t.tomb_key)
+                    suppressed_by_tomb_key[idx] = t.tomb_key
+                    mk_h16 = _msg_key_h16(mk)
+                    if mk_h16 not in t.alias_h16s and (t.primary_spec is None or mk != t.primary_spec[0]):
+                        upd = discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))
+                        upd[0].add(mk_h16)
+                    break
+        elif t.allow_h12_fallback and t.primary_spec is not None and t.primary_spec[1]:
+            h12_want = t.primary_spec[1]
+            for idx, (mk, role, content) in enumerate(messages):
+                if idx in suppressed_indices:
+                    continue
+                if t.sib_h8s and _msg_key_h8(mk) in t.sib_h8s:
+                    continue
+                if not content or truth.is_trivial_scalar_value(content):
+                    continue
+                if any(_turn_content_h12(r_try, content) == h12_want for r_try in (role, "user", "assistant")):
+                    suppressed_indices.add(idx)
+                    satisfied_tkeys.add(t.tomb_key)
+                    suppressed_by_tomb_key[idx] = t.tomb_key
+                    mk_h16 = _msg_key_h16(mk)
                     upd = discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))
-                    upd[0].add(mk_h16)
-                break
+                    if mk_h16 not in t.alias_h16s and mk != t.primary_spec[0]:
+                        upd[0].add(mk_h16)
+                    if hmac_key is not None:
+                        rh = compute_content_hmac(hmac_key, content)
+                        if rh:
+                            upd[2].add(rh)
+                    break
 
     # Step 3: Surviving sibling discovery for SATISFIED tombstones
     for t in tombstones:
-        if t.tomb_key not in satisfied_tkeys or not t.hashes:
+        if t.tomb_key not in satisfied_tkeys:
             continue
-        t_hashes = set(t.hashes)
-        for idx, (mk, _role, content) in enumerate(messages):
-            if idx in suppressed_indices:
-                continue
-            if _text_matches_turn_hashes(content, hmac_key, t_hashes):
-                mk_h8 = _msg_key_h8(mk)
-                if mk_h8 not in t.sib_h8s:
-                    upd = discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))
-                    upd[1].add(mk_h8)
+        if t.hashes:
+            t_hashes = set(t.hashes)
+            for idx, (mk, _role, content) in enumerate(messages):
+                if idx in suppressed_indices:
+                    continue
+                if _text_matches_turn_hashes(content, hmac_key, t_hashes):
+                    mk_h8 = _msg_key_h8(mk)
+                    if mk_h8 not in t.sib_h8s:
+                        upd = discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))
+                        upd[1].add(mk_h8)
+        elif t.allow_h12_fallback and t.primary_spec is not None and t.primary_spec[1]:
+            h12_want = t.primary_spec[1]
+            for idx, (mk, role, content) in enumerate(messages):
+                if idx in suppressed_indices:
+                    continue
+                if not content or truth.is_trivial_scalar_value(content):
+                    continue
+                if any(_turn_content_h12(r_try, content) == h12_want for r_try in (role, "user", "assistant")):
+                    mk_h8 = _msg_key_h8(mk)
+                    if mk_h8 not in t.sib_h8s:
+                        upd = discovered_updates.setdefault(t.tomb_key, (set(), set(), set()))
+                        upd[1].add(mk_h8)
 
     return suppressed_indices, discovered_updates, suppressed_by_tomb_key, satisfied_tkeys
 
@@ -935,6 +1083,25 @@ def _title_backed_by_turn(title: str, turn_content: str) -> bool:
         return False
     t_core = t_norm[:-3].rstrip() if t_norm.endswith("...") else t_norm
     return bool(t_core and t_core in c_norm)
+
+
+def _title_has_scrubbed_only_token(
+    title: str,
+    hit_texts: list[str],
+    rem_texts: list[str],
+) -> bool:
+    """True if any non-trivial token in title appears in scrubbed turns and NOT in surviving turns."""
+    if not title or not hit_texts:
+        return False
+    t_toks = {
+        w for w in wording.words(title)
+        if (len(w) >= 4 or (len(w) >= 3 and any(ch.isdigit() for ch in w))) and w not in wording.ASKING
+    }
+    if not t_toks:
+        return False
+    hit_blob = " ".join(hit_texts).lower()
+    rem_blob = " ".join(rem_texts).lower()
+    return any(tok in hit_blob and tok not in rem_blob for tok in t_toks)
 
 
 def _title_is_tombstoned_in_session(
@@ -953,8 +1120,12 @@ def _title_is_tombstoned_in_session(
     surviving = [messages[i] for i in range(len(messages)) if i not in suppressed_indices]
     if any(_title_backed_by_turn(title, s[2]) for s in surviving):
         return False
-    if any(_title_reflects_turn(title, messages[i][2]) for i in suppressed_indices):
-        return True
+    if suppressed_indices:
+        hit_texts = [messages[i][2] for i in sorted(suppressed_indices)]
+        if any(_title_reflects_turn(title, ht) for ht in hit_texts):
+            return True
+        if _title_has_scrubbed_only_token(title, hit_texts, [s[2] for s in surviving]):
+            return True
     for t in tombstones:
         if t.hashes and _text_matches_turn_hashes(title, hmac_key, set(t.hashes)):
             has_protected_sib = any(
@@ -964,6 +1135,20 @@ def _title_is_tombstoned_in_session(
             if not has_protected_sib:
                 return True
     return False
+
+
+def _load_session_guard_config(
+    instance_dir: str | Path,
+) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+    """Return `(is_shared_vault, include_prefix_keys, exclude_prefix_keys)`, failing closed on invalid brain.toml."""
+    toml_path = Path(instance_dir) / "brain.toml"
+    if not toml_path.is_file():
+        return False, (), ()
+    cfg = load_config(instance_dir)
+    is_shared = (str(getattr(cfg, "scope", "shared") or "shared").strip().lower() == "shared")
+    inc = _normalize_config_prefix_paths(cfg.sessions.include_cwd_prefixes, setting_name="include_cwd_prefixes")
+    exc = _normalize_config_prefix_paths(cfg.sessions.exclude_cwd_prefixes, setting_name="exclude_cwd_prefixes")
+    return is_shared, inc, exc
 
 
 def _ledger_session_guards(
@@ -981,13 +1166,9 @@ def _ledger_session_guards(
 ]:
     """Read durable session tombstones, unified TurnTombstones, keyed phrase HMACs, and pending scrubs from brain.sqlite3.
 
-    Fails closed if brain.sqlite3 cannot be opened or queried.
+    Fails closed if brain.toml is invalid or brain.sqlite3 cannot be opened or queried.
     """
-    try:
-        cfg = load_config(instance_dir)
-    except Exception:
-        cfg = None
-    is_shared_vault = (str(getattr(cfg, "scope", "shared") or "shared").strip().lower() == "shared")
+    is_shared_vault, _inc_p, _exc_p = _load_session_guard_config(instance_dir)
 
     try:
         lcon = connect_ledger_ro(instance_dir)
@@ -1098,23 +1279,64 @@ def _dedupe_raw_messages(msgs: list[RawMessage]) -> list[RawMessage]:
     return out
 
 
+def _sessions_table_cols(con: sqlite3.Connection) -> set[str]:
+    try:
+        return {str(r[1]) for r in con.execute("PRAGMA table_info(sessions)").fetchall()}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def _session_row_workspace_allowed(
+    row: sqlite3.Row,
+    *,
+    include_prefixes: tuple[str, ...],
+    exclude_prefixes: tuple[str, ...],
+    has_wver_col: bool = True,
+    has_aver_col: bool = True,
+    has_cwds_col: bool = True,
+) -> bool:
+    """Single source of truth for workspace eligibility across purge, search, get, recall, and sessions_query."""
+    if not include_prefixes and not exclude_prefixes:
+        return True
+    wver = int(row["workspace_version"] or 0) if has_wver_col else 0
+    if wver < CURRENT_WORKSPACE_VERSION:
+        return False
+    aver = int(row["adapter_version"] or 0) if has_aver_col else 1
+    if str(row["harness"] or "") == "antigravity" and aver < VERIFIED_ANTIGRAVITY_ADAPTER_VERSION:
+        return False
+    cwds_raw = row["cwds_json"] if has_cwds_col else "[]"
+    cwds_all = _extract_cwds(row["cwd"], _decode_cwds_json(cwds_raw))
+    return _cwd_allowed(cwds_all, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes)
+
+
 def _purge_excluded_sessions_in_archive(
     con: sqlite3.Connection,
     *,
-    include_prefixes: tuple[Path, ...],
-    exclude_prefixes: tuple[Path, ...],
+    include_prefixes: tuple[str, ...],
+    exclude_prefixes: tuple[str, ...],
 ) -> int:
-    """Retroactively purge any existing archived sessions violating configured workspace CWD boundaries."""
+    """Retroactively purge any existing archived sessions violating configured workspace CWD boundaries or provenance."""
     if not include_prefixes and not exclude_prefixes:
         return 0
+    scols = _sessions_table_cols(con)
+    has_wver = "workspace_version" in scols
+    has_aver = "adapter_version" in scols
+    has_cwds = "cwds_json" in scols
+    w_expr = "workspace_version" if has_wver else "0 AS workspace_version"
+    a_expr = "adapter_version" if has_aver else "1 AS adapter_version"
+    c_expr = "cwds_json" if has_cwds else "'[]' AS cwds_json"
     violating: list[str] = []
-    for r in con.execute("SELECT id, harness, cwd, cwds_json, adapter_version, source_path FROM sessions").fetchall():
-        cwds_all = _extract_cwds(r["cwd"], _decode_cwds_json(r["cwds_json"]))
-        if str(r["harness"] or "") == "antigravity" and int(r["adapter_version"] or 0) < VERIFIED_ANTIGRAVITY_ADAPTER_VERSION:
-            # Pre-v8 Antigravity decoders were lossy on mixed-object and foreign-authority workspace URIs:
-            # fail closed under workspace boundaries (online sync immediately re-indexes valid chats at v8).
-            violating.append(str(r["id"]))
-        elif not _cwd_allowed(cwds_all, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
+    for r in con.execute(
+        f"SELECT id, harness, cwd, {c_expr}, {a_expr}, {w_expr}, source_path FROM sessions"
+    ).fetchall():
+        if not _session_row_workspace_allowed(
+            r,
+            include_prefixes=include_prefixes,
+            exclude_prefixes=exclude_prefixes,
+            has_wver_col=True,
+            has_aver_col=True,
+            has_cwds_col=True,
+        ):
             violating.append(str(r["id"]))
         elif int(r["adapter_version"] or 0) < 5:
             sp = str(r["source_path"] or "")
@@ -1149,14 +1371,21 @@ def _filter_incoming_messages_against_tombstones(
     if not tombstones and not live_hmacs:
         return list(msgs), {}
     # If an upgraded legacy tombstone (`a2c8931`/`c728d56`) still has empty hashes after ledger-only restore,
-    # recover its hash from an explicitly protected surviving sibling in `msgs` before reconciling!
+    # recover its hash from an explicitly protected surviving sibling in `msgs` ONLY when `@h12` also matches
+    # (so an edited sibling `b:Y` can NEVER pollute `t.hashes` with `H(Y)`!).
     eff_tombstones: list[TurnTombstone] = []
     recovered_updates: dict[str, tuple[set[str], set[str], set[str]]] = {}
     for t in tombstones:
-        if not t.hashes and t.sib_h8s and live_hmac_key is not None:
+        h12_want = t.primary_spec[1] if (t.primary_spec is not None and t.primary_spec[1]) else None
+        if not t.hashes and t.sib_h8s and h12_want and live_hmac_key is not None:
             rec_hs: set[str] = set()
             for m in msgs:
-                if _msg_key_h8(m.message_key) in t.sib_h8s and m.content and not truth.is_trivial_scalar_value(m.content):
+                if (
+                    _msg_key_h8(m.message_key) in t.sib_h8s
+                    and m.content
+                    and not truth.is_trivial_scalar_value(m.content)
+                    and any(_turn_content_h12(r_try, m.content) == h12_want for r_try in (m.role, "user", "assistant"))
+                ):
                     rh = compute_content_hmac(live_hmac_key, m.content)
                     if rh:
                         rec_hs.add(rh)
@@ -1169,6 +1398,7 @@ def _filter_incoming_messages_against_tombstones(
                     sib_h8s=t.sib_h8s,
                     hashes=frozenset(rec_hs),
                     from_h8s=t.from_h8s,
+                    allow_h12_fallback=False,
                 )
                 recovered_updates.setdefault(t.tomb_key, (set(), set(), set()))[2].update(rec_hs)
         eff_tombstones.append(t)
@@ -1430,7 +1660,8 @@ def _safe_title(desc: SessionDescriptor, kept_messages: list) -> str:
     return f"{desc.harness} session"
 
 
-def _normalize_cwd_path(raw: str | None) -> Path | None:
+def _normalize_workspace_path_key(raw: str | None) -> str | None:
+    """Normalize a POSIX path, Windows drive path, or local file:// URI into a CWD-independent canonical key."""
     s = str(raw or "").strip()
     if not s or not _is_valid_workspace_uri_or_path(s):
         return None
@@ -1439,21 +1670,31 @@ def _normalize_cwd_path(raw: str | None) -> Path | None:
             parsed = urlparse(s)
         except ValueError:
             return None
-        s = unquote(parsed.path or "")
+        s = unquote(parsed.path or "").strip()
         if not s:
             return None
+    if len(s) >= 4 and s[0] == "/" and s[1].isalpha() and s[2] == ":" and s[3] in ("/", "\\"):
+        s = s[1:]
+    if len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("/", "\\"):
+        drive = s[0].lower() + ":"
+        rest_raw = s[2:].replace("\\", "/")
+        rest = posixpath.normpath("/" + rest_raw.lstrip("/"))
+        rest_clean = rest.rstrip("/") or "/"
+        return f"win:{drive}{rest_clean.lower()}"
     try:
-        return Path(s).expanduser().resolve()
+        p = Path(s).expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
         return None
+    p_clean = str(p).rstrip("/") or "/"
+    return f"posix:{p_clean.lower()}"
 
 
-def _path_under_prefix(candidate: Path, prefix: Path) -> bool:
-    if candidate == prefix or prefix in candidate.parents:
-        return True
-    c_low = str(candidate).lower().rstrip("/")
-    p_low = str(prefix).lower().rstrip("/")
-    return c_low == p_low or c_low.startswith(p_low + "/")
+def _path_key_under_prefix(cand_key: str, pref_key: str) -> bool:
+    if cand_key.split(":", 1)[0] != pref_key.split(":", 1)[0]:
+        return False
+    if pref_key.endswith("/"):
+        return cand_key.startswith(pref_key)
+    return cand_key == pref_key or cand_key.startswith(pref_key + "/")
 
 
 def _extract_cwds(cwd: str | None, cwds: tuple[str, ...] | list[str] = ()) -> tuple[str, ...]:
@@ -1483,34 +1724,25 @@ def _normalize_config_prefix_paths(
     raw_entries: tuple[str, ...] | list[str],
     *,
     setting_name: str,
-) -> tuple[Path, ...]:
+) -> tuple[str, ...]:
     """Normalize user-configured brain.toml include/exclude_cwd_prefixes (strictly fail-closed on relative or invalid paths)."""
-    out: list[Path] = []
+    out: list[str] = []
     for raw in raw_entries:
         s = str(raw or "").strip()
-        if not s or not _is_valid_workspace_uri_or_path(s):
+        key = _normalize_workspace_path_key(s)
+        if key is None:
             raise StoreError(
                 f"invalid path {raw!r} in sessions.{setting_name}; expected explicit absolute, ~/..., or local file:// path"
             )
-        if s.lower().startswith("file:"):
-            try:
-                s = unquote(urlparse(s).path or "").strip()
-            except ValueError as exc:
-                raise StoreError(f"invalid file URI {raw!r} in sessions.{setting_name}: {exc}") from exc
-            if not s:
-                raise StoreError(f"invalid file URI {raw!r} in sessions.{setting_name}")
-        try:
-            out.append(Path(s).expanduser().resolve())
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise StoreError(f"invalid path {raw!r} in sessions.{setting_name}: {exc}") from exc
+        out.append(key)
     return tuple(out)
 
 
 def _cwd_allowed(
     cwd_or_cwds: str | tuple[str, ...] | list[str] | None,
     *,
-    include_prefixes: tuple[Path, ...],
-    exclude_prefixes: tuple[Path, ...],
+    include_prefixes: tuple[str, ...],
+    exclude_prefixes: tuple[str, ...],
 ) -> bool:
     if not include_prefixes and not exclude_prefixes:
         return True
@@ -1521,21 +1753,21 @@ def _cwd_allowed(
     if not raw_list:
         # Fail closed whenever workspace boundaries are configured and the session has no recorded cwd.
         return False
-    paths: list[Path] = []
+    keys: list[str] = []
     for raw in raw_list:
         if raw == UNSAFE_CWD_SENTINEL:
             # A malformed or secret-shaped cwd could not be retained safely -> fail closed under workspace boundaries!
             return False
-        cand = _normalize_cwd_path(raw)
+        cand = _normalize_workspace_path_key(raw)
         if cand is None:
             return False
-        paths.append(cand)
+        keys.append(cand)
     if exclude_prefixes and any(
-        _path_under_prefix(cand, pref) for cand in paths for pref in exclude_prefixes
+        _path_key_under_prefix(cand, pref) for cand in keys for pref in exclude_prefixes
     ):
         return False
     if include_prefixes and any(
-        not any(_path_under_prefix(cand, pref) for pref in include_prefixes) for cand in paths
+        not any(_path_key_under_prefix(cand, pref) for pref in include_prefixes) for cand in keys
     ):
         return False
     return True
@@ -1666,6 +1898,7 @@ def sync_sessions(
                 native_session_id=row["native_session_id"],
                 adapter_version=int(row["adapter_version"]),
                 cwds=row_cwds,
+                workspace_version=int(row["workspace_version"] or 0),
             )
             known_by_id[row["id"]] = d
             if row["harness"] != "hermes":
@@ -1702,6 +1935,7 @@ def sync_sessions(
                 prev is not None
                 and prev.fingerprint == desc.fingerprint
                 and prev.adapter_version >= ADAPTER_VERSION
+                and prev.workspace_version >= CURRENT_WORKSPACE_VERSION
                 and "<t3_code_instructions>" not in (prev.title or "").lower()
                 and not contains_secret(prev.title or "")
             ):
@@ -1776,14 +2010,14 @@ def sync_sessions(
                 """
                 INSERT OR REPLACE INTO sessions (
                     id, harness, session_id, native_session_id, source_path, fingerprint,
-                    title, cwd, cwds_json, started_at, updated_at, message_count, adapter_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, cwd, cwds_json, started_at, updated_at, message_count, adapter_version, workspace_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     full_id, desc.harness, desc.session_id, desc.native_session_id,
                     desc.source_path, desc.fingerprint, safe_title, safe_cwd,
                     json.dumps(safe_cwds),
-                    desc.started_at, desc.updated_at, len(kept), ADAPTER_VERSION,
+                    desc.started_at, desc.updated_at, len(kept), ADAPTER_VERSION, CURRENT_WORKSPACE_VERSION,
                 ),
             )
             for idx, m in enumerate(kept, start=1):
@@ -1804,21 +2038,32 @@ def sync_sessions(
             if not physical_scrub_ok:
                 physical_scrub_warning = detail
 
+        unsynced_updates, unsynced_ts = _load_unsynced_reconciled_tombstones(con)
+        for (u_sid, u_tk), (u_al, u_sb, u_hs) in unsynced_updates.items():
+            slot = pending_ledger_updates.setdefault((u_sid, u_tk), (set(), set(), set()))
+            slot[0].update(u_al)
+            slot[1].update(u_sb)
+            slot[2].update(u_hs)
+
         totals = sessions_status(instance_dir)
     finally:
         con.close()
+    ledger_sync_ok = True
+    ledger_sync_warning = ""
     if pending_ledger_updates or pending_ledger_folds:
-        _mirror_reconciled_updates_to_ledger(
+        ledger_sync_ok, ledger_sync_warning = _mirror_reconciled_updates_to_ledger(
             instance_dir,
             updates_by_sid=pending_ledger_updates,
             legacy_folds=pending_ledger_folds,
             now=now,
         )
+        if ledger_sync_ok and unsynced_ts:
+            _mark_reconciled_tombstones_synced(instance_dir, unsynced_ts)
     if purged_any or purged_excluded or purged_during_loop or indexed_sessions:
         _invalidate_session_semantic_cache(instance_dir)
 
     return {
-        "status": "synced",
+        "status": "synced" if ledger_sync_ok else "partial",
         "sessions_indexed": indexed_sessions,
         "messages_indexed": indexed_messages,
         "skipped_secrets": skipped_secrets,
@@ -1826,6 +2071,8 @@ def sync_sessions(
         "purged_excluded": purged_excluded,
         "physical_scrub_complete": physical_scrub_ok,
         **({"physical_scrub_warning": physical_scrub_warning} if physical_scrub_warning else {}),
+        "ledger_sync_complete": ledger_sync_ok,
+        **({"ledger_sync_warning": ledger_sync_warning} if ledger_sync_warning else {}),
         "totals": totals,
         "root_errors": errors,
     }
@@ -2138,9 +2385,9 @@ def import_sessions_jsonl(
             if not physical_scrub_ok:
                 physical_scrub_warning = detail
 
-        existing: dict[str, tuple[str, int]] = {
-            str(r["id"]): (str(r["fingerprint"]), int(r["adapter_version"]))
-            for r in con.execute("SELECT id, fingerprint, adapter_version FROM sessions").fetchall()
+        existing: dict[str, tuple[str, int, int]] = {
+            str(r["id"]): (str(r["fingerprint"]), int(r["adapter_version"]), int(r["workspace_version"] or 0))
+            for r in con.execute("SELECT id, fingerprint, adapter_version, workspace_version FROM sessions").fetchall()
         }
 
         sessions_imported = 0
@@ -2227,7 +2474,7 @@ def import_sessions_jsonl(
             ).hexdigest()[:24]
 
             prev = existing.get(full_id)
-            if prev is not None and prev[0] == fp and prev[1] >= ADAPTER_VERSION:
+            if prev is not None and prev[0] == fp and prev[1] >= ADAPTER_VERSION and prev[2] >= CURRENT_WORKSPACE_VERSION:
                 sessions_unchanged += 1
                 continue
 
@@ -2286,12 +2533,12 @@ def import_sessions_jsonl(
                 """
                 INSERT OR REPLACE INTO sessions (
                     id, harness, session_id, native_session_id, source_path, fingerprint,
-                    title, cwd, cwds_json, started_at, updated_at, message_count, adapter_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, cwd, cwds_json, started_at, updated_at, message_count, adapter_version, workspace_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     full_id, harness, sid, sid, source_tag, fp, safe_title, safe_cwd,
-                    json.dumps(safe_cwds), started_at, updated_at, len(kept), ADAPTER_VERSION,
+                    json.dumps(safe_cwds), started_at, updated_at, len(kept), ADAPTER_VERSION, CURRENT_WORKSPACE_VERSION,
                 ),
             )
             for idx, m in enumerate(kept, start=1):
@@ -2304,7 +2551,7 @@ def import_sessions_jsonl(
                     (full_id, idx, m.role, m.content),
                 )
             con.commit()
-            existing[full_id] = (fp, ADAPTER_VERSION)
+            existing[full_id] = (fp, ADAPTER_VERSION, CURRENT_WORKSPACE_VERSION)
             sessions_imported += 1
             if was_existing:
                 sessions_updated += 1
@@ -2316,21 +2563,32 @@ def import_sessions_jsonl(
             if not physical_scrub_ok:
                 physical_scrub_warning = detail
 
+        unsynced_updates, unsynced_ts = _load_unsynced_reconciled_tombstones(con)
+        for (u_sid, u_tk), (u_al, u_sb, u_hs) in unsynced_updates.items():
+            slot = pending_ledger_updates.setdefault((u_sid, u_tk), (set(), set(), set()))
+            slot[0].update(u_al)
+            slot[1].update(u_sb)
+            slot[2].update(u_hs)
+
         totals = sessions_status(instance_dir)
     finally:
         con.close()
+    ledger_sync_ok = True
+    ledger_sync_warning = ""
     if pending_ledger_updates or pending_ledger_folds:
-        _mirror_reconciled_updates_to_ledger(
+        ledger_sync_ok, ledger_sync_warning = _mirror_reconciled_updates_to_ledger(
             instance_dir,
             updates_by_sid=pending_ledger_updates,
             legacy_folds=pending_ledger_folds,
             now=now,
         )
+        if ledger_sync_ok and unsynced_ts:
+            _mark_reconciled_tombstones_synced(instance_dir, unsynced_ts)
     if purged_any or purged_excluded or purged_during_loop or sessions_imported:
         _invalidate_session_semantic_cache(instance_dir)
 
     return {
-        "status": "imported",
+        "status": "imported" if ledger_sync_ok else "partial",
         "format": "jsonl",
         "sessions_imported": sessions_imported,
         "sessions_updated": sessions_updated,
@@ -2344,6 +2602,8 @@ def import_sessions_jsonl(
         "imported_ids": imported_ids,
         "physical_scrub_complete": physical_scrub_ok,
         **({"physical_scrub_warning": physical_scrub_warning} if physical_scrub_warning else {}),
+        "ledger_sync_complete": ledger_sync_ok,
+        **({"ledger_sync_warning": ledger_sync_warning} if ledger_sync_warning else {}),
         "totals": totals,
     }
 
@@ -2447,7 +2707,8 @@ def search_sessions(
     max_timestamp: float | None = None,
     include_match_meta: bool = False,
 ) -> list[dict]:
-    # B1: verify ledger tombstones & pending scrubs first (fails closed if brain.sqlite3 is inaccessible)
+    # B1: verify ledger tombstones, config boundaries & pending scrubs first (fails closed on invalid brain.toml or unreadable DB)
+    _is_shared_s, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
     con = _connect_ro(instance_dir)
     if con is None:
         _ledger_session_guards(instance_dir)
@@ -2456,6 +2717,10 @@ def search_sessions(
     if pending_scrubs:
         con.close()
         return []
+    scols = _sessions_table_cols(con)
+    c_expr = "s.cwds_json" if "cwds_json" in scols else "'[]' AS cwds_json"
+    a_expr = "s.adapter_version" if "adapter_version" in scols else "1 AS adapter_version"
+    w_expr = "s.workspace_version" if "workspace_version" in scols else "0 AS workspace_version"
     clean_query = str(query or "").strip()
     if not clean_query:
         con.close()
@@ -2494,8 +2759,9 @@ def search_sessions(
         cached = _recon_cache.get(sid_c)
         if cached is not None:
             return cached
-        s_tombs = tombstones_by_sid.get(sid_c)
-        if not s_tombs:
+        s_tombs = tombstones_by_sid.get(sid_c, [])
+        sess_hm_c = _merge_session_hmacs(sid_c, hmacs_global, hmacs_by_session)
+        if not s_tombs and not sess_hm_c:
             val: tuple[set[int], list[tuple[str, str, str]], set[int]] = (set(), [], set())
             _recon_cache[sid_c] = val
             return val
@@ -2505,6 +2771,10 @@ def search_sessions(
         ).fetchall()
         tups = [(str(hr["msg_key"] or ""), str(hr["role"] or ""), str(hr["content"] or "")) for hr in hrows]
         sup_idx, _upd, _by_tk, _sat = reconcile_turn_tombstones(tups, s_tombs, hmac_key)
+        if sess_hm_c:
+            for i_m, (_mk_m, _rl_m, c_m) in enumerate(tups):
+                if i_m not in sup_idx and _text_hits_erased_phrase(c_m, hmac_key, sess_hm_c):
+                    sup_idx.add(i_m)
         sup_seqs = {int(hrows[i]["seq"]) for i in sup_idx}
         val = (sup_seqs, tups, sup_idx)
         _recon_cache[sid_c] = val
@@ -2542,11 +2812,11 @@ def search_sessions(
                     continue
                 try:
                     rows = con.execute(
-                        """
+                        f"""
                         SELECT mf.session_fk, mf.seq, mf.role, mf.content AS raw_content,
                                snippet(messages_fts, 3, '[', ']', '...', 28) AS text,
                                bm25(messages_fts) AS rank,
-                               s.title, s.harness, s.updated_at,
+                               s.title, s.harness, s.updated_at, s.cwd, {c_expr}, {a_expr}, {w_expr},
                                (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_fk = s.id) AS max_msg_ts,
                                msg.timestamp AS msg_ts, msg.msg_key AS msg_key
                         FROM messages_fts mf
@@ -2562,6 +2832,12 @@ def search_sessions(
                 for r in rows:
                     sid = str(r["session_fk"])
                     if sid in suppressed:
+                        continue
+                    if not _session_row_workspace_allowed(
+                        r,
+                        include_prefixes=include_prefixes,
+                        exclude_prefixes=exclude_prefixes,
+                    ):
                         continue
                     raw_c = str(r["raw_content"] or "")
                     sup_seqs, _s_tups, _s_sup_idx = _session_recon(sid)
@@ -2634,11 +2910,12 @@ def search_sessions(
                             ex_obj["timestamp"] = eff_ts
                         entry["excerpts"].append(ex_obj)
 
-        # Optional opt-in dense ranking (e.g. 31 MB local potion-base-8M), strictly post-tombstones!
+        # Optional opt-in dense ranking (e.g. 31 MB local potion-base-8M), strictly post-tombstones & workspace boundaries!
         if hook is not None:
             meta_rows = con.execute(
-                """
+                f"""
                 SELECT s.id, s.harness, s.title, s.updated_at, s.fingerprint,
+                       s.cwd, {c_expr}, {a_expr}, {w_expr},
                        (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_fk = s.id) AS max_msg_ts
                 FROM sessions s
                 ORDER BY s.updated_at DESC
@@ -2649,6 +2926,12 @@ def search_sessions(
             for sr in meta_rows:
                 sid = str(sr["id"])
                 if sid in suppressed:
+                    continue
+                if not _session_row_workspace_allowed(
+                    sr,
+                    include_prefixes=include_prefixes,
+                    exclude_prefixes=exclude_prefixes,
+                ):
                     continue
                 sess_meta[sid] = sr
                 fp_hasher.update(sid.encode("utf-8"))
@@ -2847,6 +3130,7 @@ def search_sessions(
 
 def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int = 100) -> dict:
     sid = session_id.split("#", 1)[0].strip()
+    _is_shared_g, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
     con = _connect_ro(instance_dir)
     if con is None:
         _ledger_session_guards(instance_dir)
@@ -2858,8 +3142,19 @@ def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int 
         sess = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
         if sess is None:
             return {"entity": "session", "found": False, "item": None}
+        scols = _sessions_table_cols(con)
+        if not _session_row_workspace_allowed(
+            sess,
+            include_prefixes=include_prefixes,
+            exclude_prefixes=exclude_prefixes,
+            has_wver_col=("workspace_version" in scols),
+            has_aver_col=("adapter_version" in scols),
+            has_cwds_col=("cwds_json" in scols),
+        ):
+            return {"entity": "session", "found": False, "item": None}
         s_tombs = tombstones_by_sid.get(sid, [])
-        if s_tombs:
+        sess_hm = _merge_session_hmacs(sid, hmacs_global, hmacs_by_session)
+        if s_tombs or sess_hm:
             msgs = con.execute(
                 "SELECT seq, msg_key, role, content, timestamp FROM messages WHERE session_fk = ? ORDER BY seq",
                 (sid,),
@@ -2871,7 +3166,6 @@ def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int 
             ).fetchall()
     finally:
         con.close()
-    sess_hm = _merge_session_hmacs(sid, hmacs_global, hmacs_by_session)
     tuples = [(str(m["msg_key"] or ""), str(m["role"] or ""), str(m["content"] or "")) for m in msgs]
     sup_idx, _upd, _by_tk, _sat = reconcile_turn_tombstones(tuples, s_tombs, hmac_key)
     for idx, m in enumerate(msgs):
@@ -3560,11 +3854,11 @@ def scrub_sessions_for_forget(
             title_derived_hit = any(_title_reflects_turn(title, str(mr["content"] or "")) for mr in hit_msgs)
             title_token_hit = False
             if hit_msgs and title and not (title_canary_hit or title_derived_hit):
-                t_toks = {w for w in wording.words(title) if len(w) >= 4 and w not in wording.ASKING}
-                if t_toks:
-                    hit_blob = " ".join(str(mr["content"] or "") for mr in hit_msgs).lower()
-                    rem_blob = " ".join(str(mr["content"] or "") for mr in rem_msgs).lower()
-                    title_token_hit = any(tok in hit_blob and tok not in rem_blob for tok in t_toks)
+                title_token_hit = _title_has_scrubbed_only_token(
+                    title,
+                    [str(mr["content"] or "") for mr in hit_msgs],
+                    [str(mr["content"] or "") for mr in rem_msgs],
+                )
             should_scrub_title = (
                 title_derived_hit
                 or title_token_hit
@@ -3990,6 +4284,14 @@ def _check_ledger_lifecycle_suppression(
             if is_status_q and "status" not in q_bag_source:
                 bag_sources.append([*q_bag_source, "status"])
                 inferred_leaves.append("status")
+            leaf_candidates: list[str] = list(inferred_leaves)
+            for qt_l in q_bag_source:
+                ql_low = qt_l.lower()
+                ql_norm = truth.normalize_slot_bag_token(qt_l)
+                if ql_low in _GENERIC_SLOT_LEAVES and ql_low not in leaf_candidates:
+                    leaf_candidates.append(ql_low)
+                elif ql_norm in _GENERIC_SLOT_LEAVES and ql_norm not in leaf_candidates:
+                    leaf_candidates.append(ql_norm)
             for src_toks in bag_sources:
                 n_q_ord = len(src_toks)
                 bag_windows: list[list[str]] = []
@@ -4020,21 +4322,31 @@ def _check_ledger_lifecycle_suppression(
                                         if bsh in tomb_subj_hashes:
                                             return True, set(), {}, hmac_key, hmacs_global, hmacs_by_session
                 # Contiguous 2..6-token `.`/`_` slot reconstruction for pre-v1 (50e7ef3) slot_tombstone_hash tombstones!
+                # Also appends any generic leaf token found anywhere in the query (e.g. "What is the status of ...?").
                 n_s = len(src_toks)
                 for span_len in range(2, min(n_s, 6) + 1):
                     for st_i in range(0, n_s - span_len + 1):
                         span = src_toks[st_i : st_i + span_len]
-                        spans_to_join = [span]
+                        span_sing = [
+                            t[:-1] if (len(t) > 3 and t.endswith("s") and not t.endswith("ss")) else t
+                            for t in span
+                        ]
+                        base_spans = [span, span_sing] if span_sing != span else [span]
+                        spans_to_join = list(base_spans)
                         if span_len <= 5:
-                            for inf_leaf in inferred_leaves:
-                                if inf_leaf not in span:
-                                    spans_to_join.append([*span, inf_leaf])
+                            for bsp in base_spans:
+                                for cand_leaf in leaf_candidates:
+                                    if cand_leaf not in bsp:
+                                        spans_to_join.append([*bsp, cand_leaf])
                         for sp_cur in spans_to_join:
                             for seps in _iter_product((".", "_"), repeat=len(sp_cur) - 1):
                                 if "." not in seps:
                                     continue
                                 joined = sp_cur[0] + "".join(sep + tok for sep, tok in zip(seps, sp_cur[1:]))
                                 cand_slots.add(joined)
+                                if has_first_person and len(sp_cur) <= 5:
+                                    for pref in _SELF_SLOT_PREFIXES:
+                                        cand_slots.add(f"{pref}.{joined}")
 
             raw_small = q_ordered_tokens[-8:] if len(q_ordered_tokens) > 8 else q_ordered_tokens
 
@@ -4397,7 +4709,8 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
         )
     uses_fts = bool(re.search(r"\bmessages_fts\b", stripped_sql, re.IGNORECASE))
 
-    # B1: verify ledger tombstones & pending scrubs BEFORE touching archive (fails closed on unreadable brain.sqlite3)
+    # B1: verify config boundaries, ledger tombstones & pending scrubs BEFORE touching archive (fails closed!)
+    _is_shared_q, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
     con = _connect_ro(instance_dir)
     if con is None:
         _ledger_session_guards(instance_dir)
@@ -4409,6 +4722,37 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
                 "sessions_query is blocked while forgotten session/turn scrub is pending "
                 f"({len(pending_scrubs)} pending scrub(s)); retry `brill-brain forget` to complete"
             )
+        if include_prefixes or exclude_prefixes:
+            scols = _sessions_table_cols(con)
+            c_expr = "cwds_json" if "cwds_json" in scols else "'[]' AS cwds_json"
+            a_expr = "adapter_version" if "adapter_version" in scols else "1 AS adapter_version"
+            w_expr = "workspace_version" if "workspace_version" in scols else "0 AS workspace_version"
+            allowed_sids: set[str] = set()
+            for sr_w in con.execute(
+                f"SELECT id, harness, cwd, {c_expr}, {a_expr}, {w_expr} FROM sessions"
+            ).fetchall():
+                if not _session_row_workspace_allowed(
+                    sr_w,
+                    include_prefixes=include_prefixes,
+                    exclude_prefixes=exclude_prefixes,
+                ):
+                    raise RuntimeError(
+                        "sessions_query is blocked while excluded or unverified workspace sessions remain in archive; "
+                        "run `brill-brain sessions sync` or re-import to purge"
+                    )
+                allowed_sids.add(str(sr_w["id"]))
+            for mr_w in con.execute("SELECT DISTINCT session_fk FROM messages").fetchall():
+                if str(mr_w[0]) not in allowed_sids:
+                    raise RuntimeError(
+                        "sessions_query is blocked while orphan session messages remain under workspace boundaries; "
+                        "run `brill-brain sessions sync` or re-import to purge"
+                    )
+            for mf_w in con.execute("SELECT DISTINCT session_fk FROM messages_fts").fetchall():
+                if str(mf_w[0]) not in allowed_sids:
+                    raise RuntimeError(
+                        "sessions_query is blocked while orphan FTS session rows remain under workspace boundaries; "
+                        "run `brill-brain sessions sync` or re-import to purge"
+                    )
         if suppressed:
             pending = _unpurged_forgotten_sessions(instance_dir, con)
             if pending:
@@ -4435,7 +4779,11 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
                 if not s_tombs and not s_hm:
                     continue
                 sup_idx, _upd, _by_tk, _sat = reconcile_turn_tombstones(s_msgs, s_tombs, hmac_key)
-                if sup_idx or any(_text_hits_erased_phrase(m[2], hmac_key, s_hm) for m in s_msgs):
+                if s_hm:
+                    for idx_hm, m_hm in enumerate(s_msgs):
+                        if idx_hm not in sup_idx and _text_hits_erased_phrase(m_hm[2], hmac_key, s_hm):
+                            sup_idx.add(idx_hm)
+                if sup_idx:
                     raise RuntimeError(
                         "sessions_query is blocked while forgotten turn purge is pending in restored archive; "
                         "run `brill-brain sessions sync` or re-import to finish purging"
