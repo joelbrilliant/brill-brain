@@ -217,6 +217,7 @@ class RawMessage:
     role: str
     content: str
     timestamp: float
+    has_explicit_timestamp: bool = False
 
 
 _SLASH_TS_RE = re.compile(
@@ -494,7 +495,8 @@ def load_claude(descriptor: SessionDescriptor) -> list[RawMessage]:
             continue
         cleaned = clean_message_content(role, _joined(text_parts(msg.get("content"), {"text"})))
         if cleaned:
-            out.append(RawMessage(_extract_explicit_msg_id(row, "uuid"), role, cleaned, parse_timestamp(row.get("timestamp"))))
+            ts_c = parse_timestamp(row.get("timestamp"))
+            out.append(RawMessage(_extract_explicit_msg_id(row, "uuid"), role, cleaned, ts_c, has_explicit_timestamp=(ts_c > 0)))
     return out
 
 
@@ -554,7 +556,8 @@ def load_codex(descriptor: SessionDescriptor) -> list[RawMessage]:
             parts = [p for p in parts if not p.lstrip().startswith(CODEX_BOOTSTRAP_PREFIXES)]
         cleaned = clean_message_content(role, _joined(parts))
         if cleaned:
-            out.append(RawMessage(_extract_explicit_msg_id(payload, "id"), role, cleaned, parse_timestamp(row.get("timestamp"))))
+            ts_x = parse_timestamp(row.get("timestamp"))
+            out.append(RawMessage(_extract_explicit_msg_id(payload, "id"), role, cleaned, ts_x, has_explicit_timestamp=(ts_x > 0)))
     return out
 
 
@@ -848,8 +851,9 @@ def load_antigravity(descriptor: SessionDescriptor) -> list[RawMessage]:
         if not cleaned:
             continue
         key = str(row.get("step_index")) if row.get("step_index") is not None else ""
-        ts = parse_timestamp(row.get("created_at")) or (descriptor.started_at + line_no / 1000.0)
-        out.append(RawMessage(key, role, cleaned, ts))
+        raw_ts_ag = parse_timestamp(row.get("created_at"))
+        ts = raw_ts_ag or (descriptor.started_at + line_no / 1000.0)
+        out.append(RawMessage(key, role, cleaned, ts, has_explicit_timestamp=(raw_ts_ag > 0)))
     return out
 
 
@@ -937,6 +941,8 @@ def _find_renamed_legacy_jsonl(harness: str, source_path: Path, session_id: str)
     for fp in candidates:
         try:
             if harness == "claude":
+                if "subagents" in fp.parts:
+                    continue
                 found_sid: str | None = None
                 for _ln, row in read_json_lines(fp):
                     if _claude_dialogue(row):
@@ -950,7 +956,7 @@ def _find_renamed_legacy_jsonl(harness: str, source_path: Path, session_id: str)
                     if row.get("type") == "session_meta" and isinstance(row.get("payload"), dict):
                         meta = row["payload"]
                         break
-                if meta is not None and str(meta.get("id") or fp.stem) == session_id:
+                if meta is not None and str(meta.get("id") or meta.get("session_id") or fp.stem) == session_id:
                     return fp
         except OSError:
             continue
