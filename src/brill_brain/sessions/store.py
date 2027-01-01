@@ -2227,10 +2227,14 @@ def reconcile_turn_tombstones(
                     break
 
     # Step 2b: Bounded 1-turn trailing-punctuation match within the SAME timestamp key family (`dup~t` / `ht:` / `|ts:`)
-    # for STILL-UNSATISFIED tombstones BEFORE Step 3 runs key-only suppression — catches edited timestamp swaps like
-    # `[Y@t1, X.@t2]` so `X.@t2` is suppressed and unrelated `Y@t1` is never deleted!
+    # for STILL-UNSATISFIED tombstones with NO pre-existing real sibling (`not has_real_sib`) BEFORE Step 3 runs key-only
+    # suppression — catches edited timestamp swaps like `[Y@t1, X.@t2]` while preserving moved pre-existing `X.` siblings!
     for t in body_tombs:
         if t.tomb_key in satisfied_tkeys or not t.trim_hashes:
+            continue
+        slot_k_2b = _primary_ts_slot_key(t)
+        only_slot_2b = bool(slot_k_2b and t.sib_h8s == frozenset({_msg_key_h8(slot_k_2b)}))
+        if t.sib_h8s and not only_slot_2b:
             continue
         for idx, (mk, role, content) in enumerate(messages):
             if idx in suppressed_indices:
@@ -2268,6 +2272,7 @@ def reconcile_turn_tombstones(
             is_prot_sib = _is_protected_sibling(mk, role, ts_i, t, exact_content_phase=False)
             slot_k = _primary_ts_slot_key(t)
             only_slot_guard = bool(slot_k and t.sib_h8s == frozenset({_msg_key_h8(slot_k)}))
+            has_real_sib = bool(t.sib_h8s) and not only_slot_guard
             reassigned_primary_slot = bool(
                 slot_k
                 and (
@@ -2282,22 +2287,27 @@ def reconcile_turn_tombstones(
                 )
             )
             # Unified idempotent timestamp-family trailing-punctuation rule:
-            # - NEVER overrides real protected siblings (`only_slot_guard=False`), protecting `[X@t1, X.@t1] -> [X.@t1, X@t2]`,
-            #   exact twins, and `[user:X@t1, assistant:X.@t2]`.
-            # - Suppresses any non-protected non-exact trailing-punct copy in `_same_ts_key_family` (including `[X@t1, X.@t2]`,
-            #   `[X@t1, Y@t1, X.@t1, X!@t1]`, `[Y@t1, X.@t2, X@t2]`, `[X.@t1, Y@t2, X@t3]`) on the first pass!
-            can_trim_on_slot = (not is_prot_sib) or (
-                only_slot_guard
-                and reassigned_primary_slot
-                and t.tomb_key not in primary_ts_suppressed
+            # - Skips entirely when `has_real_sib` is True (pre-existing punctuated/exact sibling in `sib_h8s`),
+            #   so `[X@t1, X.@t1] -> [X@t1, X.@t2]` and `[X.@t1, X@t2]` preserve the sibling regardless of timestamp.
+            # - Uses original `@h12` (not mutated `t.hashes`, which later learns `HMAC(X.)`!) to distinguish an
+            #   original exact twin (`test_v1_pass7`) from repeated edited replays (`[X@t1, X.@t2] -> [X@t1, X.@t3]`)!
+            is_orig_exact_twin = bool(
+                t.primary_spec is not None
+                and t.primary_spec[1]
+                and _turn_content_h12(role, content) == t.primary_spec[1]
+            )
+            can_trim_on_slot = (not has_real_sib) and (
+                (not is_prot_sib)
+                or (
+                    only_slot_guard
+                    and reassigned_primary_slot
+                    and t.tomb_key not in primary_ts_suppressed
+                )
             )
             ts_family_trim_match = bool(
                 can_trim_on_slot
                 and t.trim_hashes
-                and (
-                    t.tomb_key not in satisfied_tkeys
-                    or not _text_matches_turn_hashes(content, hmac_key, set(t.hashes))
-                )
+                and (t.tomb_key not in satisfied_tkeys or not is_orig_exact_twin)
                 and (
                     _same_ts_key_family(t, mk, allow_same_key=True)
                     or reassigned_primary_slot
@@ -5352,6 +5362,23 @@ def scan_sessions_decoded_for_canaries(
                 if fid_s not in seen_ids:
                     seen_ids.add(fid_s)
                     matched_ids.append(fid_s)
+        try:
+            for ft_r in con.execute("SELECT session_fk, seq, content FROM messages_fts").fetchall():
+                ft_c = str(ft_r["content"] or "")
+                if not ft_c:
+                    continue
+                if (
+                    (matchers and any(rx.search(ft_c) for rx in matchers))
+                    or (canary_tok_seqs and _text_matches_canary_tokens(ft_c, canary_tok_seqs))
+                    or (has_hmacs and _text_hits_erased_phrase(ft_c, hmac_key, canary_hmacs or {}))
+                ):
+                    hits += 1
+                    ft_id = f"{ft_r['session_fk']}#fts:{ft_r['seq']}"
+                    if ft_id not in seen_ids:
+                        seen_ids.add(ft_id)
+                        matched_ids.append(ft_id)
+        except sqlite3.OperationalError:
+            pass
     finally:
         con.close()
     return hits, matched_ids

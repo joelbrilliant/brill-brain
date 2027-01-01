@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from brill_brain import ledger, store
+from brill_brain.sessions.store import (
+    get_session,
+    import_sessions_jsonl,
+    search_sessions,
+    sessions_query,
+)
+
+
+def test_p0_1_repeated_edited_replays_at_new_timestamps_stay_suppressed(tmp_path: Path):
+    """P0-1: Forget X@t1, import [X@t1, X.@t2], then [X@t1, X.@t3] -> BOTH replays stay 0 bytes and unblocked."""
+    x_txt = "Our depot road is Wattlebridge"
+    t1 = "2026-09-01T10:01:00Z"
+    t2 = "2026-09-01T10:02:00Z"
+    t3 = "2026-09-01T10:03:00Z"
+
+    for kind in ("dup_id", "idless"):
+        inst = tmp_path / f"p38_p1_{kind}"
+        store.init_instance(inst, name=f"p38_p1_{kind}", scope="personal", record_sessions=True)
+
+        def _m(txt: str, ts: str) -> dict:
+            d = {"role": "user", "content": txt, "timestamp": ts}
+            if kind == "dup_id":
+                d["id"] = "dup"
+            return d
+
+        j1 = tmp_path / f"p1_1_{kind}.jsonl"
+        j1.write_text(
+            json.dumps({
+                "harness": "import",
+                "session_id": "rep",
+                "started_at": "2026-09-01T10:00:00Z",
+                "messages": [_m(x_txt, t1)],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst, j1)
+        ledger.remember(inst, key="depot.road", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:rep#1")
+        assert ledger.forget(inst, "depot.road", space="personal")["erasure_proof"]["verified_zero_bytes"] is True
+
+        for step, ts_new in ((2, t2), (3, t3)):
+            jn = tmp_path / f"p1_{step}_{kind}.jsonl"
+            jn.write_text(
+                json.dumps({
+                    "harness": "import",
+                    "session_id": "rep",
+                    "started_at": "2026-09-01T10:00:00Z",
+                    "messages": [_m(x_txt, t1), _m(f"{x_txt}.", ts_new)],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            res = import_sessions_jsonl(inst, jn)
+            assert res["physical_scrub_complete"] is True
+            assert search_sessions(inst, "Wattlebridge") == [], f"{kind} step {step}: X. resurrected"
+            assert b"Wattlebridge" not in (inst / "sessions.sqlite3").read_bytes()
+            assert sessions_query(inst, "SELECT content FROM messages")["rows"] == []
+            assert get_session(inst, "import:rep")["found"] is False
+
+
+def test_p0_2_protected_same_ts_punctuated_sibling_survives_moving_to_new_timestamp(tmp_path: Path):
+    """P0-2: [X@t1, X.@t1] -> forget #1 -> [X@t1, X.@t2] suppresses X@t1 while preserving X.@t2 across reads and reimports."""
+    x_txt = "Our depot road is Wattlebridge"
+    t1 = "2026-09-01T10:01:00Z"
+    t2 = "2026-09-01T10:02:00Z"
+
+    for kind in ("dup_id", "idless"):
+        inst = tmp_path / f"p38_p2_{kind}"
+        store.init_instance(inst, name=f"p38_p2_{kind}", scope="personal", record_sessions=True)
+
+        def _m(txt: str, ts: str) -> dict:
+            d = {"role": "user", "content": txt, "timestamp": ts}
+            if kind == "dup_id":
+                d["id"] = "dup"
+            return d
+
+        j1 = tmp_path / f"p2_1_{kind}.jsonl"
+        j1.write_text(
+            json.dumps({
+                "harness": "import",
+                "session_id": "mv",
+                "started_at": "2026-09-01T10:00:00Z",
+                "messages": [_m(x_txt, t1), _m(f"{x_txt}.", t1)],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst, j1)
+        ledger.remember(inst, key="depot.road", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:mv#1")
+        assert ledger.forget(inst, "depot.road", space="personal")["erasure_proof"]["turns_scrubbed"] == 1
+
+        j2 = tmp_path / f"p2_2_{kind}.jsonl"
+        j2.write_text(
+            json.dumps({
+                "harness": "import",
+                "session_id": "mv",
+                "started_at": "2026-09-01T10:00:00Z",
+                "messages": [_m(x_txt, t1), _m(f"{x_txt}.", t2)],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst, j2)
+        assert [m["content"] for m in get_session(inst, "import:mv")["item"]["messages"]] == [f"{x_txt}."]
+        assert len(search_sessions(inst, "Wattlebridge")) == 1
+
+        # Reimporting lone [X.@t2] must also keep it intact!
+        j3 = tmp_path / f"p2_3_{kind}.jsonl"
+        j3.write_text(
+            json.dumps({
+                "harness": "import",
+                "session_id": "mv",
+                "started_at": "2026-09-01T10:00:00Z",
+                "messages": [_m(f"{x_txt}.", t2)],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst, j3)
+        assert [m["content"] for m in get_session(inst, "import:mv")["item"]["messages"]] == [f"{x_txt}."]
+
+
+def test_p0_3_unspaced_cjk_thai_numeric_matching_works_both_ways_and_locked_retry(tmp_path: Path):
+    """P0-3: Matching '100' preserves 合計100円です, ราคา฿100, 温度は100°C (including alone!), 合計100度; matching '100円' erases 合計100円です (unlocked & locked retry); US$100 preserves -US$100; 100° preserves 100°C."""
+    # First check lone surviving '温度は100°C' (where FTS5 unicode61 strips '°' -> token '温度は100')!
+    inst_alone = tmp_path / "p38_deg_alone"
+    store.init_instance(inst_alone, name="p38_deg_alone", scope="personal", record_sessions=True)
+    ja = tmp_path / "deg_alone.jsonl"
+    ja.write_text(
+        "\n".join([
+            json.dumps({"harness": "import", "session_id": "plain", "started_at": "2026-09-01T10:00:00Z", "messages": [{"id": "q1", "role": "user", "content": "Count is 100 items"}]}),
+            json.dumps({"harness": "import", "session_id": "deg", "started_at": "2026-09-01T10:01:00Z", "messages": [{"id": "d1", "role": "user", "content": "温度は100°C"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(inst_alone, ja)
+    ledger.remember(inst_alone, key="order.qty", value="100", space="personal", confirmed=True, source_kind="session", source_location="import:plain#1")
+    fga = ledger.forget(inst_alone, "order.qty", space="personal", purge_sessions="matching")
+    assert fga["erasure_proof"]["verified_zero_bytes"] is True
+    assert fga["erasure_proof"]["residual_hits"] == 0
+    assert [m["content"] for m in get_session(inst_alone, "import:deg")["item"]["messages"]] == ["温度は100°C"]
+
+    # Full CJK/Thai/currency/unit matrix (unlocked + locked retry)
+    for locked in (False, True):
+        inst = tmp_path / f"p38_cjk_{locked}"
+        store.init_instance(inst, name=f"p38_cjk_{locked}", scope="personal", record_sessions=True)
+        j = tmp_path / f"cjk_{locked}.jsonl"
+        j.write_text(
+            "\n".join([
+                json.dumps({"harness": "import", "session_id": "plain", "started_at": "2026-09-01T10:00:00Z", "messages": [{"id": "q1", "role": "user", "content": "Count is 100 items"}]}),
+                json.dumps({"harness": "import", "session_id": "jpy", "started_at": "2026-09-01T10:01:00Z", "messages": [{"id": "j1", "role": "user", "content": "合計100円です"}]}),
+                json.dumps({"harness": "import", "session_id": "jpy_extra", "started_at": "2026-09-01T10:01:30Z", "messages": [{"id": "je1", "role": "user", "content": "合計100円50"}]}),
+                json.dumps({"harness": "import", "session_id": "thb", "started_at": "2026-09-01T10:02:00Z", "messages": [{"id": "t1", "role": "user", "content": "ราคา฿100"}]}),
+                json.dumps({"harness": "import", "session_id": "deg", "started_at": "2026-09-01T10:03:00Z", "messages": [{"id": "d1", "role": "user", "content": "温度は100°C"}]}),
+                json.dumps({"harness": "import", "session_id": "deg_hit", "started_at": "2026-09-01T10:03:30Z", "messages": [{"id": "dh1", "role": "user", "content": "Rotate 100° left"}]}),
+                json.dumps({"harness": "import", "session_id": "cjkdeg", "started_at": "2026-09-01T10:04:00Z", "messages": [{"id": "cd1", "role": "user", "content": "温度は100度です"}]}),
+                json.dumps({"harness": "import", "session_id": "usdneg", "started_at": "2026-09-01T10:05:00Z", "messages": [{"id": "u1", "role": "user", "content": "Refund -US$100"}]}),
+                json.dumps({"harness": "import", "session_id": "usdhit", "started_at": "2026-09-01T10:05:30Z", "messages": [{"id": "uh1", "role": "user", "content": "合計US$100です"}]}),
+                json.dumps({"harness": "import", "session_id": "cafenoir", "started_at": "2026-09-01T10:06:00Z", "messages": [{"id": "cn1", "role": "user", "content": "Order CaféNoir roast"}]}),
+                json.dumps({"harness": "import", "session_id": "cafehit", "started_at": "2026-09-01T10:06:30Z", "messages": [{"id": "ch1", "role": "user", "content": "Order Café latte"}]}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst, j)
+
+        def _run_matching_forget(key: str, val: str, loc: str = "") -> dict:
+            ledger.remember(inst, key=key, value=val, space="personal", confirmed=True, source_kind="session" if loc else None, source_location=loc)
+            if not locked:
+                return ledger.forget(inst, key, space="personal", purge_sessions="matching")
+            lcon = sqlite3.connect(str(inst / "sessions.sqlite3"))
+            try:
+                lcon.execute("BEGIN EXCLUSIVE")
+                r_lock = ledger.forget(inst, key, space="personal", purge_sessions="matching")
+                assert r_lock["erasure_proof"]["verified_zero_bytes"] is False
+            finally:
+                lcon.rollback()
+                lcon.close()
+            return ledger.forget(inst, key, space="personal", purge_sessions="matching")
+
+        fg1 = _run_matching_forget("order.qty", "100", "import:plain#1")
+        assert fg1["erasure_proof"]["verified_zero_bytes"] is True
+        assert get_session(inst, "import:plain")["found"] is False
+        assert [m["content"] for m in get_session(inst, "import:jpy")["item"]["messages"]] == ["合計100円です"]
+        assert [m["content"] for m in get_session(inst, "import:thb")["item"]["messages"]] == ["ราคา฿100"]
+        assert [m["content"] for m in get_session(inst, "import:deg")["item"]["messages"]] == ["温度は100°C"]
+        assert [m["content"] for m in get_session(inst, "import:cjkdeg")["item"]["messages"]] == ["温度は100度です"]
+
+        fg2 = _run_matching_forget("bill.jpy", "100円")
+        assert fg2["erasure_proof"]["verified_zero_bytes"] is True
+        assert get_session(inst, "import:jpy")["found"] is False
+        assert [m["content"] for m in get_session(inst, "import:jpy_extra")["item"]["messages"]] == ["合計100円50"]
+        assert [m["content"] for m in get_session(inst, "import:thb")["item"]["messages"]] == ["ราคา฿100"]
+        assert [m["content"] for m in get_session(inst, "import:deg")["item"]["messages"]] == ["温度は100°C"]
+
+        fg3 = _run_matching_forget("temp.mark", "100°")
+        assert fg3["erasure_proof"]["verified_zero_bytes"] is True
+        assert get_session(inst, "import:deg_hit")["found"] is False
+        assert [m["content"] for m in get_session(inst, "import:deg")["item"]["messages"]] == ["温度は100°C"]
+
+        fg4 = _run_matching_forget("invoice.usd", "US$100")
+        assert fg4["erasure_proof"]["verified_zero_bytes"] is True
+        assert get_session(inst, "import:usdhit")["found"] is False
+        assert [m["content"] for m in get_session(inst, "import:usdneg")["item"]["messages"]] == ["Refund -US$100"]
+
+        fg5 = _run_matching_forget("drink.base", "Café")
+        assert fg5["erasure_proof"]["verified_zero_bytes"] is True
+        assert get_session(inst, "import:cafehit")["found"] is False
+        assert [m["content"] for m in get_session(inst, "import:cafenoir")["item"]["messages"]] == ["Order CaféNoir roast"]
+
+
+def test_p1_4_surviving_action_next_step_fts_verifies_cleanly_and_injected_fts_orphans_fail_honestly(tmp_path: Path):
+    """P1-4: Surviving action next_step='Book service at 100,000km' verifies 0 residual hits, while injected messages_fts & search_fts orphans fail honestly (unlocked AND locked retry)!"""
+    inst = tmp_path / "p38_fts"
+    store.init_instance(inst, name="p38_fts", scope="personal", record_sessions=True)
+    j = tmp_path / "fts.jsonl"
+    j.write_text(
+        "\n".join([
+            json.dumps({"harness": "import", "session_id": "qty", "started_at": "2026-09-01T10:00:00Z", "messages": [{"id": "q1", "role": "user", "content": "Count is 100 items"}]}),
+            json.dumps({"harness": "import", "session_id": "car", "started_at": "2026-09-01T10:01:00Z", "messages": [{"id": "c1", "role": "user", "content": "Next car service at 100,000km"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(inst, j)
+    ledger.remember(
+        inst,
+        "Schedule dealership appointment",
+        kind="action",
+        title="Car maintenance",
+        next_step="Book service at 100,000km",
+        space="personal",
+        confirmed=True,
+    )
+    ledger.remember(inst, key="order.qty", value="100", space="personal", confirmed=True, source_kind="session", source_location="import:qty#1")
+    fg = ledger.forget(inst, "order.qty", space="personal", purge_sessions="matching")
+    assert fg["erasure_proof"]["verified_zero_bytes"] is True
+    assert fg["erasure_proof"]["residual_hits"] == 0
+    assert fg["erasure_proof"]["decoded_residual_hits"] == 0
+
+    # Injected orphan control 1: orphan row in messages_fts with '100' (even packed directly after 'user' in SQLite bytes!)
+    # MUST fail both direct scan AND forget() honestly!
+    con_s = sqlite3.connect(str(inst / "sessions.sqlite3"))
+    try:
+        con_s.execute(
+            "INSERT INTO messages_fts (session_fk, seq, role, content) VALUES ('import:orphan', 1, 'user', '100')"
+        )
+        con_s.commit()
+    finally:
+        con_s.close()
+    scan_s = ledger._scan_live_vault_files(inst, ["100"])
+    assert scan_s["decoded_residual_hits"] >= 1
+    assert scan_s["residual_hits"] >= 1
+    assert "sessions.sqlite3" in scan_s["residual_files"]
+
+    # Also prove forget() itself returns verified_zero_bytes=False when an orphan exists in messages_fts!
+    ledger.remember(inst, key="order.qty2", value="100", space="personal", confirmed=True, allow_tombstoned_recreate=True)
+    fg_orph_s = ledger.forget(inst, "order.qty2", space="personal", purge_sessions="matching")
+    assert fg_orph_s["erasure_proof"]["verified_zero_bytes"] is False
+    assert fg_orph_s["erasure_proof"]["decoded_residual_hits"] >= 1
+    assert "sessions.sqlite3" in fg_orph_s["erasure_proof"]["residual_files"]
+
+    # Clean messages_fts orphan, then inject an orphan into brain.sqlite3 search_fts and verify it fails honestly too!
+    con_s2 = sqlite3.connect(str(inst / "sessions.sqlite3"))
+    try:
+        con_s2.execute("DELETE FROM messages_fts WHERE session_fk = 'import:orphan'")
+        con_s2.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+        con_s2.commit()
+    finally:
+        con_s2.close()
+
+    con_l = sqlite3.connect(str(inst / "brain.sqlite3"))
+    try:
+        con_l.execute(
+            "INSERT INTO search_fts (entity, ref_id, space, project_id, kind, title, body) VALUES ('note', 'orphan', 'personal', 'general', 'note', '', '100')"
+        )
+        con_l.commit()
+    finally:
+        con_l.close()
+    scan_l = ledger._scan_live_vault_files(inst, ["100"])
+    assert scan_l["decoded_residual_hits"] >= 1
+    assert scan_l["residual_hits"] >= 1
+    assert "brain.sqlite3" in scan_l["residual_files"]

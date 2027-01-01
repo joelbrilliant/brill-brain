@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import unicodedata
 from pathlib import Path
 
 from urllib.parse import quote
@@ -384,8 +385,8 @@ def _sqlite_surviving_fts_state(fpath: Path) -> tuple[set[str], list[bytes]]:
     """Return `(surviving_unicode61_tokens, fts_data_blocks)` for a DB already proven 0-hit on decoded scan.
 
     Accounts strictly for FTS5 `unicode61`-split index terms legitimately produced by surviving non-matching rows
-    (e.g. `100,000km`, `100.5GB`, `฿100`, `100°C`, `We use C++`), without excusing un-vacuumed freelist pages or
-    orphaned FTS rows whose tokens do not belong to any surviving live row.
+    (e.g. `100,000km`, `100.5GB`, `฿100`, `100°C`, `温度は100°C`, `We use C++`), without excusing un-vacuumed
+    freelist pages or orphaned FTS rows whose tokens do not belong to any surviving live row.
     """
     if fpath.name not in ("brain.sqlite3", "sessions.sqlite3") or not fpath.is_file() or fpath.is_symlink():
         return set(), []
@@ -395,12 +396,26 @@ def _sqlite_surviving_fts_state(fpath: Path) -> tuple[set[str], list[bytes]]:
         con.execute("PRAGMA query_only = ON")
         toks: set[str] = set()
         blocks: list[bytes] = []
+
+        def _add_fts_toks(raw_text: object) -> None:
+            if not raw_text:
+                return
+            s = str(raw_text).casefold()
+            for t in _FTS5_UNICODE61_TOK_RE.findall(s):
+                toks.add(t)
+                if not t.isascii():
+                    folded = "".join(
+                        ch for ch in unicodedata.normalize("NFKD", t) if unicodedata.category(ch) != "Mn"
+                    )
+                    if folded:
+                        toks.add(folded)
+
         if fpath.name == "sessions.sqlite3":
             try:
                 for (txt,) in con.execute("SELECT content FROM messages WHERE content IS NOT NULL").fetchall():
-                    toks.update(_FTS5_UNICODE61_TOK_RE.findall(str(txt).casefold()))
+                    _add_fts_toks(txt)
                 for (txt,) in con.execute("SELECT title FROM sessions WHERE title IS NOT NULL").fetchall():
-                    toks.update(_FTS5_UNICODE61_TOK_RE.findall(str(txt).casefold()))
+                    _add_fts_toks(txt)
             except sqlite3.OperationalError:
                 pass
             try:
@@ -411,14 +426,16 @@ def _sqlite_surviving_fts_state(fpath: Path) -> tuple[set[str], list[bytes]]:
                 pass
         else:
             for q in (
-                "SELECT key, value, quote FROM facts WHERE status != 'forgotten'",
-                "SELECT title, body, subject FROM records WHERE status != 'forgotten'",
+                "SELECT key, value, unit, quote FROM facts WHERE status IN ('current', 'disputed') AND epistemic = 'settled'",
+                "SELECT value, unit, quote FROM fact_overrides WHERE status = 'active'",
+                "SELECT title, body, next_step, owner, due_date, subject, slot, keys_json, tags_json, triggers_json FROM records WHERE status IN ('active', 'open', 'waiting', 'done', 'parked', 'disputed') AND epistemic = 'settled'",
+                "SELECT id, title, description FROM projects",
+                "SELECT title, content FROM sources WHERE redacted_at IS NULL AND id IN (SELECT ref_id FROM search_fts WHERE entity = 'source')",
             ):
                 try:
                     for row in con.execute(q).fetchall():
                         for v in row:
-                            if v:
-                                toks.update(_FTS5_UNICODE61_TOK_RE.findall(str(v).casefold()))
+                            _add_fts_toks(v)
                 except sqlite3.OperationalError:
                     pass
             try:
@@ -710,6 +727,7 @@ def _scan_live_vault_files(
             if (fname in ("brain.sqlite3", "sessions.sqlite3") and fname not in eff_decoded_set)
             else (set(), [])
         )
+        fts_toks_bytes = b"\x00".join(tok.encode("utf-8") for tok in fts_toks) if fts_toks else b""
         file_hits = 0
         for rx in patterns:
             raw_count = len(rx.findall(data))
@@ -720,7 +738,11 @@ def _scan_live_vault_files(
                 raw_count = max(0, raw_count - ddl_count)
             if raw_count > 0 and fts_blocks and getattr(rx, "_use_bounds", False):
                 c_cf = str(getattr(rx, "_collapsed", "")).casefold()
-                if c_cf and (" " not in c_cf) and c_cf in fts_toks:
+                if (
+                    c_cf
+                    and (" " not in c_cf)
+                    and (c_cf in fts_toks or (fts_toks_bytes and bool(rx.findall(fts_toks_bytes))))
+                ):
                     fts_count = sum(len(rx.findall(blk)) for blk in fts_blocks)
                     raw_count = max(0, raw_count - fts_count)
             file_hits += raw_count

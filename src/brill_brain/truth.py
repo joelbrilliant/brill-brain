@@ -283,26 +283,34 @@ _CURRENCY_CHARS: str = "".join(
 )
 _CURR_RE_CLS: str = "[" + re.escape(_CURRENCY_CHARS) + "]"
 _CJK_THAI_CLS: str = r"\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f"
+_CJK_THAI_CHAR_RE = re.compile(rf"^[{_CJK_THAI_CLS}]$", re.UNICODE)
 _WORD_NON_CJK_CLS: str = rf"[^\W_{_CJK_THAI_CLS}]"
-_NUM_UNIT_TAIL: str = rf"(?:[\u00b0\u2030\u2031%\u2103\u2109]|{_CURR_RE_CLS}|[^\W_])*"
+_NUM_UNIT_SYMBOL_CHARS: str = "%\u00b0\u2030\u2031\u2103\u2109\u5186\u5143\u5713\uc6d0\u92ad\u5206\u4e07\u5104\u5146\u5ea6"
+_NUM_UNIT_SYM_CLS: str = "[" + re.escape(_NUM_UNIT_SYMBOL_CHARS) + "]"
+_NUM_UNIT_TAIL: str = rf"(?:{_NUM_UNIT_SYM_CLS}|{_CURR_RE_CLS}|{_WORD_NON_CJK_CLS})*"
 
 _PHRASE_TOK_RE = re.compile(
-    rf"(?<![^\W_+\-\u2212])(?:[a-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212]+(?:[a-z]{{0,3}}{_CURR_RE_CLS})?\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
-    + rf"|(?<![^\W_])(?:[a-z]{{0,3}}{_CURR_RE_CLS})\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
-    + rf"|(?<![^\W_])\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
+    rf"(?<!{_WORD_NON_CJK_CLS})(?<![+\-\u2212])(?:[a-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212]+(?:[a-z]{{0,3}}{_CURR_RE_CLS})?\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
+    + rf"|(?<!{_WORD_NON_CJK_CLS})(?:[a-z]{{0,3}}{_CURR_RE_CLS})\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
+    + rf"|(?<!{_WORD_NON_CJK_CLS})\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
     + rf"|[{_CJK_THAI_CLS}]"
     + rf"|{_WORD_NON_CJK_CLS}+(?:\+\+|#)?",
     re.UNICODE,
 )
 
 _LEAD_SIGN_NUM_RE = re.compile(
-    rf"(?:(?<![^\W_])-|(?<![^\W_])[+\u2212]|[+\u2212]|(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212]+(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})|[A-Za-z]{{0,3}}{_CURR_RE_CLS}[+\-\u2212]+|{_CURR_RE_CLS}|\d[.,])$",
+    rf"(?:(?<!{_WORD_NON_CJK_CLS})-|[+\u2212]|(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212]+(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})|[A-Za-z]{{0,3}}{_CURR_RE_CLS}[+\-\u2212]+|{_CURR_RE_CLS}|\d[.,])$",
     re.UNICODE,
 )
 _LEAD_SIGN_CURR_RE = re.compile(
-    r"(?:(?<![^\W_])-|[+\u2212]|[+\-\u2212][A-Za-z]{1,3}|[A-Za-z])$",
+    rf"(?:(?<!{_WORD_NON_CJK_CLS})-|[+\u2212]|[+\-\u2212][A-Za-z]{{1,3}}|[A-Za-z])$",
     re.UNICODE,
 )
+_LEAD_CURR_PREFIX_NUM_RE = re.compile(rf"^[A-Za-z]{{1,3}}{_CURR_RE_CLS}\d", re.UNICODE)
+
+
+def _is_non_cjk_word_char(ch: str) -> bool:
+    return bool(ch and (ch == "_" or (ch.isalnum() and not _CJK_THAI_CHAR_RE.match(ch))))
 
 
 def is_long_unbounded_identifier(collapsed: str) -> bool:
@@ -317,42 +325,52 @@ def is_long_unbounded_identifier(collapsed: str) -> bool:
 
 
 def canary_boundary_ok(prefix: str, suffix: str, collapsed: str) -> bool:
-    """Single source of truth for numeric, currency, sign, decimal, unit, and operator canary boundaries (str & bytes)."""
+    """Single source of truth for numeric, currency, sign, decimal, CJK/unspaced, unit, and operator canary boundaries (str & bytes)."""
     if not collapsed:
         return True
     c0 = collapsed[0]
     if prefix:
         p_last = prefix[-1]
         if c0.isascii() and c0.isdigit():
-            if p_last.isalnum() or p_last == "_" or _LEAD_SIGN_NUM_RE.search(prefix):
+            if _is_non_cjk_word_char(p_last) or _LEAD_SIGN_NUM_RE.search(prefix):
                 return False
         elif unicodedata.category(c0) == "Sc":
             if _LEAD_SIGN_CURR_RE.search(prefix):
                 return False
         elif c0 in "+-\u2212":
             if (
-                p_last.isalnum()
-                or p_last == "_"
+                _is_non_cjk_word_char(p_last)
                 or p_last in "+-\u2212"
                 or unicodedata.category(p_last) == "Sc"
             ):
                 return False
-        elif c0.isascii() and c0.isalnum():
-            if p_last.isalnum() or p_last == "_":
+        elif _is_non_cjk_word_char(c0):
+            if _is_non_cjk_word_char(p_last):
+                return False
+            if _LEAD_CURR_PREFIX_NUM_RE.match(collapsed) and (
+                p_last in "+-\u2212" or _LEAD_SIGN_CURR_RE.search(prefix)
+            ):
                 return False
     c_end = collapsed[-1]
     if suffix:
         s0 = suffix[0]
         if c_end.isascii() and c_end.isdigit():
             if (
-                s0.isalnum()
-                or s0 in "_%\u00b0\u2030\u2031\u2103\u2109"
+                _is_non_cjk_word_char(s0)
+                or s0 in _NUM_UNIT_SYMBOL_CHARS
                 or unicodedata.category(s0) == "Sc"
                 or (len(suffix) >= 2 and s0 in ".," and suffix[1].isdigit())
             ):
                 return False
-        elif c_end.isascii() and c_end.isalnum():
-            if s0.isalnum() or s0 == "_" or suffix.startswith("++") or s0 == "#":
+        elif _is_non_cjk_word_char(c_end):
+            if _is_non_cjk_word_char(s0) or suffix.startswith("++") or s0 == "#":
+                return False
+        elif c_end in _NUM_UNIT_SYMBOL_CHARS or unicodedata.category(c_end) == "Sc":
+            if (
+                _is_non_cjk_word_char(s0)
+                or s0 in _NUM_UNIT_SYMBOL_CHARS
+                or unicodedata.category(s0) == "Sc"
+            ):
                 return False
         elif c_end == "+":
             if s0 == "+":
