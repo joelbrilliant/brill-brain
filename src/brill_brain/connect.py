@@ -205,15 +205,6 @@ def _owns_json_entry(raw_entry, instance: Path) -> bool:
     return found is not None and found == str(instance.resolve())
 
 
-def _command_is_executable(cmd: str | None) -> bool:
-    if not cmd:
-        return False
-    p = Path(cmd).expanduser()
-    if "/" in cmd or p.is_absolute():
-        return p.is_file() and os.access(p, os.X_OK)
-    return shutil.which(cmd) is not None
-
-
 def _resolve_executable_path(cmd: str | None) -> str | None:
     if not cmd:
         return None
@@ -1799,11 +1790,6 @@ def _merge_json_server(
         os.chmod(tmp, orig_mode)
     os.replace(tmp, path)
     return {"action": "removed" if remove else "written", "path": str(path), "message": change_desc}
-
-
-def _cli_entry_state(harness: str, exe: str, entry: McpEntry) -> str:
-    """Return 'owned', 'other', 'absent', or 'error' for a CLI-managed harness."""
-    return _inspect_cli_registration(harness, exe, entry).state
 
 
 def _connect_cli(harness: str, entry: McpEntry, *, remove: bool, dry_run: bool) -> dict:

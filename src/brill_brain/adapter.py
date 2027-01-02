@@ -284,28 +284,6 @@ def _live_session_texts_from_con(
     return live
 
 
-def _live_session_texts(instance_dir: str | Path) -> dict[str, str]:
-    root = Path(instance_dir).expanduser().resolve()
-    fgt_sessions, turn_tombs_by_sid, hmac_key, hmacs_global, hmacs_by_session, _pending = (
-        _ledger_session_guards(root)
-    )
-    con = _connect_ro(root)
-    if con is None:
-        return {}
-    try:
-        return _live_session_texts_from_con(
-            root,
-            con,
-            fgt_sessions=fgt_sessions,
-            turn_tombs_by_sid=turn_tombs_by_sid,
-            hmac_key=hmac_key,
-            hmacs_global=hmacs_global,
-            hmacs_by_session=hmacs_by_session,
-        )
-    finally:
-        con.close()
-
-
 def record_session_feedback(
     instance_dir: str | Path,
     query: str,
@@ -453,8 +431,10 @@ def train_vault_potion_adapter(
         from safetensors import safe_open
     except ImportError as exc:
         raise SemanticPluginError(
-            "per-user potion adaptation requires optional extras: pip install 'brill-brain[semantic]' "
-            "(numpy, safetensors, tokenizers)"
+            "per-user potion adaptation requires optional [potion] extras (numpy, safetensors, tokenizers). "
+            "Install into the same environment running brill-brain, for example: "
+            "uv tool install --reinstall --from 'git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0#egg=brill-brain[potion]' "
+            "or python3 -m pip install '.[potion]' from a local checkout"
         ) from exc
 
     if l2 < 0.0 or epochs < 1 or lr <= 0.0 or temperature <= 0.0:

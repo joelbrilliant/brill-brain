@@ -70,7 +70,7 @@ To verify that training a personal-jargon adapter does not degrade unrelated gen
 | Personal-jargon adapter (`l2=0.02`) | **55/60 (91.7%)** | 132.9 ms |
 | Personal-jargon adapter (`l2=0.10`) | **54/60 (90.0%)** | - |
 
-Zero regressions on general English retrieval (`l2` shrinkage toward `I` keeps untouched directions anchored to base `potion-base-8M`).
+No regressions observed on these 60 general English queries (`l2` shrinkage toward `I` keeps untouched directions anchored to base `potion-base-8M`).
 
 ---
 
@@ -79,7 +79,19 @@ Zero regressions on general English retrieval (`l2` shrinkage toward `I` keeps u
 `brill-brain v1.1.0` includes native per-vault adapter training and automatic erasure wipe:
 
 ```sh
-# 1. Record live (query, session_id) feedback pairs (secrets and forgotten sessions are rejected)
+# 0. Install lightweight [potion] extras (numpy, safetensors, tokenizers) into the brill-brain environment
+#    and download minishlab/potion-base-8M locally once (~31 MB):
+python3 -m pip install "brill-brain[potion] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0"
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('minishlab/potion-base-8M', local_dir='~/Brains/models/potion-base-8M')"
+
+# Enable [semantic] in ~/Brains/personal/brain.toml:
+#   [semantic]
+#   enabled = true
+#   embedder = "potion"
+#   embedder_model = "~/Brains/models/potion-base-8M"
+#   verifier = "none"
+
+# 1. Record at least 2 live (query, session_id) feedback pairs (secrets and forgotten sessions are rejected)
 brill-brain sessions feedback "payment broker pipeline" import:s_kestrel --instance ~/Brains/personal
 brill-brain sessions feedback "rental property rainwater" import:s_bramble --instance ~/Brains/personal
 
@@ -93,21 +105,21 @@ brill-brain sessions adapt --instance ~/Brains/personal --pairs-file pairs.jsonl
 brill-brain sessions adapt --reset --instance ~/Brains/personal
 ```
 
-`PotionEmbedder` automatically loads `<vault>/potion_adapter.npy` strictly for that vault (never shared across `personal` and `work` vaults), and `brill-brain forget` automatically purges matching `session_feedback` rows and unlinks `potion_adapter.npy` before `VACUUM` and zero-byte verification.
+`PotionEmbedder` automatically loads `<vault>/potion_adapter.npy` strictly for that vault (bound to the adapter file's SHA-256 digest and vault workspace rules, never shared across `personal` and `work` vaults), and `brill-brain forget` automatically purges matching `session_feedback` rows and unlinks `potion_adapter.npy` before `VACUUM` and zero-byte verification.
 
 ## Try the Self-Contained Demo Script
 
-Run the self-contained demo script included in this repository (requires `pip install ".[semantic]"` and a local copy of `minishlab/potion-base-8M`):
+Run the self-contained demo script included in this repository (requires `pip install ".[potion]"` and a local copy of `minishlab/potion-base-8M`). It exercises the shipped `record_session_feedback`, `train_vault_potion_adapter`, `PotionEmbedder`, and `ledger.forget` APIs directly, including full 99-session rebuild after forgetting `import:c01`:
 
 ```sh
-python3 examples/per_user_potion_adapter.py --model /path/to/potion-base-8M
+python3 examples/per_user_potion_adapter.py --model ~/Brains/models/potion-base-8M
 # Try tighter L2 regularisation:
-python3 examples/per_user_potion_adapter.py --model /path/to/potion-base-8M --l2 0.10
+python3 examples/per_user_potion_adapter.py --model ~/Brains/models/potion-base-8M --l2 0.10
 ```
 
 ## Safe Production Design Checklist (For Power Users & v1.1)
 
 1. **Keep `potion-base-8M` read-only.** Store the adapter separately inside each vault (`<vault>/potion_adapter.npy`), never shared between `personal` and `work` vaults.
 2. **Train only on explicit live pairs.** Use confirmed `(query, clicked_session_id)` pairs or confirmed facts + aliases from live non-forgotten items. Never train on quarantined inbox items, secrets, or forgotten rows.
-3. **Hook erasure into adapter lifecycle.** On any `forget()`, immediately delete `<vault>/potion_adapter.npy` (and optionally rebuild from remaining live pairs in ~54 ms) so erased data cannot linger in learned weights.
-4. **Keep `l2 >= 0.02` (or `0.10` for small pair counts).** Identity regularisation `l2 * (W - I)` guarantees zero catastrophic forgetting when you only have 20 to 100 training pairs.
+3. **Hook erasure into adapter lifecycle.** On any `forget()`, immediately delete `<vault>/potion_adapter.npy` (and rebuild from only remaining live sessions and pairs in ~54 ms) so erased sessions are excluded from both positive pairs and negative documents.
+4. **Keep `l2 >= 0.02` (or `0.10` for small pair counts).** Identity regularisation `l2 * (W - I)` helps keep untouched general directions close to frozen `potion-base-8M` when you only have 20 to 100 training pairs.

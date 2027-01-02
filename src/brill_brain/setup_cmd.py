@@ -9,6 +9,7 @@ Consent-first:
 from __future__ import annotations
 
 import shlex
+import shutil
 from pathlib import Path
 
 from brill_brain.config import (
@@ -50,23 +51,30 @@ def run_setup(
     base_dir: str | Path = "~/Brains",
     principal: str = "",
     timezone_name: str | None = None,
-    scope: str = "personal",
+    scope: str | None = None,
     connect: bool = True,
     import_sessions: bool = False,
     yes: bool = False,
     targets: list[str] | None = None,
     command: str | None = None,
 ) -> dict:
-    clean_scope = str(scope or "personal").strip().lower()
+    scope_explicit = scope is not None
+    clean_scope = str(scope if scope is not None else "personal").strip().lower()
     if clean_scope not in VALID_INSTANCE_SCOPES:
         raise ConfigError(f"invalid setup scope {scope!r}; choose from {', '.join(VALID_INSTANCE_SCOPES)}")
     folder_name = sanitize_name(name) if name else default_ledger_name(principal)
     inst = (Path(base_dir).expanduser() / folder_name).resolve()
     tz = (timezone_name or local_timezone()).strip() or "UTC"
 
-    # M5: When an instance already exists, build the preview strictly from its effective stored config!
+    # M5: When an instance already exists, reject explicit scope conflicts before indexing anything!
     if (inst / "brain.toml").is_file():
         existing_cfg = load_config(inst)
+        if scope_explicit and clean_scope != existing_cfg.scope:
+            suggested = f"{clean_scope}-ledger" if clean_scope != "shared" else "shared-ledger"
+            raise ConfigError(
+                f"existing vault at {inst} has scope={existing_cfg.scope!r}, not requested scope={clean_scope!r}; "
+                f"pass --name {suggested} (or a separate --dir) to keep vaults physically isolated"
+            )
         effective_name = existing_cfg.name
         effective_principal = existing_cfg.principal
         effective_tz = existing_cfg.timezone
@@ -83,8 +91,9 @@ def run_setup(
     chosen_targets = targets if targets is not None else detected
     planned_changes = _preview_harness_changes(inst, effective_name, chosen_targets, command) if connect else []
 
-    undo_cmd = format_undo_command(command or "brill-brain", inst)
-    snippet_cmd = f"{shlex.quote(command or 'brill-brain')} snippet --instance {shlex.quote(str(inst))}"
+    eff_cmd = command or ("brill-brain" if shutil.which("brill-brain") else str((Path.home() / ".local" / "bin" / "brill-brain").resolve()))
+    undo_cmd = format_undo_command(eff_cmd, inst)
+    snippet_cmd = f"{shlex.quote(eff_cmd)} snippet --instance {shlex.quote(str(inst))}"
     plan = {
         "instance": str(inst),
         "name": effective_name,
@@ -128,12 +137,25 @@ def run_setup(
 
     connect_res: dict | None = None
     if connect:
-        try:
-            connect_res = connect_all(inst, targets=chosen_targets, remove=False, dry_run=False, command=command)
-        except ConnectError as exc:
-            connect_res = {"overall": "incomplete", "error": str(exc), "connected_count": 0, "results": []}
+        if targets is None and not chosen_targets:
+            connect_res = {
+                "overall": "no_harnesses_detected",
+                "detected": [],
+                "targets": [],
+                "connected_count": 0,
+                "results": [],
+                "note": "No supported local agent harnesses detected; CLI vault is ready. Connect later with `brill-brain connect`.",
+                "undo": undo_cmd,
+            }
+        else:
+            try:
+                connect_res = connect_all(inst, targets=chosen_targets, remove=False, dry_run=False, command=command)
+            except ConnectError as exc:
+                connect_res = {"overall": "incomplete", "error": str(exc), "connected_count": 0, "results": []}
 
     if not connect:
+        overall = "verified"
+    elif connect_res is not None and connect_res.get("overall") == "no_harnesses_detected":
         overall = "verified"
     elif connect_res is None or connect_res.get("overall") == "incomplete":
         overall = "incomplete"

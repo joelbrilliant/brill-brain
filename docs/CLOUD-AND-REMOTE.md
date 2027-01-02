@@ -1,6 +1,6 @@
 # Running brill-brain Remotely and in the Cloud
 
-`brill-brain` v1.0 ships as a local-first SQLite database and stdio MCP server with zero network listeners. That keeps attack surface near zero and guarantees physical personal-vs-work separation on one machine.
+`brill-brain` ships as a local-first SQLite database and stdio MCP server with zero network listeners by default. That keeps attack surface near zero and guarantees physical personal-vs-work separation on one machine.
 
 If you want to share one vault across multiple laptops, a headless VPS, mobile bots, or cloud harnesses that accept remote MCP URLs (such as web agents or remote workers), you have three clean options and one trap to avoid.
 
@@ -21,7 +21,7 @@ If your primary vault lives on an always-on Mac mini, home server, or private VP
         "-o", "BatchMode=yes",
         "-o", "ServerAliveInterval=30",
         "your-tailscale-host",
-        "~/.local/bin/brill-brain", "mcp", "--instance", "~/Brains/personal"
+        "~/.local/bin/brill-brain", "serve", "--instance", "~/Brains/personal"
       ]
     }
   }
@@ -37,7 +37,7 @@ ssh your-tailscale-host '~/.local/bin/brill-brain remember "Prefer concise repli
 **Why this works well:**
 - Single SQLite writer on the host machine (zero WAL sync conflicts).
 - Encrypted end-to-end by SSH + WireGuard with no public HTTPS endpoint.
-- Works today on `brill-brain v1.0.1` with zero extra dependencies.
+- Works today on `brill-brain v1.1.0` with zero extra dependencies.
 
 ---
 
@@ -83,13 +83,13 @@ graph LR
 
 ```sh
 # 1. Install brill-brain on a small private VPS (1 vCPU / 512 MB RAM is plenty for SQLite + FTS5;
-#    1 GB RAM if enabling local potion-base-8M semantic search)
-python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v1.0.1"
+#    1 GB RAM if enabling local potion-base-8M semantic search with [potion])
+python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0"
 
 # 2. Initialise a dedicated personal vault
 brill-brain setup --yes --name personal --scope personal --dir ~/Brains --principal "Alex Rivera" --no-connect
 
-# 3. Back up nightly to encrypted offsite storage (restic / borg / encrypted S3)
+# 3. Back up nightly to encrypted offsite storage (includes consistent snapshots of brain.sqlite3 and sessions.sqlite3)
 brill-brain backup --instance ~/Brains/personal --out ~/Backups/brill-$(date +%F)
 ```
 

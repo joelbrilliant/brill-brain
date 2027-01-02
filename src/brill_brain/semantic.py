@@ -138,7 +138,12 @@ def _resolve_local_model_dir(model_spec: str) -> Path:
         snaps = sorted(p for p in snap_root.iterdir() if p.is_dir())
         if snaps:
             return snaps[-1].resolve()
-    raise SemanticPluginError(f"local semantic model not found at {raw!r} (no network downloads performed)")
+    raise SemanticPluginError(
+        f"local semantic model not found at {raw!r} (no network downloads performed). "
+        "Download once with: python3 -c \"from huggingface_hub import snapshot_download; "
+        "snapshot_download('minishlab/potion-base-8M', local_dir='~/Brains/models/potion-base-8M')\" "
+        "and set embedder_model = \"~/Brains/models/potion-base-8M\" under [semantic] in brain.toml"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -380,7 +385,6 @@ class PotionEmbedder:
                 },
                 sort_keys=True,
             )
-            has_ws_rules = bool(cfg.sessions.include_cwd_prefixes or cfg.sessions.exclude_cwd_prefixes)
         except Exception:
             return False
         sess_db = vault_dir / "sessions.sqlite3"
@@ -400,10 +404,9 @@ class PotionEmbedder:
                     con.close()
             except sqlite3.Error:
                 return False
-        if stored_sig is not None:
-            return stored_sig == cur_sig
-        # Manually written adapter without stored workspace signature: fail closed if workspace exclusions exist.
-        return not has_ws_rules
+        # Require exact persisted metadata binding (adapter SHA-256 + workspace policy) so pre-training
+        # archive snapshots or unmanaged files never silently inject stale weights.
+        return stored_sig is not None and stored_sig == cur_sig
 
     def _load_vault_adapter(self, vault_key: str) -> Any | None:
         """Load optional vault-local `potion_adapter.npy` strictly for this vault (never cross-vault)."""
@@ -651,22 +654,14 @@ class OllamaEmbedder:
         return [cid for cid, _ in self.rank_scored(vault_key, write_seq, query, items, top_k)]
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
-        adapter_cache = getattr(self, "_adapter_cache", None)
         with self._lock:
             self._cache_epoch += 1
             if vault_key is None:
                 self._cache.clear()
-                if adapter_cache is not None:
-                    adapter_cache.clear()
             else:
                 prefix = f"{vault_key}:"
                 for k in [key for key in self._cache if key[0] == vault_key or key[0].startswith(prefix)]:
                     self._cache.pop(k, None)
-                if adapter_cache is not None:
-                    if vault_key.startswith("sessions:"):
-                        adapter_cache.pop(vault_key[len("sessions:") :], None)
-                    else:
-                        adapter_cache.pop(vault_key, None)
 
 
 class ConfiguredSemanticHook:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -519,7 +520,7 @@ def capture_turn(
     res_status = str(live_r["status"])
     receipt_text = (
         f"Saved to inbox ({rec_id}, {res_space}/{res_proj}, {eff_kind}): "
-        f"{cand.title} (forget: brill-brain forget {rec_id})"
+        f"{cand.title} (forget: brill-brain forget {rec_id} --instance {shlex.quote(str(root))})"
     )
     return {
         "captured": True,

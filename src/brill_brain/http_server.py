@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -534,16 +535,21 @@ def create_http_server(
         if parsed.scheme and parsed.netloc:
             allowed_origin_set.add(f"{parsed.scheme.lower()}://{parsed.netloc.lower()}")
 
-    return BrillMcpHttpServer(
-        (clean_host, int(port)),
-        instance_dir=inst,
-        token_store=token_store,
-        allowed_hosts=frozenset(allowed_host_set),
-        allowed_origins=frozenset(allowed_origin_set),
-        max_body_bytes=max_body_bytes,
-        auth_fail_limit=auth_fail_limit,
-        call_limit=call_limit,
-    )
+    try:
+        return BrillMcpHttpServer(
+            (clean_host, int(port)),
+            instance_dir=inst,
+            token_store=token_store,
+            allowed_hosts=frozenset(allowed_host_set),
+            allowed_origins=frozenset(allowed_origin_set),
+            max_body_bytes=max_body_bytes,
+            auth_fail_limit=auth_fail_limit,
+            call_limit=call_limit,
+        )
+    except OSError as exc:
+        raise HttpServerError(
+            f"cannot bind {clean_host}:{port}: {exc.strerror or exc} (pick another --port or stop the process using port {port})"
+        ) from exc
 
 
 def serve_http(
@@ -566,6 +572,15 @@ def serve_http(
         no_auth_loopback_only=no_auth_loopback_only,
         allow_hosts=allow_hosts,
         allow_origins=allow_origins,
+    )
+    bound_host, bound_port = srv.server_address[:2]
+    url_host = f"[{bound_host}]" if ":" in str(bound_host) else str(bound_host)
+    auth_label = "bearer-sha256" if srv.token_store is not None else "loopback-no-auth"
+    print(
+        f"brill-brain serve-http {__version__} listening on http://{url_host}:{bound_port}/mcp "
+        f"(vault: {srv.instance_dir}, auth: {auth_label})",
+        file=sys.stderr,
+        flush=True,
     )
     try:
         srv.serve_forever()

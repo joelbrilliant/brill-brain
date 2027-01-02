@@ -157,6 +157,20 @@ def render_brain_toml(
         "[sessions]",
         "# Consent-first: historical past-session indexing stays off until enabled.",
         f"record = {'true' if record_sessions else 'false'}",
+        (
+            '# exclude_cwd_prefixes = ["~/Work"]   # Keep work directories out of a personal archive'
+            if clean_scope != "work"
+            else '# include_cwd_prefixes = ["~/Work"]   # Limit a work archive strictly to work directories'
+        ),
+        "",
+        "# [capture]",
+        "# enabled = false   # Set true to let `brill-brain capture --hook` save explicit cues to inbox",
+        "",
+        "# [semantic]",
+        "# enabled = false   # Opt-in local potion-base-8M CPU hybrid session search (install [potion] extra)",
+        '# embedder = "potion"',
+        '# embedder_model = "~/Brains/models/potion-base-8M"',
+        '# verifier = "none"',
     ]
     profiles = antigravity_profiles or {}
     if profiles:

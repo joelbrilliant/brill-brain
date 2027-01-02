@@ -24,13 +24,32 @@ def _out(data, *, as_json: bool = False) -> None:
         print(data, end="" if data.endswith("\n") else "\n")
 
 
+def _welcome_text() -> str:
+    return (
+        f"brill-brain {__version__} - local SQLite memory ledger and session archive.\n\n"
+        "Quick start:\n"
+        "  brill-brain setup --principal \"Your Name\" --yes   Create a personal vault and wire local MCP harnesses\n"
+        "  brill-brain remember \"Prefer concise replies.\" --kind preference --confirmed\n"
+        "  brill-brain recall \"What are my preferences?\"     Silence-first recall\n"
+        "  brill-brain forget <key-or-id> --everywhere       Physical SQLite + FTS5 erasure with proof\n"
+        "  brill-brain overview                              One-screen summary of active memory\n"
+        "  brill-brain doctor --smoke                        Check health, MCP handshake, and round-trip smoke\n\n"
+        "Vault discovery:\n"
+        "  Pass --instance <dir> or set BRILL_BRAIN_INSTANCE. When omitted, a single ledger in ~/Brains is auto-selected.\n\n"
+        "Run `brill-brain --help` for all commands or `brill-brain <cmd> --help` for options.\n"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="brill-brain",
-        description="Zero-model local SQLite memory ledger and cross-harness session archive.",
+        description=(
+            "Zero-model local SQLite memory ledger and cross-harness session archive. "
+            "Pass --instance <dir> or set BRILL_BRAIN_INSTANCE (a single ledger under ~/Brains is auto-selected)."
+        ),
     )
     p.add_argument("--version", action="version", version=f"brill-brain {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=False)
 
     sp = sub.add_parser("init", help="Create a new local brill-brain ledger.")
     sp.add_argument("--instance", help="Target directory (default ~/Brains/my-ledger).")
@@ -53,9 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--timezone", help="IANA timezone name.")
     sp.add_argument(
         "--scope",
-        default="personal",
+        default=None,
         choices=["personal", "work", "shared"],
-        help="Vault trust boundary (default 'personal'; use --scope work for a separate physical work vault or --scope shared for a 3-space ledger).",
+        help="Vault trust boundary (default 'personal' on new vaults; use --scope work --name work-ledger for a separate physical work vault).",
     )
     sp.add_argument("--no-connect", action="store_true", help="Create brain without modifying harness configs.")
     sp.add_argument("--import-sessions", action="store_true", help="Opt in to indexing local past sessions.")
@@ -383,6 +402,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     ns = parser.parse_args(argv)
+    if not ns.cmd:
+        _out(_welcome_text(), as_json=False)
+        return 0
     try:
         if ns.cmd == "serve":
             return mcp_server.serve(resolve_instance(ns.instance))

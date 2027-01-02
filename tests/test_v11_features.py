@@ -1321,4 +1321,126 @@ def test_v11_pass4_late_archive_swap_short_symbol_feedback_and_stale_adapter_inv
     assert not (v_ex / adapter.ADAPTER_FILENAME).exists()
 
 
+def test_v11_day1_user_ux_and_safety_fixes(tmp_path: Path, monkeypatch, capsys):
+    """Covers all Day-1 user walkthrough blockers & polish: setup scope guard, zero-harness install, doctor --smoke preserving adapter, full backup with sessions, pre-training snapshot rejecting stale adapter, bare CLI help, capture --instance, occupied HTTP port."""
+    import shutil
+    import socket
+    import tarfile
+    from brill_brain import capture, doctor, setup_cmd
+    from brill_brain.config import ConfigError
+    from brill_brain.store import backup_instance
+
+    # 1. Bare `brill-brain` prints quickstart and exits 0 (no exit-2 argparse error)
+    assert cli.main([]) == 0
+    out_bare = capsys.readouterr().out
+    assert "Quick start:" in out_bare
+    assert "BRILL_BRAIN_INSTANCE" in out_bare
+
+    # 2. Clean machine with zero detected harnesses succeeds (`status == 'verified'`), AND explicit `--scope work`
+    # on an existing `personal` vault fails closed with ConfigError!
+    clean_home = tmp_path / "clean_home"
+    clean_home.mkdir()
+    monkeypatch.setenv("HOME", str(clean_home))
+    monkeypatch.setenv("PATH", "")
+
+    s1 = setup_cmd.run_setup(base_dir=clean_home / "Brains", principal="Alex Rivera", yes=True, connect=True)
+    assert s1["status"] == "verified"
+    assert s1["connect"]["overall"] == "no_harnesses_detected"
+    inst = Path(s1["brain"]["instance"])
+    assert inst.name == "alex-ledger"
+
+    with pytest.raises(ConfigError, match="work-ledger"):
+        setup_cmd.run_setup(
+            base_dir=clean_home / "Brains",
+            principal="Alex Rivera",
+            scope="work",
+            import_sessions=True,
+            yes=True,
+            connect=False,
+        )
+
+    # 3. `capture` undo receipt includes `--instance` so it works cleanly in multi-vault setups!
+    cap = capture.capture_turn(inst, "Remember that staging deploys run on Thursdays.", require_opt_in=False)
+    assert cap["captured"] is True
+    assert "--instance" in cap["receipt_text"]
+    assert str(inst) in cap["receipt_text"]
+
+    # 4. `serve-http` raises clean HttpServerError on occupied port (no raw OSError traceback)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    busy_port = sock.getsockname()[1]
+    try:
+        with pytest.raises(http_server.HttpServerError, match="cannot bind"):
+            http_server.create_http_server(inst, host="127.0.0.1", port=busy_port, no_auth_loopback_only=True)
+    finally:
+        sock.close()
+
+    # 5. Full backup includes `sessions.sqlite3` + `session_feedback`; pre-training snapshot rejects stale adapter;
+    #    AND `doctor --smoke` preserves trained `potion_adapter.npy` and real vault `OVERVIEW.md` forgotten count!
+    pytest.importorskip("numpy")
+    pytest.importorskip("safetensors")
+    pytest.importorskip("tokenizers")
+    vocab = [
+        "kestrel", "nats", "jetstream", "billing", "queue", "payment", "broker", "pipeline",
+        "bramble", "rainwater", "pump", "october", "council", "rates", "rental", "property",
+    ]
+    model_dir = _make_tiny_potion_model(tmp_path / "tiny-potion", vocab, dim=16)
+
+    jl = tmp_path / "s.jsonl"
+    jl.write_text(
+        "\n".join([
+            json.dumps({"session_id": "s1", "started_at": "2027-01-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "kestrel billing queue nats jetstream"}]}),
+            json.dumps({"session_id": "s2", "started_at": "2027-01-01T10:05:00Z", "messages": [{"id": "m2", "role": "user", "content": "bramble rainwater pump october council rates"}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(inst, jl)
+
+    # Take pre-training snapshot BEFORE any feedback or adapter metadata exists
+    pre_train_snap = tmp_path / "pre_train_sessions.sqlite3"
+    shutil.copy2(inst / "sessions.sqlite3", pre_train_snap)
+
+    adapter.record_session_feedback(inst, "payment broker pipeline", "import:s1")
+    adapter.record_session_feedback(inst, "rental property rainwater", "import:s2")
+    adapter.train_vault_potion_adapter(inst, model_spec=str(model_dir), l2=0.05, epochs=15)
+    assert (inst / adapter.ADAPTER_FILENAME).is_file()
+
+    # Backup MUST include sessions.sqlite3 and feedback!
+    bk = backup_instance(inst, tmp_path / "backups", label="full")
+    assert bk["includes_sessions"] is True
+    with tarfile.open(bk["bundle"], "r:gz") as tf:
+        names = tf.getnames()
+    assert "brain.sqlite3" in names
+    assert "sessions.sqlite3" in names
+
+    # doctor --smoke MUST NOT delete potion_adapter.npy or mutate OVERVIEW.md forgotten counts!
+    ov_before = (inst / "OVERVIEW.md").read_text(encoding="utf-8") if (inst / "OVERVIEW.md").is_file() else ""
+    doc = doctor.run_doctor(inst, smoke=True)
+    sm = next(c for c in doc["checks"] if c["name"] == "round_trip_smoke")
+    assert sm["status"] == "pass"
+    assert (inst / adapter.ADAPTER_FILENAME).is_file()
+    if ov_before:
+        assert (inst / "OVERVIEW.md").read_text(encoding="utf-8") == ov_before
+
+    # Doctor MUST flag broken [semantic] configuration as status='fail'
+    toml_p = inst / "brain.toml"
+    orig_toml = toml_p.read_text(encoding="utf-8")
+    toml_p.write_text(
+        orig_toml + '\n[semantic]\nenabled = true\nembedder = "potion"\nembedder_model = "/nonexistent/model"\n',
+        encoding="utf-8",
+    )
+    doc_bad_sem = doctor.run_doctor(inst, smoke=False)
+    sem_chk = next(c for c in doc_bad_sem["checks"] if c["name"] == "semantic_config")
+    assert sem_chk["status"] == "fail"
+    assert doc_bad_sem["ok"] is False
+    toml_p.write_text(orig_toml, encoding="utf-8")
+
+    # Restoring pre-training snapshot (no workspace filters, no adapter metadata) MUST reject stale weights!
+    shutil.copy2(pre_train_snap, inst / "sessions.sqlite3")
+    fresh_emb = semantic.PotionEmbedder(str(model_dir))
+    assert fresh_emb._load_vault_adapter(f"sessions:{inst.resolve()}") is None
+
+
+
 

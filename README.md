@@ -46,8 +46,8 @@ python3 -m pip install "git+https://github.com/joelbrilliant/brill-brain.git@v1.
 ## Why Silence-First SQLite
 
 - **Silence beats noise.** Two-stage retrieval separates broad SQLite FTS5 + synonym discovery from precision admission (`auto_turn` vs `explicit_recall`). Mechanical coding prompts, unrelated decoys, expired overrides, tentative guesses, and unresolved disputes inject `0` tokens. When an agent needs deeper context, MCP instructions guide a clean pull ladder (`recall` -> `search` / `records_query` / `fact_get` -> ask on `[DISPUTED]`).
-- **Zero background ML bloat.** Roughly `250 KiB` offline installer, Python stdlib + SQLite only. Warm MCP recall runs in a few milliseconds on CPU (cold CLI startup adds Python boot time, roughly `150 ms`) with zero third-party runtime dependencies.
-- **Physical personal-vs-work isolation.** `brill-brain setup` creates a bound `personal` vault by default (`~/Brains/<name>-ledger`) so agents recall without scope-flag friction. Need strict separation for employer work? Spin up a second physically isolated SQLite vault with `brill-brain setup --name work-ledger --scope work --yes --principal "Alex Rivera"`, and set `exclude_cwd_prefixes = ["~/Work"]` under `[sessions]` in your personal `brain.toml` so work chats (and sessions with no recorded working directory) fail closed and never enter your personal session archive.
+- **Zero background ML bloat.** Roughly `385 KiB` offline installer, Python stdlib + SQLite only. Warm MCP recall runs in a few milliseconds on CPU (cold CLI startup adds Python boot time, roughly `150 ms`) with zero third-party runtime dependencies.
+- **Physical personal-vs-work isolation.** `brill-brain setup` creates a bound `personal` vault by default (`~/Brains/<name>-ledger`) so agents recall without scope-flag friction. Need strict separation for employer work? Create a second physically isolated SQLite vault with `brill-brain setup --name work-ledger --scope work --yes --principal "Alex Rivera"`. Before turning on `--import-sessions`, configure **both** sides under `[sessions]` in each `brain.toml`: set `exclude_cwd_prefixes = ["~/Work"]` in your personal vault and `include_cwd_prefixes = ["~/Work"]` in your work vault so chats (and any session missing a working directory) fail closed on both sides.
 - **Temporal truth and real erasure.** Non-destructive temporary overrides restore their base on expiry, conflicting claims ingested via `note` (reconciled slots) surface as `[DISPUTED]` pairs, `remember` blocks unconfirmed overwrites of confirmed facts, standing safety constraints require explicit `--triggers` (up to 5 per vault, `<= 100` tokens), and `forget` scrubs SQLite + FTS5 (`VACUUM`) and blocks replay of forgotten claims.
 - **10-second human trust loop.** Every write refreshes a read-only `OVERVIEW.md`. Edit safely with `export-md` and `edit-apply` (per-item version + SHA-256 checks and unified diff preview), and inspect exact injection decisions with write-free `preview`.
 - **Safe v1-to-v2 upgrade and consent-first session archive.** `brill-brain migrate` backs up v1 ledgers (`brain.sqlite3.v1.bak`) before upgrading to schema v2. Optional 5-harness past session indexing stays off until you pass `--import-sessions`.
@@ -71,18 +71,25 @@ brill-brain overview --instance ~/Brains/alex-ledger
 # Print a copy-pasteable AGENTS.md / CLAUDE.md snippet for your harnesses
 brill-brain snippet --instance ~/Brains/alex-ledger
 
-# Version-checked Markdown editing (preview diff first, then commit with --yes), capture-with-receipt, supersession, and real physical erasure
+# Version-checked Markdown editing (edit, preview diff, then commit with --yes), capture-with-receipt, supersession, and real physical erasure
 brill-brain capture "Remember that staging deploys run on Thursdays." --instance ~/Brains/alex-ledger
 brill-brain export-md --instance ~/Brains/alex-ledger --out edits.md
+python3 -c 'p="edits.md"; open(p,"w").write(open(p).read().replace("runnable commands.","runnable commands and short diffs."))'
 brill-brain edit-apply edits.md --instance ~/Brains/alex-ledger
 brill-brain edit-apply edits.md --yes --instance ~/Brains/alex-ledger
 brill-brain correct "deploy.staging_url" "https://preview.example.com" --reason "Moved staging domain" --confirmed --instance ~/Brains/alex-ledger
 brill-brain forget "deploy.staging_url" --everywhere --reason user_forget --instance ~/Brains/alex-ledger
+rm -f edits.md   # Exported Markdown files sit outside live vault erasure scope
 
 # Import external transcripts in JSONL format and inspect archive status
+cat <<'EOF' > transcripts.jsonl
+{"session_id":"s_kestrel","started_at":"2027-01-01T10:00:00Z","messages":[{"id":"m1","role":"user","content":"Kestrel uses NATS JetStream for our payment broker queue."}]}
+{"session_id":"s_bramble","started_at":"2027-01-01T10:05:00Z","messages":[{"id":"m2","role":"user","content":"Bramble cottage rainwater pump service is due in October."}]}
+EOF
 brill-brain sessions import transcripts.jsonl --format jsonl --instance ~/Brains/alex-ledger
+brill-brain sessions search "payment broker" --instance ~/Brains/alex-ledger
 
-# Verify health, MCP handshake, recall + silence, and redaction smoke
+# Verify health, MCP handshake, isolated round-trip recall + silence + redaction smoke
 brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 ```
 
@@ -101,31 +108,37 @@ brill-brain doctor --smoke --instance ~/Brains/alex-ledger
 
 ## Optional Local Semantic Add-On (Off by Default)
 
-Core `brill-brain` uses zero ML models and zero runtime dependencies. If you want hybrid dense + FTS5 session search over large chat archives (using a ~30 MB local `potion-base-8M` model on CPU) or an optional verifier veto, install the `[semantic]` extra and enable `[semantic]` in your vault's `brain.toml`:
+Core `brill-brain` uses zero ML models and zero runtime dependencies. If you want hybrid dense + FTS5 session search over large chat archives (using a ~31 MB local `potion-base-8M` model on CPU), install the slim `[potion]` extra (`numpy`, `safetensors`, `tokenizers` — or `[semantic]` if you also want ONNX verifier support) into the same environment running `brill-brain`, download the model once locally, and enable `[semantic]` in your vault's `brain.toml`:
 
 ```sh
-python3 -m pip install "brill-brain[semantic] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0"
-# Or from a local checkout:
-python3 -m pip install ".[semantic]"
+# 1. Install [potion] extras into the brill-brain CLI environment
+uv tool install --reinstall --from "git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0#egg=brill-brain[potion]"
+# Or with pip (from GitHub or a local checkout):
+# python3 -m pip install "brill-brain[potion] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0"
+
+# 2. Download minishlab/potion-base-8M locally once (~31 MB; brill-brain never downloads models at runtime)
+python3 -c "from huggingface_hub import snapshot_download; snapshot_download('minishlab/potion-base-8M', local_dir='~/Brains/models/potion-base-8M')"
 ```
 
 ```toml
 [semantic]
 enabled = true
 embedder = "potion"
-embedder_model = "/path/to/local/potion-base-8M"
+embedder_model = "~/Brains/models/potion-base-8M"
 verifier = "none"
 ```
 
-Power users can also adapt frozen `potion-base-8M` to personal codenames and jargon with a vault-local `256 KiB` query matrix (wiped automatically whenever `forget` runs):
+Power users can also adapt frozen `potion-base-8M` to personal codenames and jargon with a vault-local `256 KiB` query matrix (needs at least 2 archived sessions and 2 feedback pairs; wiped automatically whenever `forget` runs):
 
 ```sh
 brill-brain sessions feedback "payment broker pipeline" import:s_kestrel --instance ~/Brains/alex-ledger
+brill-brain sessions feedback "rental property rainwater" import:s_bramble --instance ~/Brains/alex-ledger
 brill-brain sessions adapt --instance ~/Brains/alex-ledger
+brill-brain sessions search "payment broker pipeline" --instance ~/Brains/alex-ledger
 brill-brain sessions adapt --reset --instance ~/Brains/alex-ledger
 ```
 
-Everything stays strictly local on CPU (or loopback `127.0.0.1` if using `embedder = "ollama"`). Automatic semantic rescue is disabled so unanswerable queries abstain cleanly, and all truth, scope, and tombstone rules run before any model sees candidates.
+Run `brill-brain doctor --instance ~/Brains/alex-ledger` afterward to confirm `semantic_config` loads cleanly. Everything stays strictly local on CPU (or loopback `127.0.0.1` if using `embedder = "ollama"`). Automatic semantic rescue is disabled so unanswerable queries abstain cleanly, and all truth, scope, and tombstone rules run before any model sees candidates.
 
 ## Built-In Streamable HTTP MCP (`serve-http`)
 

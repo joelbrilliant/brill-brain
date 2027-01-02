@@ -1329,8 +1329,14 @@ def verify_integrity(instance_dir: str | Path) -> dict:
     }
 
 
-def backup_instance(instance_dir: str | Path, out_dir: str | Path, *, label: str = "backup") -> dict:
-    """Create a consistent SQLite backup archive containing brain.sqlite3 (incl. session tombstones), brain.toml, ROUTER.md, and manifest.json."""
+def backup_instance(
+    instance_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    label: str = "backup",
+    include_sessions: bool = True,
+) -> dict:
+    """Create a consistent SQLite backup archive containing brain.sqlite3, sessions.sqlite3 (when present), brain.toml, ROUTER.md, and manifest.json."""
     root = Path(instance_dir).expanduser().resolve()
     cfg = load_config(root)
     out = Path(out_dir).expanduser().resolve()
@@ -1351,13 +1357,29 @@ def backup_instance(instance_dir: str | Path, out_dir: str | Path, *, label: str
             dst.close()
             src.close()
 
+        includes_sessions = False
+        snap_sess = stage / "sessions.sqlite3"
+        sess_path = root / "sessions.sqlite3"
+        if include_sessions and sess_path.is_file() and not sess_path.is_symlink():
+            reject_vault_symlinks(root, "sessions.sqlite3")
+            s_src = sqlite3.connect(f"{sess_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+            s_dst = sqlite3.connect(str(snap_sess))
+            try:
+                s_src.backup(s_dst)
+                includes_sessions = True
+            finally:
+                s_dst.close()
+                s_src.close()
+
         manifest = {
-            "format": "brill-brain.backup.v1",
+            "format": "brill-brain.backup.v2" if includes_sessions else "brill-brain.backup.v1",
             "version": __version__,
             "schema_version": SCHEMA_VERSION,
             "name": cfg.name,
             "created_at": utc_now(),
             "last_write_seq": last_seq,
+            "includes_sessions": includes_sessions,
+            "adapter_excluded_derived_cache": True,
         }
         manifest_path = stage / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -1365,6 +1387,8 @@ def backup_instance(instance_dir: str | Path, out_dir: str | Path, *, label: str
         bundle_path = out / f"{cfg.name}-{stamp}-seq{last_seq}-{clean_label}.tar.gz"
         with tarfile.open(bundle_path, "w:gz") as tar:
             tar.add(snap_db, arcname=DB_FILENAME)
+            if includes_sessions:
+                tar.add(snap_sess, arcname="sessions.sqlite3")
             tar.add(root / "brain.toml", arcname="brain.toml")
             if (root / "ROUTER.md").is_file():
                 tar.add(root / "ROUTER.md", arcname="ROUTER.md")
@@ -1378,4 +1402,5 @@ def backup_instance(instance_dir: str | Path, out_dir: str | Path, *, label: str
         "bytes": bundle_path.stat().st_size,
         "sha256": digest,
         "last_write_seq": last_seq,
+        "includes_sessions": includes_sessions,
     }

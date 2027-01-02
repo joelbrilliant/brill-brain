@@ -956,15 +956,6 @@ def upgrade_legacy_session_seq_refs(
     return updated
 
 
-def _strip_ref_hmac(ref: str) -> str:
-    clean = str(ref or "").strip()
-    if "|" not in clean:
-        return clean
-    parts = clean.split("|")
-    kept = [parts[0], *(p for p in parts[1:] if not p.strip().startswith("hmac:"))]
-    return "|".join(kept)
-
-
 def _upsert_session_turn_tombstone_in_tx(
     con: sqlite3.Connection,
     *,

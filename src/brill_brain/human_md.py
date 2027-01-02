@@ -1136,6 +1136,7 @@ def render_overview_md(instance_dir: str | Path, *, now_ts: float | None = None)
 
     lines.extend(["", "## Always on"])
     if always_on_lines:
+        lines.append("_Safety rules loaded automatically only when matching triggers appear._")
         lines.extend(always_on_lines)
     else:
         lines.append("_No standing safety rules._")

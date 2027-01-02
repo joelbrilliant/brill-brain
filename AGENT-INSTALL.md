@@ -83,7 +83,7 @@ BRAIN_DIR="<brain.instance from setup output, e.g. $HOME/Brains/alex-ledger>"
 "$BRILL_BIN" snippet --instance "$BRAIN_DIR"
 ```
 
-`doctor --smoke` checks SQLite integrity, verifies configured harness configs, builds the Table of Contents, drives the MCP stdio server handshake, and runs a live temporary `remember -> correct -> MCP recall/silence/search -> forget -> MCP source-redaction` cycle, removing its temporary test items afterward.
+`doctor --smoke` checks SQLite integrity, verifies configured harness configs (and any enabled `[semantic]` model), builds the Table of Contents, drives the MCP stdio server handshake, and runs an isolated temporary `remember -> correct -> MCP recall/silence/search -> forget -> MCP source-redaction` cycle without mutating the person's real vault.
 
 Share the printed `snippet` with the person so they can paste it into their `AGENTS.md`, `CLAUDE.md`, or Cursor rules (connecting MCP exposes the read tools, while the snippet ensures agents reliably check memory and write confirmed updates via CLI).
 
@@ -97,7 +97,7 @@ Report from actual command output (distinguishing `verified`, `restart_required`
 - Exact undo steps from the setup receipt:
   - Disconnect harnesses: copy the exact `undo.disconnect` command printed by setup (properly quoted for spaces).
   - Remove CLI: `rm -rf ~/.local/share/brill-brain ~/.local/bin/brill-brain` (or `uv tool uninstall brill-brain` if installed via `uv`).
-  - Brain data stays at `"$BRAIN_DIR"` until the person deletes it themselves (back up first with `"$BRILL_BIN" backup --instance "$BRAIN_DIR" --out <dir>`).
+  - Brain data stays at `"$BRAIN_DIR"` until the person deletes it themselves (back up first with `"$BRILL_BIN" backup --instance "$BRAIN_DIR" --out <dir>`, which snapshots both `brain.sqlite3` and `sessions.sqlite3` when present).
 
 ## 7. Quick Day-1 Verification Test
 
