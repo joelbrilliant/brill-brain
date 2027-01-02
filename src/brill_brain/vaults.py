@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from brill_brain import gate, ledger, preview as preview_mod, store, truth, wording
-from brill_brain.config import load_workspace_config, render_workspace_toml
+from brill_brain.config import load_config, load_workspace_config, render_workspace_toml
 from brill_brain.truth import (
     VALID_VAULT_SCOPES,
     ConflictResolution,
@@ -208,8 +208,11 @@ class VaultRouter:
                     "not_loaded": gate.collapse_not_loaded({}),
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
                 }
+            sc_dir = self._vault_dirs[sc]
+            sc_toml = sc_dir / "brain.toml"
+            sc_cfg = load_config(sc_dir) if (sc_toml.exists() or sc_toml.is_symlink()) else None
             res = gate.evaluate_vault_recall(
-                self._vault_dirs[sc],
+                sc_dir,
                 query,
                 mode=mode,
                 scope=sc,
@@ -222,12 +225,13 @@ class VaultRouter:
                 label_scope=False,
                 pack=True,
                 semantic_hook=semantic_hook,
+                cfg=sc_cfg,
             )
             if mode == "explicit_recall" and res.abstained:
                 from brill_brain.sessions.store import explicit_recall_session_fallback
 
                 fb = explicit_recall_session_fallback(
-                    self._vault_dirs[sc],
+                    sc_dir,
                     query,
                     scope=sc,
                     space_filter=sc,
@@ -240,6 +244,7 @@ class VaultRouter:
                     ledger_abstain_reason=res.abstain_reason,
                     ledger_not_loaded=res.not_loaded,
                     semantic_hook=semantic_hook,
+                    initial_cfg=sc_cfg,
                 )
                 if fb is not None:
                     if persist_receipt and fb["items"]:
@@ -282,11 +287,16 @@ class VaultRouter:
         abstain_by_scope: dict[str, str] = {}
         abstain_reasons: list[str] = []
 
+        sc_cfgs: dict[str, Any] = {}
         for sc in ("personal", "work"):
             if not self._vault_exists(sc):
                 continue
+            sc_dir = self._vault_dirs[sc]
+            sc_toml = sc_dir / "brain.toml"
+            sc_cfg = load_config(sc_dir) if (sc_toml.exists() or sc_toml.is_symlink()) else None
+            sc_cfgs[sc] = sc_cfg
             vres = gate.evaluate_vault_recall(
-                self._vault_dirs[sc],
+                sc_dir,
                 query,
                 mode=mode,
                 scope=sc,
@@ -299,6 +309,7 @@ class VaultRouter:
                 label_scope=True,
                 pack=False,
                 semantic_hook=semantic_hook,
+                cfg=sc_cfg,
             )
             combined_admitted.extend(vres.admitted)
             not_loaded_by_scope[sc] = dict(vres.not_loaded)
@@ -334,6 +345,7 @@ class VaultRouter:
                         ledger_abstain_reason=abstain_by_scope.get(sc, reason),
                         ledger_not_loaded=not_loaded_by_scope.get(sc, {}),
                         semantic_hook=semantic_hook,
+                        initial_cfg=sc_cfgs.get(sc),
                     )
                     if fb is not None:
                         for it in fb["items"]:

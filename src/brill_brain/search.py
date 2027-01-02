@@ -1008,6 +1008,7 @@ def recall(
             ledger_abstain_reason=res.abstain_reason,
             ledger_not_loaded=res.not_loaded,
             semantic_hook=semantic_hook,
+            initial_cfg=loaded_cfg,
         )
         if fb is not None:
             return {

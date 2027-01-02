@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from brill_brain import gate, truth
+from brill_brain.config import load_config
 
 RecallMode = Literal["auto_turn", "explicit_recall"]
 
@@ -170,6 +171,11 @@ def preview_instance(
     # Single-instance read-only evaluation (zero writes, zero receipts, identical space_filter to recall()).
     eff_scope = str(scope or "unbound").strip().lower()
     space_filter = eff_scope if eff_scope in ("personal", "work", "general") else None
+    loaded_cfg = None
+    if isinstance(instance_dir_or_router, (str, Path)):
+        cfg_file = Path(instance_dir_or_router) / "brain.toml"
+        if cfg_file.exists() or cfg_file.is_symlink():
+            loaded_cfg = load_config(instance_dir_or_router)
     res = gate.evaluate_vault_recall(
         instance_dir_or_router,
         query,
@@ -184,6 +190,7 @@ def preview_instance(
         label_scope=(eff_scope == "both"),
         pack=True,
         semantic_hook=semantic_hook,
+        cfg=loaded_cfg,
     )
     if mode == "explicit_recall" and res.abstained:
         from brill_brain.sessions.store import explicit_recall_session_fallback
@@ -203,6 +210,7 @@ def preview_instance(
             ledger_abstain_reason=res.abstain_reason,
             ledger_not_loaded=res.not_loaded,
             semantic_hook=semantic_hook,
+            initial_cfg=loaded_cfg,
         )
         if fb is not None:
             fb_payload = {**fb, "not_loaded": res.not_loaded}

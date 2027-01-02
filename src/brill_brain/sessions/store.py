@@ -2637,6 +2637,7 @@ def _ledger_session_guards(
     *,
     sessions_con: sqlite3.Connection | None = None,
     collect_migrations: dict | None = None,
+    is_shared_vault: bool | None = None,
 ) -> tuple[
     set[str],
     dict[str, list[TurnTombstone]],
@@ -2649,7 +2650,8 @@ def _ledger_session_guards(
 
     Fails closed if brain.toml is invalid or brain.sqlite3 cannot be opened or queried.
     """
-    is_shared_vault, _inc_p, _exc_p = _load_session_guard_config(instance_dir)
+    if is_shared_vault is None:
+        is_shared_vault, _inc_p, _exc_p = _load_session_guard_config(instance_dir)
 
     try:
         lcon = connect_ledger_ro(instance_dir)
@@ -4766,26 +4768,32 @@ def search_sessions(
     max_timestamp: float | None = None,
     include_match_meta: bool = False,
     required_scope: str | None = None,
+    expected_policy: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None,
 ) -> list[dict]:
     # B1: verify live brain.toml, ledger tombstones, workspace boundaries & pending scrubs first.
     loaded_cfg = None
     toml_path = Path(instance_dir).expanduser() / "brain.toml"
     if toml_path.is_file() or toml_path.is_symlink():
         loaded_cfg = load_config(instance_dir)
-    if required_scope is not None:
-        live_scope = str(loaded_cfg.scope or "shared").strip().lower() if loaded_cfg is not None else "shared"
-        if live_scope not in ("personal", "work") or live_scope != required_scope:
-            return []
-    _is_shared_s, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir, cfg=loaded_cfg)
+    is_shared_s, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir, cfg=loaded_cfg)
+    live_scope = str(loaded_cfg.scope or "shared").strip().lower() if loaded_cfg is not None else "shared"
+    if expected_policy is not None and (live_scope, include_prefixes, exclude_prefixes) != expected_policy:
+        return []
+    if required_scope is not None and (live_scope not in ("personal", "work") or live_scope != required_scope):
+        return []
     con = _connect_ro(instance_dir)
     if con is None:
-        _ledger_session_guards(instance_dir)
+        _ledger_session_guards(instance_dir, is_shared_vault=is_shared_s)
         return []
     # Hold a single consistent MVCC read snapshot across guards, FTS5, sessions, messages, and deferred snippets.
     # Fail closed if BEGIN DEFERRED fails so concurrent writes can never split reads across snapshots.
     try:
         con.execute("BEGIN DEFERRED")
-        suppressed, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(instance_dir, sessions_con=con)
+        suppressed, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(
+            instance_dir,
+            sessions_con=con,
+            is_shared_vault=is_shared_s,
+        )
         if pending_scrubs:
             return []
         scols = _sessions_table_cols(con)
@@ -5127,12 +5135,12 @@ def search_sessions(
                     SELECT m.id, m.session_fk, m.seq, m.role, m.content, m.timestamp
                     FROM messages m
                     JOIN sessions s ON s.id = m.session_fk
-                    ORDER BY s.updated_at DESC, m.seq ASC
+                    ORDER BY s.updated_at DESC, m.seq ASC, m.session_fk ASC, m.id ASC
                     LIMIT ?
                     """,
                     (_SESSION_DENSE_MAX_TURNS,),
                 ).fetchall()
-            allowed_msgs: list[tuple[float, int, int, str, str, str, float]] = []
+            allowed_msgs: list[tuple[float, int, str, int, str, str, float]] = []
             max_msg_id = 0
             for mid_raw, sid_raw, seq_raw, role_raw, content_raw, msg_ts_raw in msg_rows:
                 sid = str(sid_raw)
@@ -5155,17 +5163,17 @@ def search_sessions(
                 mid = int(mid_raw)
                 if mid > max_msg_id:
                     max_msg_id = mid
-                allowed_msgs.append((-smeta[2], seq_m, mid, sid, str(role_raw), content, eff_ts))
+                allowed_msgs.append((-smeta[2], seq_m, sid, mid, str(role_raw), content, eff_ts))
 
             if needs_py_sort and len(allowed_msgs) > 1:
-                # Exact (s.updated_at DESC, m.seq ASC, m.id ASC) order matching SQLite ORDER BY without copying body text.
+                # Exact (s.updated_at DESC, m.seq ASC, m.session_fk ASC, m.id ASC) order matching SQLite idx_messages_session scan.
                 allowed_msgs.sort()
 
             items: list[tuple[str, str]] = []
             msg_lookup: dict[str, tuple[str, int, str, str, float]] = {}
             content_crc = 0
             crc32 = zlib.crc32
-            for _neg_sess_ts, seq_m, _mid, sid, role_str, content, eff_ts in allowed_msgs:
+            for _neg_sess_ts, seq_m, sid, _mid, role_str, content, eff_ts in allowed_msgs:
                 key = f"{sid}#{seq_m}"
                 content_crc = crc32(f"{key}\x00{content}\n".encode("utf-8", errors="surrogatepass"), content_crc)
                 items.append((key, content))
@@ -5372,13 +5380,15 @@ def search_sessions(
 
 def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int = 100) -> dict:
     sid = session_id.split("#", 1)[0].strip()
-    _is_shared_g, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
+    is_shared_g, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
     con = _connect_ro(instance_dir)
     if con is None:
-        _ledger_session_guards(instance_dir)
+        _ledger_session_guards(instance_dir, is_shared_vault=is_shared_g)
         return {"entity": "session", "found": False, "item": None}
     try:
-        fgt_sessions, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(instance_dir, sessions_con=con)
+        fgt_sessions, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(
+            instance_dir, sessions_con=con, is_shared_vault=is_shared_g
+        )
         if pending_scrubs or sid in fgt_sessions:
             return {"entity": "session", "found": False, "item": None}
         sess = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
@@ -7091,6 +7101,7 @@ def explicit_recall_session_fallback(
     ledger_abstain_reason: str = "",
     ledger_not_loaded: dict[str, int] | None = None,
     semantic_hook=None,
+    initial_cfg=None,
 ) -> dict | None:
     """Explicit-recall ledger -> session fallback with strict lifecycle & dedicated-vault scope guards.
 
@@ -7119,6 +7130,13 @@ def explicit_recall_session_fallback(
         return None
     if space_filter is not None and space_filter != cfg_scope:
         return None
+    _is_sh_fb, inc_fb, exc_fb = _load_session_guard_config(instance_dir, cfg=loaded_cfg)
+    policy_sig = (cfg_scope, inc_fb, exc_fb)
+    if initial_cfg is not None:
+        init_scope = str(initial_cfg.scope or "shared").strip().lower()
+        _is_sh_init, inc_init, exc_init = _load_session_guard_config(instance_dir, cfg=initial_cfg)
+        if (init_scope, inc_init, exc_init) != policy_sig:
+            return None
 
     if ledger_abstain_reason == "empty_vault":
         from brill_brain import gate
@@ -7149,6 +7167,7 @@ def explicit_recall_session_fallback(
         max_timestamp=(now_ts if as_of_explicit else None),
         include_match_meta=True,
         required_scope=cfg_scope,
+        expected_policy=policy_sig,
     )
     if not raw_hits:
         return None
@@ -7272,11 +7291,8 @@ def explicit_recall_session_fallback(
     # Re-verify live vault scope & workspace boundaries before emitting scoped session excerpts.
     post_cfg = load_config(instance_dir)
     post_scope = str(post_cfg.scope or "shared").strip().lower()
-    if (
-        post_scope != cfg_scope
-        or post_cfg.sessions.include_cwd_prefixes != loaded_cfg.sessions.include_cwd_prefixes
-        or post_cfg.sessions.exclude_cwd_prefixes != loaded_cfg.sessions.exclude_cwd_prefixes
-    ):
+    _is_sh_post, inc_post, exc_post = _load_session_guard_config(instance_dir, cfg=post_cfg)
+    if (post_scope, inc_post, exc_post) != policy_sig:
         return None
 
     injected = "\n".join(lines_out)
@@ -7362,13 +7378,15 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
     uses_fts = bool(re.search(r"\bmessages_fts\b", stripped_sql, re.IGNORECASE))
 
     # B1: verify config boundaries, ledger tombstones & pending scrubs BEFORE touching archive (fails closed!)
-    _is_shared_q, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
+    is_shared_q, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
     con = _connect_ro(instance_dir)
     if con is None:
-        _ledger_session_guards(instance_dir)
+        _ledger_session_guards(instance_dir, is_shared_vault=is_shared_q)
         return {"rows": [], "count": 0}
     try:
-        suppressed, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(instance_dir, sessions_con=con)
+        suppressed, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(
+            instance_dir, sessions_con=con, is_shared_vault=is_shared_q
+        )
         if pending_scrubs:
             raise RuntimeError(
                 "sessions_query is blocked while forgotten session/turn scrub is pending "
