@@ -1648,6 +1648,16 @@ def resolve_session_turn_ref_with_content(
                 canon_by_idx_r: dict[int, str] = {}
                 exp_ts_r: list[float] = []
                 if s_arow is not None:
+                    res_tombs: list[TurnTombstone] = []
+                    if int(s_arow["adapter_version"] or 1) < 7:
+                        try:
+                            lcon_r = connect_ledger_ro(instance_dir)
+                            try:
+                                res_tombs = _load_session_turn_tombstones_from_con(lcon_r, sessions_con=con).get(sid, [])
+                            finally:
+                                lcon_r.close()
+                        except Exception:
+                            res_tombs = []
                     _tups_r, canon_by_idx_r, exp_ts_r = _canonicalize_session_rows_for_reconcile(
                         all_rows,
                         harness=str(s_arow["harness"] or ""),
@@ -1655,6 +1665,7 @@ def resolve_session_turn_ref_with_content(
                         source_path=str(s_arow["source_path"] or ""),
                         session_id=str(s_arow["session_id"] or ""),
                         started_at=float(s_arow["started_at"] or 0.0),
+                        tombstones=res_tombs,
                     )
                 target_idx = next(
                     (i for i, r in enumerate(all_rows) if int(r["seq"] or 0) == row_seq and str(r["msg_key"] or "").strip() == mk),

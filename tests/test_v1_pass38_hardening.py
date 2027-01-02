@@ -498,3 +498,134 @@ def test_both_forgotten_twins_and_interrupted_excluded_sync_erasure(tmp_path: Pa
     assert b"SecretCanaryAmberFox77" not in (inst4 / "sessions.sqlite3").read_bytes()
 
 
+def test_twin_complete_erasure_direct_scrub_and_partial_identity(tmp_path: Path, rev_50e7ef3_src: Path, run_in_rev):
+    """v1.2 regression: forget both [X,X] blocks [X]/[X.] while preserving [Y]; 50e7ef3 sequential forgets; direct scrub after edit; 3/4-twin identity stability."""
+    import shutil
+    from brill_brain.sessions import store as sstore
+
+    x_txt = "Our depot road is Wattlebridge"
+    t1 = "2026-09-01T10:01:00Z"
+    empty = tmp_path / "empty_roots"
+
+    # 1) Forget BOTH [X, X] -> import/restore [X] & [X.] suppressed; unrelated [Y] at t1 preserved.
+    for kind in ("idless", "dup_id"):
+        def _m(txt: str) -> dict:
+            d = {"role": "user", "content": txt, "timestamp": t1}
+            if kind == "dup_id":
+                d["id"] = "dup"
+            return d
+
+        for rep_txt in (x_txt, f"{x_txt}."):
+            inst = tmp_path / f"solo_{kind}_{'dot' if rep_txt.endswith('.') else 'ex'}"
+            store.init_instance(inst, name="solo", scope="personal", record_sessions=True)
+            j1 = tmp_path / f"solo_j1_{kind}_{'dot' if rep_txt.endswith('.') else 'ex'}.jsonl"
+            j1.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(x_txt), _m(x_txt)]}) + "\n", encoding="utf-8")
+            import_sessions_jsonl(inst, j1)
+            ledger.remember(inst, key="depot.r1", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#1")
+            ledger.remember(inst, key="depot.r2", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#2")
+            ledger.forget(inst, "depot.r1", space="personal")
+            assert ledger.forget(inst, "depot.r2", space="personal")["erasure_proof"]["verified_zero_bytes"] is True
+            jrep = tmp_path / f"solo_rep_{kind}_{'dot' if rep_txt.endswith('.') else 'ex'}.jsonl"
+            jrep.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(rep_txt)]}) + "\n", encoding="utf-8")
+            import_sessions_jsonl(inst, jrep)
+            assert search_sessions(inst, "Wattlebridge") == []
+            assert sessions_query(inst, "SELECT content FROM messages")["rows"] == []
+            assert b"Wattlebridge" not in (inst / "sessions.sqlite3").read_bytes()
+            jy = tmp_path / f"solo_y_{kind}_{'dot' if rep_txt.endswith('.') else 'ex'}.jsonl"
+            jy.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m("Unrelated picnic note")]}) + "\n", encoding="utf-8")
+            import_sessions_jsonl(inst, jy)
+            assert [r["content"] for r in sessions_query(inst, "SELECT content FROM messages")["rows"]] == ["Unrelated picnic note"]
+
+        # 2) Promote #1 from [X, X], reimport [X., X], then forget #1 -> survivor stays visible across get/search/SQL/sync!
+        inst_d = tmp_path / f"dir_{kind}"
+        store.init_instance(inst_d, name="dir", scope="personal", record_sessions=True)
+        jd1 = tmp_path / f"dir_1_{kind}.jsonl"
+        jd1.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(x_txt), _m(x_txt)]}) + "\n", encoding="utf-8")
+        jd2 = tmp_path / f"dir_2_{kind}.jsonl"
+        jd2.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(f"{x_txt}."), _m(x_txt)]}) + "\n", encoding="utf-8")
+        import_sessions_jsonl(inst_d, jd1)
+        ledger.remember(inst_d, key="depot.r1", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#1")
+        import_sessions_jsonl(inst_d, jd2)
+        assert ledger.forget(inst_d, "depot.r1", space="personal")["erasure_proof"]["turns_scrubbed"] == 1
+        assert [m["content"] for m in get_session(inst_d, "import:tw")["item"]["messages"]] == [x_txt]
+        assert len(search_sessions(inst_d, "Wattlebridge")) == 1
+        assert [r["content"] for r in sessions_query(inst_d, "SELECT content FROM messages")["rows"]] == [x_txt]
+        sstore.sync_sessions(inst_d, roots=sstore.SessionRoots(empty, empty, empty, empty))
+        assert [r["content"] for r in sessions_query(inst_d, "SELECT content FROM messages")["rows"]] == [x_txt]
+
+        # 3) Partial erasure turn identity: 3-twin [1,2] -> seq=3 (~3), 4-twin [1,2] -> repeated reimports stay [3, 4]!
+        inst3 = tmp_path / f"t3_{kind}"
+        store.init_instance(inst3, name="t3", scope="personal", record_sessions=True)
+        j3o = tmp_path / f"t3o_{kind}.jsonl"
+        j3o.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(x_txt)] * 3}) + "\n", encoding="utf-8")
+        j3e = tmp_path / f"t3e_{kind}.jsonl"
+        j3e.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(f"{x_txt}."), _m(x_txt), _m(x_txt)]}) + "\n", encoding="utf-8")
+        ib3 = tmp_path / f"t3b_{kind}"
+        store.init_instance(ib3, name="t3b", scope="personal", record_sessions=True)
+        import_sessions_jsonl(ib3, j3e)
+        import_sessions_jsonl(inst3, j3o)
+        ledger.remember(inst3, key="depot.r1", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#1")
+        ledger.remember(inst3, key="depot.r2", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#2")
+        ledger.forget(inst3, "depot.r1", space="personal")
+        ledger.forget(inst3, "depot.r2", space="personal")
+        for suf in ("-wal", "-shm"):
+            p = inst3 / f"sessions.sqlite3{suf}"
+            if p.exists():
+                p.unlink()
+        shutil.copy2(ib3 / "sessions.sqlite3", inst3 / "sessions.sqlite3")
+        sstore.sync_sessions(inst3, roots=sstore.SessionRoots(empty, empty, empty, empty))
+        rows3 = sessions_query(inst3, "SELECT seq, msg_key FROM messages ORDER BY seq")["rows"]
+        assert len(rows3) == 1 and rows3[0]["seq"] == 3 and rows3[0]["msg_key"].endswith("~3")
+
+        inst4 = tmp_path / f"t4_{kind}"
+        store.init_instance(inst4, name="t4", scope="personal", record_sessions=True)
+        j4o = tmp_path / f"t4o_{kind}.jsonl"
+        j4o.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(x_txt)] * 4}) + "\n", encoding="utf-8")
+        import_sessions_jsonl(inst4, j4o)
+        ledger.remember(inst4, key="depot.r1", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#1")
+        ledger.remember(inst4, key="depot.r2", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#2")
+        ledger.forget(inst4, "depot.r1", space="personal")
+        ledger.forget(inst4, "depot.r2", space="personal")
+        for rep_i in range(3):
+            j4r = tmp_path / f"t4r_{kind}_{rep_i}.jsonl"
+            msgs4 = [_m(f"{x_txt}."), _m(x_txt), _m(x_txt), _m(x_txt)]
+            if rep_i > 0:
+                msgs4.append({"role": "user", "content": f"extra {rep_i}", "timestamp": f"2026-09-01T10:0{rep_i+2}:00Z"})
+            j4r.write_text(json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": msgs4}) + "\n", encoding="utf-8")
+            import_sessions_jsonl(inst4, j4r)
+            got4 = [r["seq"] for r in sessions_query(inst4, "SELECT seq, content FROM messages ORDER BY seq")["rows"] if r["content"] == x_txt]
+            assert got4 == [3, 4], f"{kind} rep {rep_i}: {got4}"
+
+    # 4) Genuine 50e7ef3 Claude archive sequential twin forgets scrub BOTH twins to 0 bytes.
+    inst_v = tmp_path / "v036_claude_twins"
+    croot = tmp_path / "v036_croot"
+    (croot / "proj").mkdir(parents=True)
+    (croot / "proj" / "sess1.jsonl").write_text(
+        json.dumps({"type": "user", "timestamp": t1, "message": {"role": "user", "content": x_txt}}) + "\n"
+        + json.dumps({"type": "user", "timestamp": t1, "message": {"role": "user", "content": x_txt}}) + "\n",
+        encoding="utf-8",
+    )
+    run_in_rev(
+        rev_50e7ef3_src,
+        f"""
+from pathlib import Path
+from brill_brain import store
+from brill_brain.sessions.adapters import SessionRoots
+from brill_brain.sessions.store import sync_sessions
+inst = Path({str(inst_v)!r})
+store.init_instance(inst, name="v036_ct", scope="personal", record_sessions=True)
+empty = Path({str(empty)!r})
+sync_sessions(inst, roots=SessionRoots(Path({str(croot)!r}), empty, empty, empty))
+""",
+    )
+    ledger.remember(inst_v, key="depot.r1", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="claude:sess1#1")
+    ledger.remember(inst_v, key="depot.r2", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="claude:sess1#2")
+    assert ledger.forget(inst_v, "depot.r1", space="personal")["erasure_proof"]["turns_scrubbed"] == 1
+    f2_v = ledger.forget(inst_v, "depot.r2", space="personal")
+    assert f2_v["erasure_proof"]["turns_scrubbed"] == 1
+    assert f2_v["erasure_proof"]["verified_zero_bytes"] is True
+    assert sessions_query(inst_v, "SELECT content FROM messages")["rows"] == []
+    assert b"Wattlebridge" not in (inst_v / "sessions.sqlite3").read_bytes()
+
+
+

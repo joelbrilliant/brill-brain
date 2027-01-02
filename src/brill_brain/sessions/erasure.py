@@ -54,8 +54,10 @@ from brill_brain.sessions.matching import (
     _turn_content_h12,
     _turn_trim_hash16,
 )
+from brill_brain.sessions.adapters import _normalize_epoch_seconds
 from brill_brain.sessions.reconcile import (
     _canonicalize_session_rows_for_reconcile,
+    _plan_shifted_twin_key_remaps,
     reconcile_turn_tombstones,
 )
 from brill_brain.sessions.guards import (
@@ -618,6 +620,7 @@ def _apply_session_scrub_in_tx(
     title_backed_by_survivor: bool,
     now: str,
     accum: dict,
+    twin_remaps: dict[int, str] | None = None,
 ) -> int:
     """Persist forgotten_messages + reconciled_tombstones and remove/update scrubbed turns for one session."""
     hit_idx_set = set(hit_indices)
@@ -792,6 +795,13 @@ def _apply_session_scrub_in_tx(
         for mr in hit_msgs:
             con.execute("DELETE FROM messages_fts WHERE session_fk = ? AND seq = ?", (sid, int(mr["seq"])))
             con.execute("DELETE FROM messages WHERE id = ?", (int(mr["id"]),))
+        if twin_remaps:
+            for rm_idx_u, rm_u in rem_with_idx:
+                if rm_idx_u in canon_by_idx_s:
+                    continue
+                new_mk_u = twin_remaps.get(rm_idx_u)
+                if new_mk_u and new_mk_u != str(rm_u["msg_key"] or ""):
+                    con.execute("UPDATE messages SET msg_key = ? WHERE id = ?", (new_mk_u, int(rm_u["id"])))
         new_title = title
         if should_scrub_title:
             accum["title_scrubbed_session_ids"].append(sid)
@@ -967,6 +977,7 @@ def scrub_sessions_for_forget(
             target_tombs, target_tomb_by_tk = _build_session_target_tombs(
                 sid, s_key_meta, ex_for_sid, recon_local_map, is_shared_l=is_shared_l
             )
+            all_sid_tombs = list(target_tombs) + [t for tk_e, t in ex_for_sid.items() if tk_e not in target_tomb_by_tk]
             s_tuples, canon_by_idx_s, exp_ts_s = _canonicalize_session_rows_for_reconcile(
                 s_msgs,
                 harness=harness,
@@ -974,10 +985,27 @@ def scrub_sessions_for_forget(
                 source_path=s_src,
                 session_id=raw_sid,
                 started_at=s_started,
-                tombstones=list(ex_for_sid.values()),
+                tombstones=all_sid_tombs,
             )
+            norm_ts_s = [_normalize_epoch_seconds(float(ts_v or 0.0)) for ts_v in exp_ts_s]
+            twin_remaps_s, _twin_prot_s = _plan_shifted_twin_key_remaps(
+                s_tuples,
+                target_tombs,
+                eff_hmac_key,
+                norm_ts_s,
+                extra_erased_tombstones=all_sid_tombs,
+            )
+            if twin_remaps_s:
+                s_tuples = [
+                    (twin_remaps_s[i_t], rl_t, c_t) if i_t in twin_remaps_s else (mk_t, rl_t, c_t)
+                    for i_t, (mk_t, rl_t, c_t) in enumerate(s_tuples)
+                ]
             exact_key_hit_indices, disc_upd, sup_by_tk, _sat = reconcile_turn_tombstones(
-                s_tuples, target_tombs, eff_hmac_key, explicit_timestamps=exp_ts_s
+                s_tuples,
+                target_tombs,
+                eff_hmac_key,
+                explicit_timestamps=exp_ts_s,
+                extra_erased_tombstones=all_sid_tombs,
             )
 
             (
@@ -1038,6 +1066,7 @@ def scrub_sessions_for_forget(
                 title_backed_by_survivor=title_backed_by_survivor,
                 now=now,
                 accum=accum,
+                twin_remaps=twin_remaps_s,
             )
 
         if mode != "all" and seq_targets:

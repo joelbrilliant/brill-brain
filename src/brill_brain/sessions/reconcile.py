@@ -1,6 +1,7 @@
 """Pure deterministic turn-tombstone reconciliation and legacy row canonicalisation."""
 from __future__ import annotations
 import hashlib
+import re
 import sqlite3
 from brill_brain import truth
 from brill_brain.sessions.adapters import (
@@ -16,6 +17,7 @@ from brill_brain.sessions.matching import (
     _dup_base_id,
     _exact_same_ts_twin_keys,
     _has_exact_same_ts_twin,
+    _ht_ts_prefix,
     _is_protected_sibling,
     _msg_key_h16,
     _msg_key_h8,
@@ -200,20 +202,27 @@ def _canonicalize_session_rows_for_reconcile(
         and t.primary_spec is not None
         and t.primary_spec[0].isdigit()
     }
-    # Pre-seed `used` only with tombstones whose erased seqs are already absent from `s_msgs`
-    # (preserves `#2 -> h:<hex16>~2` after `#1` was deleted, without shifting a restored pre-forget archive!).
-    used: set[str] = {
-        t.tomb_key
-        for t in tombstones
-        if (not t.title_only) and t.tomb_key and t.erased_seqs and not (t.erased_seqs & present_seqs)
-    }
+    # Pre-seed `used` AND collided base counts only with tombstones whose erased seqs are already absent
+    # from `s_msgs` (preserves `#2 -> h:<hex16>~2` AND `#2 -> ht:<ts>~<h12>~2` after `#1` was deleted on
+    # pre-v7 archives, without shifting a restored pre-forget archive!).
+    used: set[str] = set()
+    counts: dict[str, int] = {}
+    for t in tombstones:
+        if (not t.title_only) and t.tomb_key and t.erased_seqs and not (t.erased_seqs & present_seqs):
+            used.add(t.tomb_key)
+            ht_pref = _ht_ts_prefix(t.tomb_key)
+            if ht_pref and t.tomb_key != ht_pref:
+                counts[ht_pref] = counts.get(ht_pref, 0) + 1
+            elif not t.tomb_key.startswith(("h:", "ht:")):
+                base_t = _dup_base_id(t.tomb_key)
+                if base_t and base_t != t.tomb_key:
+                    counts[base_t] = counts.get(base_t, 0) + 1
 
     # Pass 1: classify positional vs explicit rows (resolving falsy numeric 0 -> '0'), resolve explicit timestamps,
     # and compute exact `_dedupe_raw_messages`-equivalent base counts and timestamp uniqueness counts.
     norm_bases: list[str] = []
     exp_ts_list: list[float] = []
     was_pos_list: list[bool] = []
-    counts: dict[str, int] = {}
     ts_counts: dict[tuple[str, str, float], int] = {}
     for mr in s_msgs:
         mk = str(mr["msg_key"] or "")
@@ -302,26 +311,94 @@ def _canonicalize_session_rows_for_reconcile(
     return tuples, canon_by_idx, exp_ts_list
 
 
+def _twin_ordinal(mk: str) -> int:
+    m = re.search(r"~(\d+)$", mk)
+    return int(m.group(1)) if m is not None else 1
+
+
+def _strip_erased_siblings_from_tombstones(
+    body_tombs: list[TurnTombstone],
+    extra_erased_tombstones: list[TurnTombstone] | tuple[TurnTombstone, ...] = (),
+) -> tuple[list[TurnTombstone], set[str], set[str]]:
+    """Strip sibling guards pointing to other erased tombstones so erased twins never protect each other or `[X]`/`[X.]`."""
+    all_erased = [bt for bt in (*body_tombs, *extra_erased_tombstones) if not bt.title_only]
+    erased_primary_keys: set[str] = {
+        bt.primary_spec[0] for bt in all_erased if bt.primary_spec is not None and bt.primary_spec[0]
+    } | {bt.tomb_key for bt in all_erased if bt.tomb_key}
+    erased_alias_h16s: set[str] = {al for bt in all_erased for al in bt.alias_h16s}
+    erased_h8s: set[str] = {_msg_key_h8(k) for k in erased_primary_keys} | {
+        bt.orig_legacy_h8 for bt in all_erased if bt.orig_legacy_h8
+    }
+
+    eff_tombs: list[TurnTombstone] = []
+    for t in body_tombs:
+        if not t.sib_h8s or t.primary_spec is None:
+            eff_tombs.append(t)
+            continue
+        raw_twins = _exact_same_ts_twin_keys(t)
+        erased_twins = [
+            mk_tw
+            for mk_tw in raw_twins
+            if mk_tw in erased_primary_keys or _msg_key_h16(mk_tw) in erased_alias_h16s
+        ]
+        own_h8s = {_msg_key_h8(t.primary_spec[0])}
+        if t.orig_legacy_h8:
+            own_h8s.add(t.orig_legacy_h8)
+        drop_h8s = (erased_h8s - own_h8s) | {_msg_key_h8(mk_tw) for mk_tw in erased_twins}
+        new_sibs = set(t.sib_h8s) - drop_h8s
+        if erased_twins and len(erased_twins) == len(raw_twins):
+            slot_k = _primary_ts_slot_key(t)
+            slot_h8 = _msg_key_h8(slot_k) if slot_k else ""
+            base_id = _dup_base_id(t.primary_spec[0])
+            base_h8 = _msg_key_h8(base_id) if (base_id and base_id != t.primary_spec[0]) else ""
+            other_sibs = new_sibs - ({slot_h8} if slot_h8 else set()) - ({base_h8} if base_h8 else set())
+            if not other_sibs and base_h8:
+                new_sibs.discard(base_h8)
+        if new_sibs == set(t.sib_h8s):
+            eff_tombs.append(t)
+        else:
+            eff_tombs.append(
+                TurnTombstone(
+                    session_fk=t.session_fk,
+                    tomb_key=t.tomb_key,
+                    primary_spec=t.primary_spec,
+                    alias_h16s=t.alias_h16s,
+                    sib_h8s=frozenset(new_sibs),
+                    hashes=t.hashes,
+                    from_h8s=t.from_h8s,
+                    allow_h12_fallback=t.allow_h12_fallback,
+                    title_hashes=t.title_hashes,
+                    erased_seqs=t.erased_seqs,
+                    positional_key=t.positional_key,
+                    primary_ts_h12=t.primary_ts_h12,
+                    trim_hashes=t.trim_hashes,
+                    orig_legacy_h8=t.orig_legacy_h8,
+                    title_only=t.title_only,
+                )
+            )
+    return eff_tombs, erased_primary_keys, erased_alias_h16s
+
+
 def _plan_shifted_twin_key_remaps(
     messages: list[tuple[str, str, str]],
     body_tombs: list[TurnTombstone],
     hmac_key: bytes | None,
     norm_ts: list[float],
+    *,
+    extra_erased_tombstones: list[TurnTombstone] | tuple[TurnTombstone, ...] = (),
 ) -> tuple[dict[int, str], dict[str, set[int]]]:
     """Plan canonical surviving twin keys and slot-swap protection when edited forgotten turns shift twins down.
 
-    Accounts for ALL erased tombstones in `body_tombs` so a twin that was itself forgotten is never treated as a
-    surviving twin, and surviving shifted twins map back onto their canonical non-erased `~2`..`~n` keys without
-    ever poisoning any tombstone's primary key.
+    Accounts for ALL erased tombstones so erased twins are never protected, selects surviving indices using
+    1-based twin-family ordinal alignment, pairs monotonically with ascending survivor keys (zero seq drift),
+    and realigns shifted erased twins back onto erased family keys.
     """
-    erased_primary_keys = {
-        bt.primary_spec[0] for bt in body_tombs if bt.primary_spec is not None and bt.primary_spec[0]
-    } | {bt.tomb_key for bt in body_tombs if bt.tomb_key}
-    erased_alias_h16s = {al for bt in body_tombs for al in bt.alias_h16s}
-
+    eff_tombs, erased_primary_keys, erased_alias_h16s = _strip_erased_siblings_from_tombstones(
+        body_tombs, extra_erased_tombstones
+    )
     remaps: dict[int, str] = {}
     protected_by_tomb: dict[str, set[int]] = {}
-    for t in body_tombs:
+    for t in eff_tombs:
         if t.title_only or not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1]):
             continue
         surviving_twin_mks = [
@@ -348,31 +425,68 @@ def _plan_shifted_twin_key_remaps(
         if not exact_at_t1 or not edited_at_t1:
             continue
 
+        family_at_t1 = sorted(set(exact_at_t1) | set(edited_at_t1))
+        exact_set = set(exact_at_t1)
         if len(exact_at_t1) <= len(surviving_twin_mks):
-            protected_by_tomb[t.tomb_key] = set(exact_at_t1)
-            for idx_e, target_mk in zip(exact_at_t1, surviving_twin_mks):
-                if idx_e not in remaps and messages[idx_e][0] != target_mk:
-                    remaps[idx_e] = target_mk
+            chosen_indices = list(exact_at_t1)
+            chosen_mks = list(surviving_twin_mks[: len(exact_at_t1)])
         else:
+            picked_set: set[int] = set()
+            unmatched_ords: list[int] = []
+            for mk_tw in surviving_twin_mks:
+                ord_tw = _twin_ordinal(mk_tw)
+                if 1 <= ord_tw <= len(family_at_t1):
+                    cand_i = family_at_t1[ord_tw - 1]
+                    if cand_i in exact_set and cand_i not in picked_set:
+                        picked_set.add(cand_i)
+                        continue
+                unmatched_ords.append(ord_tw)
+            for ord_tw in unmatched_ords:
+                avail = [i for i in exact_at_t1 if i not in picked_set]
+                if not avail:
+                    break
+                target_pos = max(0, min(len(family_at_t1) - 1, ord_tw - 1))
+                best_i = min(avail, key=lambda idx_a: (abs(family_at_t1.index(idx_a) - target_pos), -idx_a))
+                picked_set.add(best_i)
+            chosen_indices = sorted(picked_set)
+            chosen_mks = list(surviving_twin_mks[: len(chosen_indices)])
+
+        protected_by_tomb[t.tomb_key] = set(chosen_indices)
+        for idx_s, target_mk in zip(chosen_indices, chosen_mks):
+            if idx_s not in remaps and messages[idx_s][0] != target_mk:
+                remaps[idx_s] = target_mk
+
+        chosen_set = set(chosen_indices)
+        unselected_exact = [i for i in exact_at_t1 if i not in chosen_set]
+        if unselected_exact:
+            pmk_t = t.primary_spec[0]
+            m_occ_t = re.search(r"~(\d+)$", pmk_t)
+            base_occ_t = pmk_t[: m_occ_t.start()] if m_occ_t is not None else pmk_t
             surviving_set = set(surviving_twin_mks)
-            already_safe: list[int] = []
-            used_targets: set[str] = set()
-            shifted: list[int] = []
-            for idx_e in exact_at_t1:
-                mk_e = messages[idx_e][0]
-                if mk_e in surviving_set and mk_e not in used_targets:
-                    already_safe.append(idx_e)
-                    used_targets.add(mk_e)
-                else:
-                    shifted.append(idx_e)
-            avail_targets = [mk_tw for mk_tw in surviving_twin_mks if mk_tw not in used_targets]
-            prot: set[int] = set(already_safe)
-            for idx_s, target_mk in zip(shifted, avail_targets):
-                prot.add(idx_s)
-                if idx_s not in remaps and messages[idx_s][0] != target_mk:
-                    remaps[idx_s] = target_mk
-            if prot:
-                protected_by_tomb[t.tomb_key] = prot
+            erased_family_mks = sorted(
+                (
+                    k
+                    for k in erased_primary_keys
+                    if k == base_occ_t or (k.startswith(f"{base_occ_t}~") and k[len(base_occ_t) + 1 :].isdigit())
+                ),
+                key=_twin_ordinal,
+            )
+            used_erased_mks: set[str] = set()
+            for idx_u in unselected_exact:
+                if idx_u in remaps:
+                    continue
+                cur_mk = messages[idx_u][0]
+                if cur_mk in surviving_set or cur_mk in chosen_mks:
+                    pos_u = family_at_t1.index(idx_u) + 1
+                    pref_mk = base_occ_t if pos_u == 1 else f"{base_occ_t}~{pos_u}"
+                    if pref_mk in erased_family_mks and pref_mk not in used_erased_mks:
+                        remaps[idx_u] = pref_mk
+                        used_erased_mks.add(pref_mk)
+                    else:
+                        cand_e = next((ek for ek in erased_family_mks if ek not in used_erased_mks), None)
+                        if cand_e is not None:
+                            remaps[idx_u] = cand_e
+                            used_erased_mks.add(cand_e)
     return remaps, protected_by_tomb
 
 
@@ -383,6 +497,7 @@ def reconcile_turn_tombstones(
     *,
     legacy_archive: bool = False,
     explicit_timestamps: list[float] | None = None,
+    extra_erased_tombstones: list[TurnTombstone] | tuple[TurnTombstone, ...] = (),
 ) -> tuple[set[int], dict[str, tuple[set[str], set[str], set[str]]], dict[int, str], set[str]]:
     """Pure, deterministic exact-identity turn reconciliation used identically across import, purge, scrub, and read guards.
 
@@ -397,8 +512,8 @@ def reconcile_turn_tombstones(
     if not tombstones or not messages:
         return suppressed_indices, discovered_updates, suppressed_by_tomb_key, satisfied_tkeys
 
-    body_tombs = [t for t in tombstones if not t.title_only]
-    if not body_tombs:
+    raw_body_tombs = [t for t in tombstones if not t.title_only]
+    if not raw_body_tombs:
         return suppressed_indices, discovered_updates, suppressed_by_tomb_key, satisfied_tkeys
 
     norm_ts: list[float] = [
@@ -413,7 +528,17 @@ def reconcile_turn_tombstones(
     primary_ts_suppressed: set[str] = set()
     orig_exact_satisfied: set[str] = set()
 
-    _remaps, twin_slot_protected = _plan_shifted_twin_key_remaps(messages, body_tombs, hmac_key, norm_ts)
+    body_tombs, _erased_pks, _erased_als = _strip_erased_siblings_from_tombstones(
+        raw_body_tombs, extra_erased_tombstones
+    )
+    remaps, twin_slot_protected = _plan_shifted_twin_key_remaps(
+        messages, body_tombs, hmac_key, norm_ts, extra_erased_tombstones=extra_erased_tombstones
+    )
+    if remaps:
+        messages = [
+            (remaps[i_r], rl_r, c_r) if i_r in remaps else (mk_r, rl_r, c_r)
+            for i_r, (mk_r, rl_r, c_r) in enumerate(messages)
+        ]
 
     for idx, (mk, role, content) in enumerate(messages):
         mk_h16 = _msg_key_h16(mk)
