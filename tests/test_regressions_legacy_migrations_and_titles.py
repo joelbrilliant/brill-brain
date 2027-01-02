@@ -560,7 +560,7 @@ def test_p0_1_legacy_pre_upgrade_reimport_of_z_is_not_protected_as_sibling(tmp_p
         restore_sessions_db(inst, seed_z)
         _downgrade_legacy_sessions_sibling_kept(inst, replace_row=True)
 
-        _import_other(inst, tmp_path)
+        _import_other(inst, tmp_path, started_at="2026-09-03T10:00:00Z")
         assert search_sessions(inst, "SilverBrook41") == []
         remove_sessions_archive(inst)
         import_sessions_jsonl(inst, j_z)
@@ -647,7 +647,7 @@ def test_p0_1_legacy_pre_upgrade_reimport_zb_with_custom_title_purges_z(tmp_path
         restore_sessions_db(inst, seed)
         _downgrade_legacy_sessions_sibling_kept(inst, replace_row=True, title="Legacy secret VelvetBay91")
 
-        _import_other(inst, tmp_path)
+        _import_other(inst, tmp_path, started_at="2026-09-03T10:00:00Z")
         assert sessions_query(inst, "SELECT msg_key FROM messages WHERE session_fk = 'import:s1'")["rows"] == [{"msg_key": "b"}]
         remove_sessions_archive(inst)
         import_sessions_jsonl(inst, j_zb_ct)
@@ -784,7 +784,7 @@ def test_p0_2_115e9d2_reimport_single_z_with_custom_title_purges_z(tmp_path: Pat
     restore_sessions_db(inst, seed)
     _downgrade_legacy_sessions_sibling_kept(inst, replace_row=True, title="Legacy secret OnyxBight22")
 
-    _import_other(inst, tmp_path)
+    _import_other(inst, tmp_path, started_at="2026-09-03T10:00:00Z")
     assert search_sessions(inst, "OnyxBight22") == []
     remove_sessions_archive(inst)
     import_sessions_jsonl(inst, j_z_ct)
