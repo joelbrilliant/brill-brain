@@ -8,7 +8,7 @@ If you want to share one vault across multiple laptops, a headless VPS, mobile b
 
 ## Option 1: Private SSH stdio MCP over Tailscale or WireGuard (Works Today)
 
-If your primary vault lives on an always-on Mac mini, home server, or private VPS running Tailscale or WireGuard, any local MCP client (Claude Code, Codex, Cursor, Hermes, Gemini CLI) can tunnel `brill-brain mcp` directly over SSH with zero extra server code and zero open ports.
+If your primary vault lives on an always-on Mac mini, home server, or private VPS running Tailscale or WireGuard, any local MCP client (Claude Code, Codex, Cursor, Hermes, Gemini CLI) can tunnel `brill-brain serve` directly over SSH with zero extra server code and zero open ports.
 
 ### Example MCP config on a remote laptop
 

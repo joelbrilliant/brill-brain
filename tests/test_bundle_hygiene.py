@@ -48,10 +48,15 @@ def test_b4_h9_m5_allowlist_hygiene_and_scratch_scan(tmp_path: Path):
     whl = Path(res["wheel"])
     inst_sh = Path(res["installer"])
 
-    # Explicit allowlist MUST exclude stray_leak.sqlite3 from the wheel!
+    # Explicit allowlist MUST exclude stray_leak.sqlite3 from the wheel, and METADATA MUST advertise [potion] & [semantic]!
     with zipfile.ZipFile(whl, "r") as zf:
         names = set(zf.namelist())
+        meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+        meta_text = zf.read(meta_name).decode("utf-8")
     assert "brill_brain/stray_leak.sqlite3" not in names
+    assert "Provides-Extra: potion\n" in meta_text
+    assert 'Requires-Dist: numpy>=1.26; extra == "potion"\n' in meta_text
+    assert "Provides-Extra: semantic\n" in meta_text
 
     # If someone tampers a wheel to inject a .sqlite3 file, hygiene_check MUST reject it!
     bad_whl = tmp_path / "tampered.whl"

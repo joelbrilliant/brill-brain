@@ -101,6 +101,10 @@ def build_wheel_pure(engine: Path, dest: Path) -> Path:
             "Author: Joel Brilliant\n"
             "License: Apache-2.0\n"
             "Requires-Python: >=3.11\n"
+            "Provides-Extra: potion\n"
+            'Requires-Dist: tokenizers>=0.19; extra == "potion"\n'
+            'Requires-Dist: numpy>=1.26; extra == "potion"\n'
+            'Requires-Dist: safetensors>=0.4; extra == "potion"\n'
             "Provides-Extra: semantic\n"
             'Requires-Dist: onnxruntime>=1.18; extra == "semantic"\n'
             'Requires-Dist: tokenizers>=0.19; extra == "semantic"\n'

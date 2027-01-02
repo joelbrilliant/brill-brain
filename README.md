@@ -74,7 +74,7 @@ brill-brain snippet --instance ~/Brains/alex-ledger
 # Version-checked Markdown editing (edit, preview diff, then commit with --yes), capture-with-receipt, supersession, and real physical erasure
 brill-brain capture "Remember that staging deploys run on Thursdays." --instance ~/Brains/alex-ledger
 brill-brain export-md --instance ~/Brains/alex-ledger --out edits.md
-python3 -c 'p="edits.md"; open(p,"w").write(open(p).read().replace("runnable commands.","runnable commands and short diffs."))'
+python3 -c 'from pathlib import Path; p=Path("edits.md"); p.write_text(p.read_text().replace("runnable commands.","runnable commands and short diffs."))'
 brill-brain edit-apply edits.md --instance ~/Brains/alex-ledger
 brill-brain edit-apply edits.md --yes --instance ~/Brains/alex-ledger
 brill-brain correct "deploy.staging_url" "https://preview.example.com" --reason "Moved staging domain" --confirmed --instance ~/Brains/alex-ledger
@@ -112,7 +112,7 @@ Core `brill-brain` uses zero ML models and zero runtime dependencies. If you wan
 
 ```sh
 # 1. Install [potion] extras into the brill-brain CLI environment
-uv tool install --reinstall --from "git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0#egg=brill-brain[potion]"
+uv tool install --reinstall "brill-brain[potion] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0"
 # Or with pip (from GitHub or a local checkout):
 # python3 -m pip install "brill-brain[potion] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0"
 

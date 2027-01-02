@@ -433,7 +433,7 @@ def train_vault_potion_adapter(
         raise SemanticPluginError(
             "per-user potion adaptation requires optional [potion] extras (numpy, safetensors, tokenizers). "
             "Install into the same environment running brill-brain, for example: "
-            "uv tool install --reinstall --from 'git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0#egg=brill-brain[potion]' "
+            "uv tool install --reinstall 'brill-brain[potion] @ git+https://github.com/joelbrilliant/brill-brain.git@v1.1.0' "
             "or python3 -m pip install '.[potion]' from a local checkout"
         ) from exc
 
