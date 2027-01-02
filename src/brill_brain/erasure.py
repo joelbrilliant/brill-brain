@@ -262,11 +262,13 @@ def _sqlite_surviving_fts_state(fpath: Path) -> tuple[set[str], list[bytes]]:
         toks: set[str] = set()
         blocks: list[bytes] = []
 
+        tok_re = _resolve_scan_helper("_FTS5_UNICODE61_TOK_RE")
+
         def _add_fts_toks(raw_text: object) -> None:
             if not raw_text:
                 return
             s = str(raw_text).casefold()
-            for t in _FTS5_UNICODE61_TOK_RE.findall(s):
+            for t in tok_re.findall(s):
                 toks.add(t)
                 if not t.isascii():
                     folded = "".join(
@@ -3029,30 +3031,6 @@ def forget(
             con.close()
 
 
-_ORIG_SCAN_HELPERS: dict[str, object] = {
-    "_compile_bytes_canary_patterns": _compile_bytes_canary_patterns,
-    "_expand_decoded_scan_values": _expand_decoded_scan_values,
-    "_scan_decoded_dbs_for_canaries": _scan_decoded_dbs_for_canaries,
-    "_scan_live_vault_files": _scan_live_vault_files,
-    "_sqlite_ddl_bytes": _sqlite_ddl_bytes,
-    "_sqlite_surviving_fts_state": _sqlite_surviving_fts_state,
-}
-
-
-def _resolve_scan_helper(name: str):
-    """Respect monkeypatches applied on either `brill_brain.erasure` or `brill_brain.ledger`."""
-    orig = _ORIG_SCAN_HELPERS[name]
-    cur = globals()[name]
-    if cur is not orig:
-        return cur
-    lmod = sys.modules.get("brill_brain.ledger")
-    if lmod is not None:
-        lval = getattr(lmod, name, orig)
-        if lval is not orig:
-            return lval
-    return cur
-
-
 def _select_scoped_forget_targets(
     con: sqlite3.Connection,
     *,
@@ -3637,6 +3615,7 @@ def forget_scoped(
 
 
 _ORIG_SCAN_HELPERS: dict[str, object] = {
+    "_FTS5_UNICODE61_TOK_RE": _FTS5_UNICODE61_TOK_RE,
     "_compile_bytes_canary_patterns": _compile_bytes_canary_patterns,
     "_expand_decoded_scan_values": _expand_decoded_scan_values,
     "_scan_decoded_dbs_for_canaries": _scan_decoded_dbs_for_canaries,
