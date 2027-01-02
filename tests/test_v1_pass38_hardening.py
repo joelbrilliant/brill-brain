@@ -281,3 +281,86 @@ def test_p1_4_surviving_action_next_step_fts_verifies_cleanly_and_injected_fts_o
     assert scan_l["decoded_residual_hits"] >= 1
     assert scan_l["residual_hits"] >= 1
     assert "brain.sqlite3" in scan_l["residual_files"]
+
+
+def test_twin_slot_protected_preserves_surviving_twins_in_step2_and_step3(tmp_path: Path):
+    """v1.2 regression: twin_slot_protected is a set[int]; Steps 2 & 3 must use membership (`idx in ...`), not `== idx`."""
+    import shutil
+    from brill_brain.sessions import store as sstore
+
+    x_txt = "Our depot road is Wattlebridge"
+    t1 = "2026-09-01T10:01:00Z"
+
+    for kind in ("idless", "dup_id"):
+        def _m(txt: str) -> dict:
+            d = {"role": "user", "content": txt, "timestamp": t1}
+            if kind == "dup_id":
+                d["id"] = "dup"
+            return d
+
+        inst_bak = tmp_path / f"twin_bak_{kind}"
+        store.init_instance(inst_bak, name=f"twin_bak_{kind}", scope="personal", record_sessions=True)
+        jbak = tmp_path / f"jbak_{kind}.jsonl"
+        jbak.write_text(
+            json.dumps({
+                "harness": "import",
+                "session_id": "tw",
+                "started_at": t1,
+                "messages": [_m(f"{x_txt}."), _m(x_txt), _m(x_txt)],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst_bak, jbak)
+
+        inst = tmp_path / f"twin_live_{kind}"
+        store.init_instance(inst, name=f"twin_live_{kind}", scope="personal", record_sessions=True)
+        j1 = tmp_path / f"j1_{kind}.jsonl"
+        j1.write_text(
+            json.dumps({
+                "harness": "import",
+                "session_id": "tw",
+                "started_at": t1,
+                "messages": [_m(x_txt), _m(x_txt), _m(x_txt)],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst, j1)
+        ledger.remember(
+            inst,
+            key="depot.road",
+            value="Wattlebridge",
+            space="personal",
+            confirmed=True,
+            source_kind="session",
+            source_location="import:tw#1",
+        )
+        assert ledger.forget(inst, "depot.road", space="personal")["erasure_proof"]["turns_scrubbed"] == 1
+
+        # Restore an offline sessions.sqlite3 snapshot where #1 was edited to `X.` and twins shifted into primary slot.
+        for suf in ("-wal", "-shm"):
+            p = inst / f"sessions.sqlite3{suf}"
+            if p.exists():
+                p.unlink()
+        shutil.copy2(inst_bak / "sessions.sqlite3", inst / "sessions.sqlite3")
+
+        got = get_session(inst, "import:tw")
+        assert got["found"] is True
+        msgs = [m["content"] for m in got["item"]["messages"]]
+        assert msgs == [x_txt, x_txt], f"{kind}: expected 2 surviving exact twins, got {msgs}"
+        hits = search_sessions(inst, "Wattlebridge")
+        assert len(hits) == 1
+        assert [ex["n"] for ex in hits[0]["excerpts"]] == [2, 3]
+        # Offline snapshot still physically holds edited `X.` so raw SQL fails closed until sync purges it.
+        import pytest as _pytest
+
+        with _pytest.raises(RuntimeError, match="forgotten turn purge is pending"):
+            sstore.sessions_query(inst, "SELECT content FROM messages")
+        # Sync purges edited `X.` while preserving BOTH surviving exact twins via twin_slot_protected!
+        empty = tmp_path / f"empty_{kind}"
+        sstore.sync_sessions(inst, roots=sstore.SessionRoots(empty, empty, empty, empty))
+        assert b"Wattlebridge." not in (inst / "sessions.sqlite3").read_bytes()
+        assert sstore.sessions_query(inst, "SELECT content FROM messages ORDER BY seq")["rows"] == [
+            {"content": x_txt},
+            {"content": x_txt},
+        ]
+

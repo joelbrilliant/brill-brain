@@ -2257,7 +2257,7 @@ def reconcile_turn_tombstones(
             for idx, (mk, role, content) in enumerate(messages):
                 if idx in suppressed_indices:
                     continue
-                if twin_slot_protected.get(t.tomb_key) == idx:
+                if idx in twin_slot_protected.get(t.tomb_key, ()):
                     continue
                 if _is_protected_sibling(mk, role, norm_ts[idx], t, exact_content_phase=True):
                     continue
@@ -2286,7 +2286,7 @@ def reconcile_turn_tombstones(
             for idx, (mk, role, content) in enumerate(messages):
                 if idx in suppressed_indices:
                     continue
-                if twin_slot_protected.get(t.tomb_key) == idx:
+                if idx in twin_slot_protected.get(t.tomb_key, ()):
                     continue
                 if _is_protected_sibling(mk, role, norm_ts[idx], t, exact_content_phase=True):
                     continue
@@ -2354,7 +2354,7 @@ def reconcile_turn_tombstones(
         mk_h8 = _msg_key_h8(mk)
         ts_i = norm_ts[idx]
         for t in body_tombs:
-            if twin_slot_protected.get(t.tomb_key) == idx:
+            if idx in twin_slot_protected.get(t.tomb_key, ()):
                 continue
             is_prot_sib = _is_protected_sibling(mk, role, ts_i, t, exact_content_phase=False)
             slot_k = _primary_ts_slot_key(t)
