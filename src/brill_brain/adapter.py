@@ -104,7 +104,7 @@ def remove_vault_potion_adapter(instance_dir: str | Path) -> bool:
     _ok, removed = remove_vault_adapter(
         instance_dir,
         lock_ledger=False,
-        strict_symlink=True,
+        strict=True,
         clear_caches=True,
     )
     return removed

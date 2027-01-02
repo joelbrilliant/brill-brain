@@ -4734,7 +4734,7 @@ def _remove_vault_adapter_if_present(instance_dir: str | Path) -> None:
     """Remove `<vault>/potion_adapter.npy` safely (never following symlinks) after session purges."""
     from brill_brain.store import remove_vault_adapter
 
-    remove_vault_adapter(instance_dir, lock_ledger=False, strict_symlink=False, clear_caches=False)
+    remove_vault_adapter(instance_dir, lock_ledger=False, strict=False, clear_caches=False)
 
 
 def _invalidate_session_semantic_cache(instance_dir: str | Path) -> None:

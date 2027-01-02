@@ -10,7 +10,9 @@ import inspect
 import json
 import re
 import sqlite3
+import sys
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
 
@@ -128,7 +130,7 @@ def _remove_vault_adapter_checked(instance_dir: str | Path) -> bool:
     ok, _removed = remove_vault_adapter(
         instance_dir,
         lock_ledger=True,
-        strict_symlink=False,
+        strict=False,
         clear_caches=False,
     )
     return ok
@@ -492,11 +494,11 @@ def _scan_decoded_dbs_for_canaries(
                 rows = lcon.execute(sql).fetchall()
             except sqlite3.Error:
                 continue
+            expand_fn = _resolve_scan_helper("_expand_decoded_scan_values")
             for r in rows:
                 for val in r:
-                    if any(_matches_any(s) for s in _expand_decoded_scan_values(val)):
+                    if any(_matches_any(s) for s in expand_fn(val)):
                         ledger_hits += 1
-                        break
         if ledger_hits > 0:
             total_hits += ledger_hits
             hit_files.append("brain.sqlite3")
@@ -543,16 +545,21 @@ def _scan_live_vault_files(
     bytes_scanned = 0
     residual_hits = 0
 
+    scan_decoded_fn = _resolve_scan_helper("_scan_decoded_dbs_for_canaries")
+    compile_bytes_fn = _resolve_scan_helper("_compile_bytes_canary_patterns")
+    ddl_bytes_fn = _resolve_scan_helper("_sqlite_ddl_bytes")
+    surviving_fts_fn = _resolve_scan_helper("_sqlite_surviving_fts_state")
+
     decoded_hits = 0
     decoded_files_list: list[str] = []
     hmac_count = sum(len(s) for s in (canary_hmacs or {}).values()) if hmac_key is not None else 0
     if canaries or hmac_count > 0:
-        decoded_hits, decoded_files_list = _scan_decoded_dbs_for_canaries(
+        decoded_hits, decoded_files_list = scan_decoded_fn(
             root, canaries, hmac_key=hmac_key, canary_hmacs=canary_hmacs
         )
     eff_decoded_set = (decoded_hit_files if decoded_hit_files is not None else set()) | set(decoded_files_list)
 
-    patterns = _compile_bytes_canary_patterns(canaries)
+    patterns = compile_bytes_fn(canaries)
     for fname in _LIVE_VAULT_SCAN_FILES:
         fpath = root / fname
         if fpath.is_symlink():
@@ -569,9 +576,9 @@ def _scan_live_vault_files(
         bytes_scanned += len(data)
         if not patterns:
             continue
-        ddl_bytes = _sqlite_ddl_bytes(fpath) if fname not in eff_decoded_set else b""
+        ddl_bytes = ddl_bytes_fn(fpath) if fname not in eff_decoded_set else b""
         fts_toks, fts_blocks = (
-            _sqlite_surviving_fts_state(fpath)
+            surviving_fts_fn(fpath)
             if (fname in ("brain.sqlite3", "sessions.sqlite3") and fname not in eff_decoded_set)
             else (set(), [])
         )
@@ -2259,10 +2266,11 @@ def _finalize_forget_everywhere(
             clear_hint_keys=clear_hint_keys,
         )
 
+    scan_fn = _resolve_scan_helper("_scan_live_vault_files")
     adapter_cleared = _remove_vault_adapter_checked(root)
     caches_invalidated = _invalidate_all_vault_caches(root)
     overview_ok = _refresh_overview_checked(root)
-    scan = _scan_live_vault_files(
+    scan = scan_fn(
         root,
         canaries,
         hmac_key=vault_hmac_key,
@@ -3021,6 +3029,30 @@ def forget(
             con.close()
 
 
+_ORIG_SCAN_HELPERS: dict[str, object] = {
+    "_compile_bytes_canary_patterns": _compile_bytes_canary_patterns,
+    "_expand_decoded_scan_values": _expand_decoded_scan_values,
+    "_scan_decoded_dbs_for_canaries": _scan_decoded_dbs_for_canaries,
+    "_scan_live_vault_files": _scan_live_vault_files,
+    "_sqlite_ddl_bytes": _sqlite_ddl_bytes,
+    "_sqlite_surviving_fts_state": _sqlite_surviving_fts_state,
+}
+
+
+def _resolve_scan_helper(name: str):
+    """Respect monkeypatches applied on either `brill_brain.erasure` or `brill_brain.ledger`."""
+    orig = _ORIG_SCAN_HELPERS[name]
+    cur = globals()[name]
+    if cur is not orig:
+        return cur
+    lmod = sys.modules.get("brill_brain.ledger")
+    if lmod is not None:
+        lval = getattr(lmod, name, orig)
+        if lval is not orig:
+            return lval
+    return cur
+
+
 def _select_scoped_forget_targets(
     con: sqlite3.Connection,
     *,
@@ -3137,6 +3169,7 @@ def _handle_scoped_no_match(
     con: sqlite3.Connection,
     instance_dir: str | Path,
     *,
+    close_con: Callable[[], None],
     cfg: BrainConfig,
     eff_space: Space,
     eff_purge: str,
@@ -3147,7 +3180,7 @@ def _handle_scoped_no_match(
     reason_code: str,
     actor: str,
     now: str,
-) -> tuple[dict, bool]:
+) -> dict:
     """Handle `forget_scoped` when zero ledger rows matched (archive wipe, follow-up hint, pending drain, or no-op)."""
     is_dedicated = cfg.scope in ("personal", "work")
     existing_pending_sess = list_pending_session_scrubs(con) if is_dedicated else []
@@ -3168,7 +3201,7 @@ def _handle_scoped_no_match(
             con.rollback()
         _retry_pending_ledger_scrub(con)
         pending_detail = has_pending_physical_scrub(con)
-        con.close()
+        close_con()
         return pending_detail
 
     if eff_purge == "all" and is_dedicated and (has_sessions_archive or existing_pending_sess):
@@ -3200,7 +3233,7 @@ def _handle_scoped_no_match(
         }
         if pending_detail is not None:
             res["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
-        return res, True
+        return res
 
     if followup_hint_pairs:
         if migrated_legacy_hints:
@@ -3240,7 +3273,7 @@ def _handle_scoped_no_match(
         }
         if pending_detail is not None:
             res["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
-        return res, True
+        return res
 
     if existing_pending_sess:
         if migrated_legacy_hints:
@@ -3271,7 +3304,7 @@ def _handle_scoped_no_match(
             res["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
         elif rem_pend > 0:
             res["physical_scrub_warning"] = f"session scrub still pending ({rem_pend})"
-        return res, True
+        return res
 
     if migrated_legacy_hints:
         mark_pending_physical_scrub_in_tx(con, "migrate legacy unlinked hint keys")
@@ -3288,7 +3321,7 @@ def _handle_scoped_no_match(
     }
     if pending_detail is not None:
         res_empty["physical_scrub_warning"] = f"physical compaction still pending: {pending_detail}"
-    return res_empty, False
+    return res_empty
 
 
 def forget_scoped(
@@ -3494,9 +3527,16 @@ def forget_scoped(
             con.execute("DELETE FROM idempotency_keys WHERE actor LIKE ?", (f"{eff_space}:%",))
 
         if not removed_ids:
-            res_nm, closed_now = _handle_scoped_no_match(
+            def _close_con() -> None:
+                nonlocal con_closed
+                if not con_closed:
+                    con_closed = True
+                    con.close()
+
+            return _handle_scoped_no_match(
                 con,
                 instance_dir,
+                close_con=_close_con,
                 cfg=cfg,
                 eff_space=eff_space,
                 eff_purge=eff_purge,
@@ -3508,8 +3548,6 @@ def forget_scoped(
                 actor=actor,
                 now=now,
             )
-            con_closed = closed_now
-            return res_nm
 
         lookup_hk = (
             make_unlinked_hint_key_ro(con, space=eff_space, target_id=clean_tid, topic=clean_topic)
@@ -3596,3 +3634,27 @@ def forget_scoped(
     finally:
         if not con_closed:
             con.close()
+
+
+_ORIG_SCAN_HELPERS: dict[str, object] = {
+    "_compile_bytes_canary_patterns": _compile_bytes_canary_patterns,
+    "_expand_decoded_scan_values": _expand_decoded_scan_values,
+    "_scan_decoded_dbs_for_canaries": _scan_decoded_dbs_for_canaries,
+    "_scan_live_vault_files": _scan_live_vault_files,
+    "_sqlite_ddl_bytes": _sqlite_ddl_bytes,
+    "_sqlite_surviving_fts_state": _sqlite_surviving_fts_state,
+}
+
+
+def _resolve_scan_helper(name: str):
+    """Respect monkeypatches applied on either `brill_brain.erasure` or `brill_brain.ledger`."""
+    orig = _ORIG_SCAN_HELPERS[name]
+    cur = globals()[name]
+    if cur is not orig:
+        return cur
+    lmod = sys.modules.get("brill_brain.ledger")
+    if lmod is not None:
+        lval = getattr(lmod, name, orig)
+        if lval is not orig:
+            return lval
+    return cur

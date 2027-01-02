@@ -514,11 +514,11 @@ def detach_disputed_peers_in_tx(
     actor: str,
     seed_peers: list[str] | tuple[str, ...] = (),
 ) -> None:
-    """Detach a retracted/forgotten record ID from all surviving disputed peers while upholding MAX_STANDING_PER_VAULT."""
+    """Detach a retracted/forgotten record ID from all surviving same-space peers while upholding MAX_STANDING_PER_VAULT."""
     extra_peers: list[str] = []
     for row in con.execute(
-        "SELECT id, conflicts_with_json FROM records WHERE space = ? AND status = 'disputed' AND id != ?",
-        (space, removed_id),
+        "SELECT id, conflicts_with_json FROM records WHERE space = ? AND id != ? AND conflicts_with_json LIKE ?",
+        (space, removed_id, f"%{removed_id}%"),
     ).fetchall():
         raw_c = str(row["conflicts_with_json"] or "")
         if raw_c.startswith("["):
@@ -530,35 +530,44 @@ def detach_disputed_peers_in_tx(
     all_peer_ids = list(dict.fromkeys([*(str(x) for x in seed_peers if x and str(x) != removed_id), *extra_peers]))
     for pid in all_peer_ids:
         prow = con.execute("SELECT * FROM records WHERE id = ?", (pid,)).fetchone()
-        if prow is None or prow["status"] != "disputed":
+        if prow is None or str(prow["space"]) != space:
             continue
         try:
-            raw_p_list = [x for x in json.loads(str(prow["conflicts_with_json"] or "[]")) if x != removed_id]
+            cur_peers = json.loads(str(prow["conflicts_with_json"] or "[]"))
         except ValueError:
-            raw_p_list = []
-        p_list: list[str] = []
-        for other_id in raw_p_list:
-            orow = con.execute("SELECT status FROM records WHERE id = ?", (other_id,)).fetchone()
-            if orow is not None and orow["status"] == "disputed":
-                p_list.append(other_id)
-        new_st = "disputed" if p_list else "active"
-        new_standing = int(prow["standing"])
-        if new_st == "active" and new_standing == 1:
-            active_standing = int(
-                con.execute(
-                    "SELECT count(*) FROM records WHERE space = ? AND standing = 1 AND status = 'active' AND id != ?",
-                    (space, pid),
-                ).fetchone()[0]
+            cur_peers = []
+        if not isinstance(cur_peers, list) or removed_id not in cur_peers:
+            continue
+        raw_p_list = [x for x in cur_peers if x != removed_id]
+        if prow["status"] == "disputed":
+            p_list: list[str] = []
+            for other_id in raw_p_list:
+                orow = con.execute("SELECT status, space FROM records WHERE id = ?", (other_id,)).fetchone()
+                if orow is not None and orow["status"] == "disputed" and str(orow["space"]) == space:
+                    p_list.append(other_id)
+            new_st = "disputed" if p_list else "active"
+            new_standing = int(prow["standing"])
+            if new_st == "active" and new_standing == 1:
+                active_standing = int(
+                    con.execute(
+                        "SELECT count(*) FROM records WHERE space = ? AND standing = 1 AND status = 'active' AND id != ?",
+                        (space, pid),
+                    ).fetchone()[0]
+                )
+                if active_standing >= MAX_STANDING_PER_VAULT:
+                    new_standing = 0
+            con.execute(
+                "UPDATE records SET status = ?, standing = ?, conflicts_with_json = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                (new_st, new_standing, json.dumps(p_list), now, actor, pid),
             )
-            if active_standing >= MAX_STANDING_PER_VAULT:
-                new_standing = 0
-        con.execute(
-            "UPDATE records SET status = ?, standing = ?, conflicts_with_json = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-            (new_st, new_standing, json.dumps(p_list), now, actor, pid),
-        )
-        upd_prow = con.execute("SELECT * FROM records WHERE id = ?", (pid,)).fetchone()
-        if upd_prow is not None:
-            _sync_record_fts(con, row_to_truth_record(upd_prow))
+            upd_prow = con.execute("SELECT * FROM records WHERE id = ?", (pid,)).fetchone()
+            if upd_prow is not None:
+                _sync_record_fts(con, row_to_truth_record(upd_prow))
+        else:
+            con.execute(
+                "UPDATE records SET conflicts_with_json = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                (json.dumps(raw_p_list), now, actor, pid),
+            )
 
 
 def _load_slot_tombstone_cutoff(

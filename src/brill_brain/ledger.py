@@ -19,11 +19,13 @@ from pathlib import Path
 from brill_brain.config import FACT_KEY_RE, BrainConfig, load_config, sanitize_name
 from brill_brain.erasure import (  # noqa: F401 - compatibility re-exports
     _EXTERNAL_ERASURE_LIMITATIONS,
+    _FTS5_UNICODE61_TOK_RE,
     _LIVE_VAULT_SCAN_FILES,
     _PROMOTED_SESSION_LINK_RE,
     _call_forget_session,
     _collect_source_links_and_canaries,
     _compile_bytes_canary_patterns,
+    _expand_decoded_scan_values,
     _filter_erasure_canaries,
     _finalize_forget_everywhere,
     _hmac_pairs_to_map,
@@ -37,6 +39,8 @@ from brill_brain.erasure import (  # noqa: F401 - compatibility re-exports
     _remove_vault_adapter_checked,
     _scan_decoded_dbs_for_canaries,
     _scan_live_vault_files,
+    _sqlite_ddl_bytes,
+    _sqlite_surviving_fts_state,
     _upsert_session_title_tombstone_in_tx,
     _upsert_session_turn_tombstone_in_tx,
     forget,

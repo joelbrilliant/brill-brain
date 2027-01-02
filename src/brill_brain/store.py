@@ -82,19 +82,20 @@ def remove_vault_adapter(
     instance_dir: str | Path,
     *,
     lock_ledger: bool = False,
-    strict_symlink: bool = False,
+    strict: bool = False,
     clear_caches: bool = True,
 ) -> tuple[bool, bool]:
     """Safely unlink `<vault>/potion_adapter.npy` (never following symlinks).
 
     Returns `(ok, removed)`: `ok=True` when no adapter remains on disk (or none existed),
     `removed=True` when an existing adapter file was unlinked.
+    When `strict=True`, symlink violations raise `StoreError` and unlink `OSError` propagates.
     Callers that already hold a `brain.sqlite3` write lock (or run while `brain.sqlite3` may
     be locked) must pass `lock_ledger=False`.
     """
     raw_dir = Path(instance_dir).expanduser()
     if raw_dir.is_symlink():
-        if strict_symlink:
+        if strict:
             raise StoreError(f"refusing symlinked vault directory: {raw_dir}")
         return False, False
     root = raw_dir.resolve()
@@ -106,7 +107,7 @@ def remove_vault_adapter(
             lcon = connect_rw(root)
             lcon.execute("BEGIN IMMEDIATE")
         if ap.is_symlink():
-            if strict_symlink:
+            if strict:
                 raise StoreError(f"refusing symlinked vault adapter: {ap}")
             return False, False
         if ap.is_file():
@@ -116,10 +117,14 @@ def remove_vault_adapter(
             invalidate_vault_caches(root)
         return True, removed
     except StoreError:
-        if strict_symlink:
+        if strict:
             raise
         return False, False
-    except (OSError, sqlite3.Error):
+    except OSError:
+        if strict:
+            raise
+        return False, False
+    except sqlite3.Error:
         return False, False
     finally:
         if lcon is not None:
