@@ -560,7 +560,10 @@ def train_vault_potion_adapter(
                 non_empty.append(False)
         mat /= counts
         norms = np.linalg.norm(mat, axis=1, keepdims=True)
-        np.divide(mat, norms, out=mat, where=norms > 1e-12)
+        valid = norms > 1e-12
+        np.divide(mat, norms, out=mat, where=valid)
+        if not bool(valid.all()):
+            mat[~valid[:, 0]] = 0.0
         return mat, non_empty
 
     all_sids = sorted(live_sessions.keys())

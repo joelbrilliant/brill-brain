@@ -493,7 +493,10 @@ class PotionEmbedder:
                 counts[idx, 0] = len(ids)
         out /= counts
         norms = np.linalg.norm(out, axis=1, keepdims=True)
-        np.divide(out, norms, out=out, where=norms > 1e-12)
+        valid = norms > 1e-12
+        np.divide(out, norms, out=out, where=valid)
+        if not bool(valid.all()):
+            out[~valid[:, 0]] = 0.0
         return out
 
     def _score_matrix(
@@ -513,12 +516,15 @@ class PotionEmbedder:
             if pnorm > 1e-12:
                 qv = proj / pnorm
         sims = mat @ qv
-        if (
+        has_fast_top_k = (
             top_k < len(sims)
             and hasattr(np, "partition")
             and hasattr(np, "flatnonzero")
             and hasattr(np, "concatenate")
-        ):
+            and hasattr(np, "isfinite")
+            and hasattr(np, "all")
+        )
+        if has_fast_top_k and bool(np.all(np.isfinite(sims))):
             neg = -sims
             kth = float(np.partition(neg, top_k - 1)[top_k - 1])
             strict = np.flatnonzero(neg < kth)

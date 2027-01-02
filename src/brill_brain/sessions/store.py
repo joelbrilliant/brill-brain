@@ -4765,23 +4765,26 @@ def search_sessions(
     min_dense_score: float | None = None,
     max_timestamp: float | None = None,
     include_match_meta: bool = False,
+    required_scope: str | None = None,
 ) -> list[dict]:
     # B1: verify live brain.toml, ledger tombstones, workspace boundaries & pending scrubs first.
     loaded_cfg = None
     toml_path = Path(instance_dir).expanduser() / "brain.toml"
     if toml_path.is_file() or toml_path.is_symlink():
         loaded_cfg = load_config(instance_dir)
+    if required_scope is not None:
+        live_scope = str(loaded_cfg.scope or "shared").strip().lower() if loaded_cfg is not None else "shared"
+        if live_scope not in ("personal", "work") or live_scope != required_scope:
+            return []
     _is_shared_s, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir, cfg=loaded_cfg)
     con = _connect_ro(instance_dir)
     if con is None:
         _ledger_session_guards(instance_dir)
         return []
     # Hold a single consistent MVCC read snapshot across guards, FTS5, sessions, messages, and deferred snippets.
+    # Fail closed if BEGIN DEFERRED fails so concurrent writes can never split reads across snapshots.
     try:
         con.execute("BEGIN DEFERRED")
-    except sqlite3.Error:
-        pass
-    try:
         suppressed, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(instance_dir, sessions_con=con)
         if pending_scrubs:
             return []
@@ -4859,7 +4862,7 @@ def search_sessions(
                     clauses.append("(" + " OR ".join(terms) + ")" if len(terms) > 1 else terms[0])
             return (" AND " if req_all else " OR ").join(clauses)
 
-        # Compile single-pass C regexes with exact wording.phrase() equivalence (zero per-row word-list/join allocs).
+        # Compile single-pass C regexes with exact Unicode wording.phrase() equivalence ([^\W_]+ tokens).
         all_single_terms: set[str] = set()
         group_match_specs: list[tuple[frozenset[str], tuple[re.Pattern[str], ...], frozenset[str], tuple[re.Pattern[str], ...]]] = []
         for lit, syns in groups:
@@ -4870,7 +4873,7 @@ def search_sessions(
                 if not p:
                     continue
                 if " " in p:
-                    lit_multi.append(re.compile(r"(?<![a-z0-9])" + r"[^a-z0-9]+".join(re.escape(w) for w in p.split()) + r"(?![a-z0-9])"))
+                    lit_multi.append(re.compile(r"(?<![^\W_])" + r"[\W_]+".join(re.escape(w) for w in p.split()) + r"(?![^\W_])"))
                 else:
                     lit_singles.add(p)
                     all_single_terms.add(p)
@@ -4881,13 +4884,13 @@ def search_sessions(
                 if not p:
                     continue
                 if " " in p:
-                    syn_multi.append(re.compile(r"(?<![a-z0-9])" + r"[^a-z0-9]+".join(re.escape(w) for w in p.split()) + r"(?![a-z0-9])"))
+                    syn_multi.append(re.compile(r"(?<![^\W_])" + r"[\W_]+".join(re.escape(w) for w in p.split()) + r"(?![^\W_])"))
                 else:
                     syn_singles.add(p)
                     all_single_terms.add(p)
             group_match_specs.append((frozenset(lit_singles), tuple(lit_multi), frozenset(syn_singles), tuple(syn_multi)))
         single_terms_rx: re.Pattern[str] | None = (
-            re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in sorted(all_single_terms, key=len, reverse=True)) + r")(?![a-z0-9])")
+            re.compile(r"(?<![^\W_])(?:" + "|".join(re.escape(w) for w in sorted(all_single_terms, key=len, reverse=True)) + r")(?![^\W_])")
             if all_single_terms
             else None
         )
@@ -4995,7 +4998,9 @@ def search_sessions(
             # Fixed internal FTS5 candidate pool + deterministic recency tie-breaker for strict prefix invariance across limits.
             fetch_cap = 2000 if limit <= 200 else limit * 10
             seen_exprs: set[str] = set()
-            seen_fts_pairs: set[tuple[str, int]] = set()
+            _unset = object()
+            # Cache guard + group-match outcomes per (sid, seq) across passes while still applying improved later-pass BM25!
+            fts_pair_cache: dict[tuple[str, int], tuple[int, int, float, str] | None] = {}
             for req_all, lit_only in passes:
                 expr = _expr(req_all, literal_only=lit_only)
                 if not expr or expr in seen_exprs:
@@ -5024,37 +5029,45 @@ def search_sessions(
                         continue
                     seq_num = int(seq_raw)
                     pair_key = (sid, seq_num)
-                    if pair_key in seen_fts_pairs:
+                    cached_pair = fts_pair_cache.get(pair_key, _unset)
+                    if cached_pair is None:
                         continue
                     raw_c = str(content_raw or "")
-                    if has_guards:
-                        sup_seqs, _s_tups, _s_sup_idx = _session_recon(sid)
-                        if seq_num in sup_seqs:
+                    harness_s = smeta[0]
+                    if cached_pair is _unset:
+                        if has_guards:
+                            sup_seqs, _s_tups, _s_sup_idx = _session_recon(sid)
+                            if seq_num in sup_seqs:
+                                fts_pair_cache[pair_key] = None
+                                continue
+                            sess_hm = _get_sess_hm(sid)
+                            if sess_hm and _text_hits_erased_phrase(raw_c, hmac_key, sess_hm):
+                                fts_pair_cache[pair_key] = None
+                                continue
+                        raw_title_s, sess_ts, max_m_ts = smeta[1], smeta[2], smeta[3]
+                        msg_ts = float(msg_ts_raw or 0.0)
+                        eff_ts = msg_ts if msg_ts > 0.0 else sess_ts
+                        if max_timestamp is not None and eff_ts > 0.0 and eff_ts > max_timestamp:
+                            fts_pair_cache[pair_key] = None
                             continue
-                        sess_hm = _get_sess_hm(sid)
-                        if sess_hm and _text_hits_erased_phrase(raw_c, hmac_key, sess_hm):
-                            continue
-                    harness_s, raw_title_s, sess_ts, max_m_ts = smeta
-                    msg_ts = float(msg_ts_raw or 0.0)
-                    eff_ts = msg_ts if msg_ts > 0.0 else sess_ts
-                    if max_timestamp is not None and eff_ts > 0.0 and eff_ts > max_timestamp:
-                        continue
-                    seen_fts_pairs.add(pair_key)
-                    eff_title = (
-                        _safe_search_title(sid, harness_s, raw_title_s, raw_c, sess_updated_ts=max(sess_ts, max_m_ts))
-                        if need_title_guard
-                        else raw_title_s
-                    )
-                    folded_comb = wording_fold(f"{eff_title} {raw_c}")
-                    found_singles = set(single_terms_rx.findall(folded_comb)) if single_terms_rx is not None else set()
-                    lit_groups = 0
-                    syn_groups = 0
-                    for lit_s, lit_m, syn_s, syn_m in group_match_specs:
-                        if (lit_s and not lit_s.isdisjoint(found_singles)) or (lit_m and any(rx.search(folded_comb) for rx in lit_m)):
-                            lit_groups += 1
-                        elif (syn_s and not syn_s.isdisjoint(found_singles)) or (syn_m and any(rx.search(folded_comb) for rx in syn_m)):
-                            syn_groups += 1
-                    matched_groups = lit_groups + syn_groups
+                        eff_title = (
+                            _safe_search_title(sid, harness_s, raw_title_s, raw_c, sess_updated_ts=max(sess_ts, max_m_ts))
+                            if need_title_guard
+                            else raw_title_s
+                        )
+                        folded_comb = wording_fold(f"{eff_title} {raw_c}")
+                        found_singles = set(single_terms_rx.findall(folded_comb)) if single_terms_rx is not None else set()
+                        lit_groups = 0
+                        syn_groups = 0
+                        for lit_s, lit_m, syn_s, syn_m in group_match_specs:
+                            if (lit_s and not lit_s.isdisjoint(found_singles)) or (lit_m and any(rx.search(folded_comb) for rx in lit_m)):
+                                lit_groups += 1
+                            elif (syn_s and not syn_s.isdisjoint(found_singles)) or (syn_m and any(rx.search(folded_comb) for rx in syn_m)):
+                                syn_groups += 1
+                        matched_groups = lit_groups + syn_groups
+                        fts_pair_cache[pair_key] = (matched_groups, lit_groups, eff_ts, eff_title)
+                    else:
+                        matched_groups, lit_groups, eff_ts, eff_title = cached_pair
                     bm25_pos = max(0.0, -float(rank_raw))
                     score_key = (
                         1 if matched_groups >= n_groups else 0,
@@ -5102,8 +5115,9 @@ def search_sessions(
         if hook is not None and fp_hasher is not None:
             total_msg_row = tuple_cur.execute("SELECT count(*) FROM messages").fetchone()
             total_msgs_in_db = int(total_msg_row[0] or 0) if total_msg_row is not None else 0
-            if total_msgs_in_db <= _SESSION_DENSE_MAX_TURNS:
-                # Zero-sort PK scan when all rows fit under the turn cap (avoids SQLite temp B-tree sort over bodies!).
+            needs_py_sort = total_msgs_in_db <= _SESSION_DENSE_MAX_TURNS
+            if needs_py_sort:
+                # PK scan avoids SQLite temp B-tree copies of bodies; we restore exact (updated_at DESC, seq ASC) via pointer sort.
                 msg_rows = tuple_cur.execute(
                     "SELECT id, session_fk, seq, role, content, timestamp FROM messages"
                 ).fetchall()
@@ -5118,11 +5132,8 @@ def search_sessions(
                     """,
                     (_SESSION_DENSE_MAX_TURNS,),
                 ).fetchall()
-            items: list[tuple[str, str]] = []
-            msg_lookup: dict[str, tuple[str, int, str, str, float]] = {}
+            allowed_msgs: list[tuple[float, int, int, str, str, str, float]] = []
             max_msg_id = 0
-            content_crc = 0
-            crc32 = zlib.crc32
             for mid_raw, sid_raw, seq_raw, role_raw, content_raw, msg_ts_raw in msg_rows:
                 sid = str(sid_raw)
                 smeta = sess_meta.get(sid)
@@ -5144,10 +5155,21 @@ def search_sessions(
                 mid = int(mid_raw)
                 if mid > max_msg_id:
                     max_msg_id = mid
+                allowed_msgs.append((-smeta[2], seq_m, mid, sid, str(role_raw), content, eff_ts))
+
+            if needs_py_sort and len(allowed_msgs) > 1:
+                # Exact (s.updated_at DESC, m.seq ASC, m.id ASC) order matching SQLite ORDER BY without copying body text.
+                allowed_msgs.sort()
+
+            items: list[tuple[str, str]] = []
+            msg_lookup: dict[str, tuple[str, int, str, str, float]] = {}
+            content_crc = 0
+            crc32 = zlib.crc32
+            for _neg_sess_ts, seq_m, _mid, sid, role_str, content, eff_ts in allowed_msgs:
                 key = f"{sid}#{seq_m}"
                 content_crc = crc32(f"{key}\x00{content}\n".encode("utf-8", errors="surrogatepass"), content_crc)
                 items.append((key, content))
-                msg_lookup[key] = (sid, seq_m, str(role_raw), content, eff_ts)
+                msg_lookup[key] = (sid, seq_m, role_str, content, eff_ts)
 
             if items:
                 vkey = f"sessions:{Path(instance_dir).expanduser().resolve()}"
@@ -7126,6 +7148,7 @@ def explicit_recall_session_fallback(
         min_dense_score=_SESSION_FALLBACK_HYBRID_DENSE_FLOOR,
         max_timestamp=(now_ts if as_of_explicit else None),
         include_match_meta=True,
+        required_scope=cfg_scope,
     )
     if not raw_hits:
         return None
@@ -7244,6 +7267,16 @@ def explicit_recall_session_fallback(
         })
 
     if not items_out:
+        return None
+
+    # Re-verify live vault scope & workspace boundaries before emitting scoped session excerpts.
+    post_cfg = load_config(instance_dir)
+    post_scope = str(post_cfg.scope or "shared").strip().lower()
+    if (
+        post_scope != cfg_scope
+        or post_cfg.sessions.include_cwd_prefixes != loaded_cfg.sessions.include_cwd_prefixes
+        or post_cfg.sessions.exclude_cwd_prefixes != loaded_cfg.sessions.exclude_cwd_prefixes
+    ):
         return None
 
     injected = "\n".join(lines_out)
