@@ -63,15 +63,20 @@ def reject_vault_symlinks(instance_dir: str | Path, filename: str) -> Path:
     return root / filename
 
 
+DEFAULT_SQLITE_TIMEOUT: float = 5.0
+
+
 def connect_rw(instance_dir: str | Path, *, auto_migrate: bool = True) -> sqlite3.Connection:
     path = reject_vault_symlinks(instance_dir, DB_FILENAME)
     if not path.is_file():
         raise StoreError(f"brain database not found at {path}; run `brill-brain init` first")
-    con = sqlite3.connect(str(path), timeout=5.0)
+    timeout = DEFAULT_SQLITE_TIMEOUT
+    busy_ms = max(1, int(timeout * 1000))
+    con = sqlite3.connect(str(path), timeout=timeout)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     con.execute("PRAGMA secure_delete = ON")
-    con.execute("PRAGMA busy_timeout = 5000")
+    con.execute(f"PRAGMA busy_timeout = {busy_ms}")
     con.execute("PRAGMA journal_mode = WAL")
     ver = schema_version(con)
     if ver > SCHEMA_VERSION:
@@ -84,11 +89,11 @@ def connect_rw(instance_dir: str | Path, *, auto_migrate: bool = True) -> sqlite
                 migrate_instance(instance_dir, backup=True)
             except MigrationError as exc:
                 raise StoreError(str(exc)) from exc
-            con = sqlite3.connect(str(path), timeout=5.0)
+            con = sqlite3.connect(str(path), timeout=timeout)
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys = ON")
             con.execute("PRAGMA secure_delete = ON")
-            con.execute("PRAGMA busy_timeout = 5000")
+            con.execute(f"PRAGMA busy_timeout = {busy_ms}")
             con.execute("PRAGMA journal_mode = WAL")
         else:
             con.close()
@@ -1043,9 +1048,11 @@ def connect_ro(instance_dir: str | Path, *, allow_v1: bool = False) -> sqlite3.C
     if not path.is_file():
         raise StoreError(f"brain database not found at {path}; run `brill-brain init` first")
     uri = f"{path.resolve().as_uri()}?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=5.0)
+    timeout = DEFAULT_SQLITE_TIMEOUT
+    busy_ms = max(1, int(timeout * 1000))
+    con = sqlite3.connect(uri, uri=True, timeout=timeout)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout = 5000")
+    con.execute(f"PRAGMA busy_timeout = {busy_ms}")
     con.execute("PRAGMA query_only = ON")
     ver = schema_version(con)
     if ver > SCHEMA_VERSION:

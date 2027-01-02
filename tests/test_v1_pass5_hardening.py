@@ -154,8 +154,10 @@ def test_p0_2_duplicate_id_append_jsonl_and_claude(tmp_path: Path):
     assert len(search_sessions(inst2, "Cobalt")) == 1
 
 
-def test_p0_3_read_lock_timeout_during_matching_session_forget(tmp_path: Path):
-    """Holding exclusive lock for 5.6s blocking collect_session_canaries during matching session forget still scrubs duplicate Magenta."""
+def test_p0_3_read_lock_timeout_during_matching_session_forget(tmp_path: Path, monkeypatch):
+    """Holding exclusive lock blocking collect_session_canaries during matching session forget still scrubs duplicate Magenta."""
+    from brill_brain.sessions import store as sstore
+
     inst = tmp_path / "p03"
     store.init_instance(inst, name="p03", scope="personal", record_sessions=True)
     jl = _write_jsonl(
@@ -178,6 +180,22 @@ def test_p0_3_read_lock_timeout_during_matching_session_forget(tmp_path: Path):
     )
 
     locked_ev = threading.Event()
+    release_ev = threading.Event()
+    released_ev = threading.Event()
+    timed_out = {"seen": False}
+
+    orig_collect = sstore.collect_session_canaries
+
+    def _collect_and_release(*args, **kwargs):
+        try:
+            return orig_collect(*args, **kwargs)
+        except sqlite3.OperationalError:
+            timed_out["seen"] = True
+            release_ev.set()
+            assert released_ev.wait(timeout=3.0)
+            raise
+
+    monkeypatch.setattr(sstore, "collect_session_canaries", _collect_and_release)
 
     def _hold_exclusive_read_lock() -> None:
         lk = sqlite3.connect(str(inst / "sessions.sqlite3"), isolation_level=None, timeout=1.0)
@@ -185,19 +203,21 @@ def test_p0_3_read_lock_timeout_during_matching_session_forget(tmp_path: Path):
             lk.execute("PRAGMA locking_mode = EXCLUSIVE")
             lk.execute("BEGIN EXCLUSIVE")
             locked_ev.set()
-            time.sleep(5.6)
+            release_ev.wait(timeout=5.0)
         finally:
             lk.execute("ROLLBACK")
             lk.execute("PRAGMA locking_mode = NORMAL")
             lk.execute("SELECT 1").fetchall()
             lk.close()
+            released_ev.set()
 
     t = threading.Thread(target=_hold_exclusive_read_lock, daemon=True)
     t.start()
     assert locked_ev.wait(timeout=2.0)
     res = ledger.forget(inst, "import:orig", purge_sessions="matching")
-    t.join(timeout=10.0)
+    t.join(timeout=5.0)
 
+    assert timed_out["seen"] is True
     assert res["erasure_proof"]["verified_zero_bytes"] is True
     assert res["erasure_proof"]["pending_session_scrubs"] == 0
     assert search_sessions(inst, "Magenta") == []

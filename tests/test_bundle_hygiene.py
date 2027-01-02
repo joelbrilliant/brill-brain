@@ -16,10 +16,9 @@ import bundle  # noqa: E402
 import hygiene_check  # noqa: E402
 
 
-def test_b3_documented_two_file_download_checksum_passes(tmp_path: Path):
+def test_b3_documented_two_file_download_checksum_passes(tmp_path: Path, built_root_bundle: dict):
     """B3 regression: downloading ONLY install-brill-brain-*.sh and SHA256SUMS must pass shasum/sha256sum -c."""
-    dist = tmp_path / "dist"
-    res = bundle.build(dist, engine=ROOT)
+    res = built_root_bundle
     inst_sh = Path(res["installer"])
     sums_file = Path(res["checksums"])
 
@@ -90,10 +89,9 @@ def test_b4_h9_m5_allowlist_hygiene_and_scratch_scan(tmp_path: Path):
     assert rep["tree_files_scanned"] >= 30
 
 
-def test_h6_preview_installs_zero_files_and_apply_installs_offline(tmp_path: Path):
+def test_h6_preview_installs_zero_files_and_apply_installs_offline(tmp_path: Path, built_root_bundle: dict):
     """H6 regression: running installer without --yes installs NOTHING to ~/.local or ~/Brains."""
-    dist = tmp_path / "dist"
-    res = bundle.build(dist, engine=ROOT)
+    res = built_root_bundle
     inst_sh = Path(res["installer"])
 
     clean_home = tmp_path / "clean_home"

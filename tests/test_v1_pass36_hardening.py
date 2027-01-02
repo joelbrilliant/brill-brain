@@ -20,30 +20,10 @@ from brill_brain.sessions.store import (
 )
 
 
-def _export_git_revision(repo_root: Path, rev: str, dest: Path) -> Path:
-    dest.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "archive", rev],
-        check=True,
-        stdout=subprocess.PIPE,
-    )
-    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
-        tf.extractall(dest)
-    return dest / "src"
-
-
-def _run_in_rev(rev_src: Path, script: str) -> str:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(rev_src)
-    out = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert out.returncode == 0, f"legacy script failed:\nSTDOUT:\n{out.stdout}\nSTDERR:\n{out.stderr}"
-    return out.stdout
+from _helpers import (
+    export_git_revision as _export_git_revision,
+    run_in_rev as _run_in_rev,
+)
 
 
 def test_p0_1_same_ts_punctuated_sibling_pair_still_blocks_exact_erased_return(tmp_path: Path):
