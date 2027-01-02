@@ -105,8 +105,16 @@ def _assert_title_hidden_all_paths(inst: Path, query: str, forbidden: str, *, re
     assert forbidden not in json.dumps(search.recall(inst, query, mode="explicit_recall"))
 
 
-def _import_other(inst: Path, tmp_path: Path, sid: str = "s2") -> dict:
-    return import_session(inst, tmp_path, [{"id": "o1", "role": "user", "content": "Other"}], session_id=sid, started_at="2026-09-03T10:00:00Z")
+def _import_other(
+    inst: Path,
+    tmp_path: Path,
+    sid: str = "s2",
+    *,
+    started_at: str = "2026-09-02T10:00:00Z",
+    msg_id: str = "o1",
+    content: str = "Other",
+) -> dict:
+    return import_session(inst, tmp_path, [{"id": msg_id, "role": "user", "content": content}], session_id=sid, started_at=started_at)
 
 
 def test_p0_1_legacy_bare_seq_link_never_deletes_shifted_unrelated_turn(tmp_path: Path):
@@ -154,7 +162,7 @@ def test_p1_2_legacy_plaintext_hints_migrated_and_scrubbed_on_upgrade(tmp_path: 
 
 
 def test_p0_4_and_p0_5_missing_legacy_seq_and_batch_legacy_seq_isolation(tmp_path: Path):
-    """v1 Pass 9 P0-4/5: Missing legacy #2 reports not_checked; batch topic forget never uses another fact's canary on legacy #2."""
+    """v1 Pass 9 P0-4, P0-5: Missing legacy #2 reports not_checked; batch topic forget never uses another fact's canary on legacy #2."""
     inst = make_vault(tmp_path, "leg_miss")
     g1 = tmp_path / "g1" / "grok"
     gf1 = g1 / "s1" / "chat_history.jsonl"
@@ -186,7 +194,7 @@ def test_p0_4_and_p0_5_missing_legacy_seq_and_batch_legacy_seq_isolation(tmp_pat
 
 
 def test_p0_6_and_p0_7_legacy_seq_absent_archive_occupied_slot_and_upgrade_pending(tmp_path: Path):
-    """v1 Pass 10 P0-6/7: Legacy #2 with absent archive, occupied slot #2, and upgraded pre-Pass-9 pending scrub."""
+    """v1 Pass 10 P0-6, P0-7: Legacy #2 with absent archive, occupied slot #2, and upgraded pre-Pass-9 pending scrub."""
     inst_abs = make_vault(tmp_path, "leg_abs")
     ledger.remember(inst_abs, key="proj.abs", value="Paraphrase", space="personal", confirmed=True, source_location="grok:g1#2")
     _rewrite_bare_grok_loc(inst_abs, "g1", 2)
@@ -236,7 +244,7 @@ def test_p0_6_and_p0_7_legacy_seq_absent_archive_occupied_slot_and_upgrade_pendi
 
 
 def test_p0_6_p0_7_and_p1_10_matching_hyphen_parity_legacy_whole_upgrade_and_repeated_locked_matching(tmp_path: Path):
-    """v1 Pass 11 P0-6/7, P1-10: Matching deletes 0400-123-456; 9dcf068 whole-link upgrade preserves unrelated; repeated locked matching drains."""
+    """v1 Pass 11 P0-6, P0-7, P1-10: Matching deletes 0400-123-456; 9dcf068 whole-link upgrade preserves unrelated; repeated locked matching drains."""
     inst = make_vault(tmp_path, "m_hyph")
     import_session(
         inst, tmp_path,
@@ -908,7 +916,7 @@ def test_p0_1_unrelated_session_update_never_protects_reimported_legacy_z(tmp_pa
 
         restore_sessions_db(inst, seed)
         _downgrade_legacy_sessions_sibling_kept(inst, replace_row=True, title="Legacy secret IndigoFjord19", drop_hmac=True)
-        _import_other(inst, tmp_path, sid="s3")
+        _import_other(inst, tmp_path, sid="s3", started_at="2026-09-03T10:00:00Z", msg_id="p1", content="Trigger upgrade")
         assert sessions_query(inst, "SELECT msg_key FROM messages WHERE session_fk = 'import:s1'")["rows"] == [{"msg_key": "b"}]
         remove_sessions_archive(inst)
         import_sessions_jsonl(inst, j_zb_ct)

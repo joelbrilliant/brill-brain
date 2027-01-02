@@ -44,6 +44,7 @@ def _write_agy_transcript(
     filename: str = "transcript_full.jsonl",
     wrap_user_request: bool = True,
     include_step_index: bool = True,
+    created_at: str | None = None,
     extra_fields: dict | None = None,
 ) -> None:
     logs = brain_root / cid / ".system_generated" / "logs"
@@ -52,7 +53,7 @@ def _write_agy_transcript(
     for i, txt in enumerate(messages):
         row: dict = {
             "type": "USER_INPUT",
-            "created_at": f"2026-07-01T10:0{i}:00Z",
+            "created_at": created_at if created_at is not None else f"2026-07-01T10:0{i}:00Z",
             "content": f"<USER_REQUEST>{txt}</USER_REQUEST>" if wrap_user_request else txt,
         }
         if include_step_index:
@@ -302,7 +303,7 @@ def test_p0_9_cached_pre_v8_antigravity_tilde_uri_purged_offline_while_valid_v6_
     inst = make_vault(tmp_path, "p09_ag")
     ag_root = tmp_path / "ag" / "brain"
     for cid, txt in (("conv-work-v7", "ConfidentialWorkSecret77"), ("conv-pers-v6", "AllowedPersonalNote66")):
-        _write_agy_transcript(ag_root, cid, [txt], wrap_user_request=False, include_step_index=False)
+        _write_agy_transcript(ag_root, cid, [txt], wrap_user_request=False, include_step_index=False, created_at="2026-09-01T10:00:00Z")
 
     sum_db = ag_root.parent / "conversation_summaries.db"
     _write_agy_summaries(sum_db, [("conv-pers-v6", "Personal", [f"file://{pers_dir}"]), ("conv-work-v7", "Work", [f"file://{pers_dir}"])])
@@ -357,7 +358,7 @@ def test_p0_7_p0_8_p0_9_consolidated_workspace_boundaries_and_offline_pre_v8_ant
     assert len(search_sessions(inst8, "CleanWorkOnly83")) == 1
 
     ag_root8 = tmp_path / "ag8" / "brain"
-    _write_agy_transcript(ag_root8, "c_root", ["AgRootMixLeak84"], wrap_user_request=False, include_step_index=False)
+    _write_agy_transcript(ag_root8, "c_root", ["AgRootMixLeak84"], wrap_user_request=False, include_step_index=False, created_at="2026-09-01T10:00:00Z")
     _write_agy_summaries(ag_root8.parent / "conversation_summaries.db", [("c_root", "Mix", [f"file://{work_dir}", "file:///"])])
     sync_sessions(inst8, roots=harness_roots(tmp_path, antigravity=ag_root8), force=True)
     assert search_sessions(inst8, "AgRootMixLeak84") == []
@@ -366,7 +367,7 @@ def test_p0_7_p0_8_p0_9_consolidated_workspace_boundaries_and_offline_pre_v8_ant
     ag_root9 = tmp_path / "ag9" / "brain"
     entries9 = [("c_v6_mix", "LegacyV6MixedWork91"), ("c_v7_foreign", "LegacyV7ForeignWork92"), ("c_v8_ok", "VerifiedV8Personal93")]
     for cid, txt in entries9:
-        _write_agy_transcript(ag_root9, cid, [txt], wrap_user_request=False, include_step_index=False)
+        _write_agy_transcript(ag_root9, cid, [txt], wrap_user_request=False, include_step_index=False, created_at="2026-09-01T10:00:00Z")
     db9 = ag_root9.parent / "conversation_summaries.db"
     _write_agy_summaries(db9, [(cid, "T", [f"file://{pers_dir}"]) for cid, _ in entries9])
     roots9 = harness_roots(tmp_path, antigravity=ag_root9)

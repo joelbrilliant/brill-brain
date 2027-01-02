@@ -39,11 +39,12 @@ def _import_other(
     content: str = "Other",
     *,
     msg_id: str | None = None,
+    started_at: str = "2026-09-02T10:00:00Z",
 ) -> dict:
     msg: dict = {"role": "user", "content": content}
     if msg_id is not None:
         msg["id"] = msg_id
-    return import_session(inst, tmp_path, [msg], session_id=sid, started_at="2026-09-02T10:00:00Z")
+    return import_session(inst, tmp_path, [msg], session_id=sid, started_at=started_at)
 
 
 def test_p0_locked_archive_retry_trivial_scalar_and_unreadable_file_honesty(tmp_path: Path):
@@ -524,7 +525,7 @@ def test_p0_1_linked_promoted_forget_preserves_unrelated_chats_across_imports(tm
     fgt = ledger.forget(inst, "office.suburb", space="personal", purge_sessions="linked")
     assert fgt["erasure_proof"]["turns_scrubbed"] == 1 and any("import:bakery" in m for m in fgt["erasure_proof"]["unlinked_session_matches"])
     assert [h["session_id"] for h in search_sessions(inst, "West End")] == ["import:bakery"]
-    _import_other(inst, tmp_path, sid="extra", content="Weekend hike")
+    _import_other(inst, tmp_path, sid="extra", content="Weekend hike", started_at="2026-09-03T10:00:00Z")
     assert [h["session_id"] for h in search_sessions(inst, "West End")] == ["import:bakery"] and get_session(inst, "import:bakery")["found"] is True
 
 
@@ -696,7 +697,7 @@ def test_p0_1_turn_identity_edits_dup_removal_and_identical_explicit_id(tmp_path
 
 
 def test_p0_2_and_p0_3_same_session_turn_preserved_and_pending_linked_never_becomes_global(tmp_path: Path):
-    """v1 Pass 6 P0-2/3: Linked forget preserves unrelated turn in same session; drained pending linked never creates global tombstone."""
+    """v1 Pass 6 P0-2, P0-3: Linked forget preserves unrelated turn in same session; drained pending linked never creates global tombstone."""
     inst = make_vault(tmp_path, "milton")
     import_session(inst, tmp_path, [{"id": "m1", "role": "user", "content": "Office is in Milton"}, {"id": "m2", "role": "user", "content": "Milton bakery makes sourdough"}], session_id="mix")
     ledger.remember(inst, key="office.suburb", value="Milton", space="personal", confirmed=True, source_location="import:mix#1")
@@ -767,7 +768,7 @@ def test_p0_4_and_p1_8_per_target_batch_hints_combined_selectors_and_locked_retr
 
 
 def test_p0_5_p0_6_p0_7_multiword_retry_unicode_cwd_tentative_subject_and_archive_loss_resurrection(tmp_path: Path):
-    """v1 Pass 6 P0-5..7: Multi-word substring retry, JSON-escaped CaféOrchidVault cwd, tentative subject, archive-loss protection."""
+    """v1 Pass 6 P0-5, P0-6, P0-7: Multi-word substring retry, JSON-escaped CaféOrchidVault cwd, tentative subject, archive-loss protection."""
     inst = make_vault(tmp_path, "multi_w")
     import_session(inst, tmp_path, [{"id": "m1", "role": "user", "content": "Tag is BlueOrchidVault"}, {"id": "m2", "role": "user", "content": "My BlueOrchidVaultArchive entry"}, {"id": "m3", "role": "user", "content": "Keep unrelated walk"}], session_id="a")
     ledger.remember(inst, key="proj.name", value="BlueOrchidVault", space="personal", confirmed=True, source_location="import:a")
@@ -815,7 +816,7 @@ def test_p0_5_p0_6_p0_7_multiword_retry_unicode_cwd_tentative_subject_and_archiv
 
 
 def test_p0_1_and_p0_2_grok_positional_shift_and_changed_id_before_forget(tmp_path: Path):
-    """v1 Pass 7 P0-1/2: Grok shift preserves unrelated Dentist turn; changed ID before forget still scrubs promoted MeadowCreek."""
+    """v1 Pass 7 P0-1, P0-2: Grok shift preserves unrelated Dentist turn; changed ID before forget still scrubs promoted MeadowCreek."""
     inst = make_vault(tmp_path, "grok_shift")
     groot = tmp_path / "gr" / "grok"
     gf = groot / "g1" / "chat_history.jsonl"
@@ -840,7 +841,7 @@ def test_p0_1_and_p0_2_grok_positional_shift_and_changed_id_before_forget(tmp_pa
 
 
 def test_p0_3_p0_4_p1_4_topic_hint_zero_plaintext_project_desc_decode_and_hint_key_collision(tmp_path: Path):
-    """v1 Pass 7 P0-3/4, P1-4: Topic hints store zero plaintext; projects.description caught on retry; hint keys never collide."""
+    """v1 Pass 7 P0-3, P0-4, P1-4: Topic hints store zero plaintext; projects.description caught on retry; hint keys never collide."""
     inst = make_vault(tmp_path, "thint")
     import_session(inst, tmp_path, [{"role": "user", "content": "Copy of AmberKite77"}], session_id="u1")
     ledger.remember(inst, key="k.amber", value="AmberKite77", space="personal", confirmed=True)
@@ -871,7 +872,7 @@ def test_p0_3_p0_4_p1_4_topic_hint_zero_plaintext_project_desc_decode_and_hint_k
 
 
 def test_p0_5_p0_6_p0_7_long_msg_long_canary_and_batch_whole_session_links(tmp_path: Path):
-    """v1 Pass 7 P0-5..7: >65KB message scrubbed on retry; >256-char canary doesn't over-delete; batch whole-session links isolated."""
+    """v1 Pass 7 P0-5, P0-6, P0-7: >65KB message scrubbed on retry; >256-char canary doesn't over-delete; batch whole-session links isolated."""
     inst = make_vault(tmp_path, "long_m")
     import_session(inst, tmp_path, [{"id": "m1", "role": "user", "content": "Tag is BlueOrchidVault"}, {"id": "m2", "role": "user", "content": ("x" * 65540) + " BlueOrchidVaultArchive"}, {"id": "m3", "role": "user", "content": "Keep calm note"}], session_id="a")
     ledger.remember(inst, key="proj.name", value="BlueOrchidVault", space="personal", confirmed=True, source_location="import:a")
@@ -912,7 +913,7 @@ def test_p0_5_p0_6_p0_7_long_msg_long_canary_and_batch_whole_session_links(tmp_p
 
 
 def test_p0_8_p0_9_p1_1_p1_2_p1_3_echo_retry_identical_nontrivial_future_turns_contextual_slot_and_direct_matching(tmp_path: Path):
-    """v1 Pass 7 P0-8/9, P1-1..3: Echo guard on retry, identical nontrivial sibling, future turns allowed, contextual slot, 1-step matching."""
+    """v1 Pass 7 P0-8, P0-9, P1-1, P1-2, P1-3: Echo guard on retry, identical nontrivial sibling, future turns allowed, contextual slot, 1-step matching."""
     inst1 = make_vault(tmp_path, "echo_r")
     claude_root = tmp_path / "cl1" / "claude"
     cf = claude_root / "-tmp-p" / "live-1.jsonl"
@@ -1027,7 +1028,7 @@ def test_p0_4_and_p0_5_identical_siblings_survive_locked_import_and_replaced_id(
 
 
 def test_p0_6_and_p0_7_and_p0_8_per_source_whole_links_and_per_session_digit_guards(tmp_path: Path):
-    """v1 Pass 8 P0-6..8: Per-source provenance isolates updated multi-session facts, trivial whole-links, and per-session digit guards."""
+    """v1 Pass 8 P0-6, P0-7, P0-8: Per-source provenance isolates updated multi-session facts, trivial whole-links, and per-session digit guards."""
     inst = make_vault(tmp_path, "hist_prov")
     j = write_jsonl(
         tmp_path / "hp.jsonl",
@@ -1109,7 +1110,7 @@ def test_p0_9_long_phrase_tombstone_never_splits_into_12_word_prefix(tmp_path: P
     ledger.remember(inst, key="note.long", value=val17, space="personal", confirmed=True)
     ledger.forget(inst, "note.long", space="personal", purge_sessions="linked")
     ledger.forget(inst, "note.long", space="personal", purge_sessions="matching")
-    _import_other(inst, tmp_path, sid="s3", content="Unrelated ping", msg_id="m3")
+    _import_other(inst, tmp_path, sid="s3", content="Unrelated ping", msg_id="m3", started_at="2026-09-03T10:00:00Z")
     assert search_sessions(inst, "seventeen") == [] and len(search_sessions(inst, "quarterly budget summary")) == 1
 
 
@@ -1247,7 +1248,7 @@ def test_p0_9_and_p1_2_trivial_whole_link_locked_retry_reports_not_checked_and_d
 
 
 def test_p1_3_p1_4_p1_5_merged_topic_hints_cross_session_echo_and_six_token_note_slot(tmp_path: Path):
-    """v1 Pass 9 P1-3..5: Repeated topic hints merge; cross-session echo guard stays active; 6-token note slot blocked."""
+    """v1 Pass 9 P1-3, P1-4, P1-5: Repeated topic hints merge; cross-session echo guard stays active; 6-token note slot blocked."""
     inst = make_vault(tmp_path, "merge_hint")
     j = write_jsonl(tmp_path / "mh.jsonl", [{"session_id": "s1", "started_at": "2026-09-01T10:00:00Z", "messages": [{"id": "m1", "role": "user", "content": "Unlinked FirstPetal11"}]}, {"session_id": "s2", "started_at": "2026-09-02T10:00:00Z", "messages": [{"id": "m2", "role": "user", "content": "Unlinked SecondFern22"}]}])
     import_sessions_jsonl(inst, j)
@@ -1282,7 +1283,7 @@ def test_p1_3_p1_4_p1_5_merged_topic_hints_cross_session_echo_and_six_token_note
 
 
 def test_p0_2_to_p0_5_unified_sibling_reconciliation_across_all_paths(tmp_path: Path):
-    """v1 Pass 10 P0-2..5: Sibling reconciliation across removal, edit, dual-promo (direct & Markdown), restore, and ledger-only backup."""
+    """v1 Pass 10 P0-2, P0-3, P0-4, P0-5: Sibling reconciliation across removal, edit, dual-promo (direct & Markdown), restore, and ledger-only backup."""
     inst = make_vault(tmp_path, "sib_rem")
     import_session(inst, tmp_path, [{"id": "a", "role": "user", "content": "Please continue"}, {"id": "b", "role": "user", "content": "Please continue"}])
     ledger.remember(inst, key="cue.a", value="Continue cue", space="personal", confirmed=True, source_location="import:s1#1")
@@ -1343,7 +1344,7 @@ def test_p0_2_to_p0_5_unified_sibling_reconciliation_across_all_paths(tmp_path: 
 
 
 def test_p0_8_p0_9_and_p1_1_trivial_batch_explicit_and_matching_retries(tmp_path: Path):
-    """v1 Pass 10 P0-8/9, P1-1: Trivial whole-link + explicit turn deletes explicit turn on retry; matching trivial drains cleanly."""
+    """v1 Pass 10 P0-8, P0-9, P1-1: Trivial whole-link + explicit turn deletes explicit turn on retry; matching trivial drains cleanly."""
     inst = make_vault(tmp_path, "triv_exp")
     j = write_jsonl(tmp_path / "te.jsonl", [{"session_id": "A", "started_at": "2026-09-01T10:00:00Z", "messages": [{"id": "a1", "role": "user", "content": "true"}]}, {"session_id": "B", "started_at": "2026-09-02T10:00:00Z", "messages": [{"id": "b1", "role": "user", "content": "Explicit turn SecretEmerald"}]}])
     import_sessions_jsonl(inst, j)
@@ -1388,7 +1389,7 @@ def test_p0_1_edited_turn_does_not_resurrect_after_ledger_only_restore(tmp_path:
 
 
 def test_p0_2_to_p0_5_unified_sibling_import_normalization_separate_forgets_and_renamed_restore(tmp_path: Path):
-    """v1 Pass 11 P0-2..5: Protected siblings survive same-session import, case/whitespace diffs, separate forgets, renamed restore."""
+    """v1 Pass 11 P0-2, P0-3, P0-4, P0-5: Protected siblings survive same-session import, case/whitespace diffs, separate forgets, renamed restore."""
     inst = make_vault(tmp_path, "sib_same")
     import_session(inst, tmp_path, [{"id": "a", "role": "user", "content": "Please continue"}, {"id": "b", "role": "user", "content": "Please continue"}])
     ledger.remember(inst, key="cue.a", value="Cue", space="personal", confirmed=True, source_location="import:s1#1")

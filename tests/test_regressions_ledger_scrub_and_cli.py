@@ -156,7 +156,7 @@ def test_pass2_mediums_preview_provenance_custom_title_historical_and_wheel_allo
 
 
 def test_pass3_b1_locked_archive_blocks_sessions_query_and_records_warning_in_receipt(tmp_path: Path):
-    """Pass 3 B1: locked archive during forget blocks sessions_query, records archive_purged=false, recovers on sync."""
+    """Pass 3 B1, H3: locked archive during forget blocks sessions_query (even after unlock), records archive_purged=false, recovers on sync."""
     inst = _shared_vault(tmp_path, "b1-lock")
     claude_root = tmp_path / "claude"
     for sid, msg in (("s-keep", "KeepMeChatToken"), ("s-drop", "SecretDropPhrase999")):
@@ -178,6 +178,7 @@ def test_pass3_b1_locked_archive_blocks_sessions_query_and_records_warning_in_re
             text, is_err = mcp_server.run_tool(inst, "sessions_query", {"sql": sql})
             assert is_err is True and "SecretDropPhrase999" not in text
 
+    # H3: post-unlock queries stay blocked until sync completes the deferred purge
     with pytest.raises(RuntimeError, match="blocked while forgotten session purge is pending"):
         sessions_query(inst, "SELECT content FROM messages")
 
