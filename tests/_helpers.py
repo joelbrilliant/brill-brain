@@ -30,8 +30,14 @@ _WORKER_CODE = r"""
 import contextlib
 import io
 import json
+import os
 import sys
 import traceback
+
+_BASE_ENV = dict(os.environ)
+_BASE_CWD = os.getcwd()
+_BASE_SYS_PATH = list(sys.path)
+_BASE_MODULES = set(sys.modules.keys())
 
 for raw in sys.stdin:
     line = raw.strip()
@@ -43,13 +49,6 @@ for raw in sys.stdin:
     err_buf = io.StringIO()
     ok = True
     try:
-        # Clear process-level IDF caches between invocations for complete isolation.
-        for mod_name in ("brill_brain.gate", "brill_brain.search"):
-            mod = sys.modules.get(mod_name)
-            if mod is not None:
-                cache = getattr(mod, "_IDF_CACHE", None)
-                if isinstance(cache, dict):
-                    cache.clear()
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             exec(compile(script, "<legacy-rev>", "exec"), {"__name__": "__main__"})
     except BaseException as exc:
@@ -58,6 +57,19 @@ for raw in sys.stdin:
         else:
             ok = False
             traceback.print_exc(file=err_buf)
+    finally:
+        # Restore environment, cwd, sys.path, and drop any newly imported or brill_brain modules
+        # so mutations in one legacy snippet never leak into a later call.
+        os.environ.clear()
+        os.environ.update(_BASE_ENV)
+        try:
+            os.chdir(_BASE_CWD)
+        except OSError:
+            pass
+        sys.path[:] = _BASE_SYS_PATH
+        for mod_name in list(sys.modules.keys()):
+            if mod_name not in _BASE_MODULES or mod_name == "brill_brain" or mod_name.startswith("brill_brain."):
+                sys.modules.pop(mod_name, None)
     sys.stdout.write(
         json.dumps({"ok": ok, "stdout": out_buf.getvalue(), "stderr": err_buf.getvalue()}) + "\n"
     )
@@ -65,23 +77,28 @@ for raw in sys.stdin:
 """
 
 
+def _close_worker_proc(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=3.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
 def cleanup_session_resources() -> None:
     """Terminate cached revision worker subprocesses and remove session temp caches."""
     global _ROOT_BUNDLE_CACHE
     for proc in list(_REV_WORKERS.values()):
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=3.0)
-        except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
+        _close_worker_proc(proc)
     _REV_WORKERS.clear()
     _REV_EXPORT_CACHE.clear()
     _ROOT_BUNDLE_CACHE = None
@@ -169,9 +186,18 @@ def run_in_rev(rev_src: Path, script: str, env_extra: dict[str, str] | None = No
         resp_line = ""
 
     if not resp_line:
-        # Worker exited unexpectedly; drop stale handle and run one-shot for exact diagnostics.
+        # Never silently re-run on unexpected EOF: collect stderr/returncode and fail hard.
         _REV_WORKERS.pop(str(rev_src.resolve()), None)
-        return run_in_rev(rev_src, script, env_extra={"PYTHONDONTWRITEBYTECODE": "1"})
+        stderr_tail = ""
+        if proc.stderr is not None:
+            try:
+                stderr_tail = proc.stderr.read()
+            except OSError:
+                stderr_tail = ""
+        _close_worker_proc(proc)
+        raise AssertionError(
+            f"legacy worker exited unexpectedly (returncode={proc.returncode}):\nSTDERR:\n{stderr_tail}"
+        )
 
     resp = json.loads(resp_line)
     assert resp["ok"], f"legacy script failed:\nSTDOUT:\n{resp['stdout']}\nSTDERR:\n{resp['stderr']}"

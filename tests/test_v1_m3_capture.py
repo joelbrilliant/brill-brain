@@ -198,6 +198,7 @@ def test_capture_cli_end_to_end_and_stdin_hook_mode(tmp_path: Path) -> None:
     assert "brill-brain forget " in p_on.stdout
 
 
+@pytest.mark.real_lock_timeout
 def test_capture_hardening_all_m3_review_findings(tmp_path: Path) -> None:
     """Covers Chad's M3 review findings: stale source_location, erased quote re-entry, cross-session dedupe,
     post-forget idempotent retry, fact change_id reuse, trailing recalled echo, source_location secret,
