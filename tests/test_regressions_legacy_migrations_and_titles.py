@@ -317,7 +317,7 @@ def test_p0_1_forgotten_title_never_leaks_when_short_survivor_is_substring(tmp_p
 
 
 def test_p0_2_to_p0_5_legacy_sibling_legacy_alias_immediate_ledger_mirror_and_edited_import_hash(tmp_path: Path):
-    """v1 Pass 13 P0-2..5: Legacy sibling hash recovery, legacy alias fold, immediate ledger durability, edited-turn hash capture."""
+    """v1 Pass 13 P0-2, P0-3, P0-4, P0-5: Legacy sibling hash recovery, legacy alias fold, immediate ledger durability, edited-turn hash capture."""
     for legacy_kind in ("115e9d2", "c728d56"):
         inst2 = make_vault(tmp_path, f"p13_leg_sib_{legacy_kind}")
         import_session(inst2, tmp_path, [{"id": "a", "role": "user", "content": "Phrase ObsidianBay22"}, {"id": "b", "role": "user", "content": "Phrase ObsidianBay22"}])
@@ -704,7 +704,7 @@ def test_p1_2_upgrade_a4a99ba_title_only_tombstone_preserves_literal_scrubbed_ti
     try:
         lcon.execute(
             "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at) "
-            "VALUES ('personal', 'session', 'import:s1#key:__scrubbed_title__|th:0123456789abcdef01234567', '', NULL, 'user_forget', 'joel', '2026-09-02T00:00:00Z')"
+            "VALUES ('personal', 'session', 'import:s1#key:__scrubbed_title__|th:0123456789abcdef01234567', '', NULL, 'user_forget', 'alex', '2026-09-02T00:00:00Z')"
         )
         lcon.commit()
     finally:
@@ -865,7 +865,7 @@ def test_p1_1_interrupted_a4a99ba_title_migration_clean_in_single_sync(tmp_path:
     try:
         lcon.execute(
             "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at) "
-            "VALUES ('personal', 'session', 'import:s1#key:__scrubbed_title__|th:fedcba9876543210fedcba98', '', NULL, 'user_forget', 'joel', '2026-09-02T00:00:00Z')"
+            "VALUES ('personal', 'session', 'import:s1#key:__scrubbed_title__|th:fedcba9876543210fedcba98', '', NULL, 'user_forget', 'alex', '2026-09-02T00:00:00Z')"
         )
         lcon.commit()
     finally:
@@ -935,7 +935,7 @@ def test_p0_2_legacy_edited_promoted_sibling_preserves_new_sibling_c(tmp_path: P
 
 
 def test_p0_3_and_p0_4_keyless_setup_rerun_and_key_mismatch_fail_closed(tmp_path: Path):
-    """v1 Pass 19 P0-3/4: Keyless archive+ledger fails closed on setup rerun; pre-key ledger adopts archive key; mismatch fails closed."""
+    """v1 Pass 19 P0-3, P0-4: Keyless archive+ledger fails closed on setup rerun; pre-key ledger adopts archive key; mismatch fails closed."""
     inst3 = make_vault(tmp_path, "p19_legacy_keyless")
     import_session(inst3, tmp_path, [{"id": "b", "role": "user", "content": "Weekly checklist"}], title="Project QuartzKeyless39")
     ledger.remember(inst3, key="proj.k", value="QuartzKeyless39", space="personal", confirmed=True)

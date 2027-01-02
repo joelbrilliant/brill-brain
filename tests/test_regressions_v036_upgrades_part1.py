@@ -74,6 +74,16 @@ def _rem_sess(key: str, value: str, loc: str) -> dict:
     return {"key": key, "value": value, "space": "personal", "confirmed": True, "source_kind": "session", "source_location": loc}
 
 
+def _found_session(inst: Path, sid: str) -> dict:
+    gs = get_session(inst, sid)
+    assert gs["found"] is True, f"expected session {sid} to be found"
+    return gs["item"]
+
+
+def _found_msgs(inst: Path, sid: str) -> list[dict]:
+    return _found_session(inst, sid)["messages"]
+
+
 def test_p0_1_numeric_session_id_zero_blocks_replay_across_renamed_file(tmp_path: Path):
     """v1 Pass 20 P0-1: Numeric session_id 0 (flat & session-per-line) preserves '0' and stays blocked after rename."""
     inst = make_vault(tmp_path, "p20_sid0")
@@ -126,8 +136,8 @@ def test_p0_2_unbacked_custom_titles_rebuilt_for_modal_collision_and_cjk(tmp_pat
         assert forbidden not in json.dumps(search.recall(inst, f"What did we say about {probe}?", mode="explicit_recall", scope="personal"), ensure_ascii=False)
 
         shutil.copy2(snap, inst / "sessions.sqlite3")
-        assert forbidden not in get_session(inst, "import:s1")["item"]["title"]
-        import_session(inst, tmp_path, [{"role": "user", "content": "Unrelated grocery reminder"}], session_id="s2")
+        assert forbidden not in _found_session(inst, "import:s1")["title"]
+        import_sessions_jsonl(inst, write_jsonl(tmp_path / f"{slug}_other.jsonl", [{"session_id": "s2", "role": "user", "content": "Unrelated grocery reminder"}]))
         raw_after = (inst / "sessions.sqlite3").read_bytes()
         assert custom_title.encode("utf-8") not in raw_after and forbidden.encode("utf-8") not in raw_after
 
@@ -172,7 +182,7 @@ def test_p1_1_second_forget_after_v036_ledger_restore_adopts_archive_key(tmp_pat
     gs = get_session(inst, "import:s1")
     assert gs["found"] is True and len(gs["item"]["messages"]) == 1 and "Melbourne" in gs["item"]["messages"][0]["content"]
     assert len(sessions_query(inst, "SELECT content FROM messages")["rows"]) == 1
-    assert import_session(inst, tmp_path, [{"role": "user", "content": "Buy coffee beans tomorrow"}], session_id="s2")["sessions_imported"] == 1
+    assert import_sessions_jsonl(inst, write_jsonl(tmp_path / "p20_rf_other.jsonl", [{"session_id": "s2", "role": "user", "content": "Buy coffee beans tomorrow"}]))["sessions_imported"] == 1
     assert sync_sessions(inst, roots=harness_roots(tmp_path))["ledger_sync_complete"] is True
 
 
@@ -223,7 +233,7 @@ def test_p0_2_case_folding_never_preserves_deleted_name_in_custom_title(tmp_path
 
     raw = (inst / "sessions.sqlite3").read_bytes()
     assert b"Emergency contact: Will" not in raw and b"Will" not in raw
-    assert get_session(inst, "import:s1")["item"]["title"] == "Emergency contact: will be confirmed tomorrow."
+    assert _found_session(inst, "import:s1")["title"] == "Emergency contact: will be confirmed tomorrow."
     assert "Will" not in json.dumps(sessions_query(inst, "SELECT title FROM sessions"))
     hits = search_sessions(inst, "confirmed tomorrow")
     assert hits and hits[0]["title"] == "Emergency contact: will be confirmed tomorrow."
@@ -240,13 +250,13 @@ def test_p0_3_removed_linked_turn_still_rebuilds_custom_title_on_forget(tmp_path
 
     assert ledger.forget(inst, "emergency.contact", space="personal")["erasure_proof"]["verified_zero_bytes"] is True
     assert_erased_bytes(inst, "Juniper8833", files=("sessions.sqlite3",))
-    assert get_session(inst, "import:s1")["item"]["title"] == "Pick up dry cleaning on Thursday"
+    assert _found_session(inst, "import:s1")["title"] == "Pick up dry cleaning on Thursday"
     assert search_sessions(inst, "Juniper8833") == [] and "Juniper8833" not in json.dumps(sessions_query(inst, "SELECT title FROM sessions"))
     assert "Juniper8833" not in json.dumps(search.recall(inst, "What did we say about dry cleaning Thursday?", mode="explicit_recall", scope="personal"))
 
     import_sessions_jsonl(inst, j2)
     assert_erased_bytes(inst, "Juniper8833", files=("sessions.sqlite3",))
-    assert get_session(inst, "import:s1")["item"]["title"] == "Pick up dry cleaning on Thursday"
+    assert _found_session(inst, "import:s1")["title"] == "Pick up dry cleaning on Thursday"
 
 
 def test_p0_4_upgrade_sync_preserves_seq_so_later_promoted_turn_deletes_right_message(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -262,18 +272,18 @@ def test_p0_4_upgrade_sync_preserves_seq_so_later_promoted_turn_deletes_right_me
 
         assert ledger.forget(inst, "wifi.pass", space="personal")["erasure_proof"]["verified_zero_bytes"] is True
         sync_sessions(inst, roots=roots)
-        assert [(m["seq"], m["content"]) for m in get_session(inst, sid)["item"]["messages"]] == [(2, turns[1][1]), (3, turns[2][1])]
+        assert [(m["seq"], m["content"]) for m in _found_msgs(inst, sid)] == [(2, turns[1][1]), (3, turns[2][1])]
 
         fg2 = ledger.forget(inst, "emergency.contact", space="personal")
         assert fg2["erasure_proof"]["turns_scrubbed"] == 1 and fg2["erasure_proof"]["scrubbed_turn_ids"] == [f"{sid}#2"]
         assert f"{sid}#3" in fg2["erasure_proof"]["unlinked_session_matches"]
-        assert [m["content"] for m in get_session(inst, sid)["item"]["messages"]] == [turns[2][1]]
+        assert [m["content"] for m in _found_msgs(inst, sid)] == [turns[2][1]]
         assert_erased_bytes(inst, "My emergency contact is Gwendoline", files=("sessions.sqlite3",))
         assert len(search_sessions(inst, "Gwendoline Manor")) == 1
 
 
 def test_p0_1_2_3_5_v036_numeric_zero_adapter_stability_across_backup_restore_and_forgets(tmp_path: Path, rev_50e7ef3_src: Path):
-    """v1 Pass 24 P0-1/2/3 & P1-5: Stable v0.3.6 numeric-0 IDs across backup restore cascade, intervening claude:0 import, and archive restore."""
+    """v1 Pass 24 P0-1, P0-2, P0-3, P1-5: Stable v0.3.6 numeric-0 IDs across backup restore cascade, intervening claude:0 import, and archive restore."""
     inst_b, croot_b, bk_dir = tmp_path / "p24_backup", tmp_path / "c_backup", tmp_path / "v036_backups"
     write_claude_turns(croot_b / "-tmp-c0" / "meeting.jsonl", 0, [("u1", "Secret vendor pin Osprey4410")])
     roots_b = harness_roots(tmp_path, claude=croot_b)
@@ -326,12 +336,12 @@ def test_p0_1_v036_codex_line_number_key_collision_on_jsonl_import_keeps_forgott
     search_sessions(inst, "cabin address", semantic_hook=dense)
     assert all("JuniperCottage" not in d for _, d in dense.seen_docs)
     assert "JuniperCottage" not in json.dumps(search.recall(inst, "What is our cabin address?", mode="explicit_recall", scope="personal"))
-    assert [m["content"] for m in get_session(inst, f"codex:{sid_uuid}")["item"]["messages"]] == ["Pick up fresh rosemary at the market"] and len(search_sessions(inst, "rosemary")) == 1
+    assert [m["content"] for m in _found_msgs(inst, f"codex:{sid_uuid}")] == ["Pick up fresh rosemary at the market"] and len(search_sessions(inst, "rosemary")) == 1
 
     import_session(inst, tmp_path, [{"id": "1", "role": "user", "content": "Our cabin address is JuniperCottage"}, {"id": "2", "role": "user", "content": "Pick up fresh rosemary at the market"}, {"id": "3", "role": "user", "content": "Bake focaccia on Sunday"}], session_id=sid_uuid, harness="codex")
     assert search_sessions(inst, "JuniperCottage") == []
     assert_erased_bytes(inst, "JuniperCottage", files=("sessions.sqlite3",))
-    assert [m["content"] for m in get_session(inst, f"codex:{sid_uuid}")["item"]["messages"]] == ["Pick up fresh rosemary at the market", "Bake focaccia on Sunday"]
+    assert [m["content"] for m in _found_msgs(inst, f"codex:{sid_uuid}")] == ["Pick up fresh rosemary at the market", "Bake focaccia on Sunday"]
 
 
 def test_p0_2_backup_restore_preserves_stable_seqs_after_removed_turn_across_claude_codex_and_jsonl(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -357,16 +367,16 @@ def test_p0_2_backup_restore_preserves_stable_seqs_after_removed_turn_across_cla
 
         j_trim = write_jsonl(tmp_path / f"trim_{mode}.jsonl", [{"harness": "claude", "session_id": "sess-gwen", "started_at": "2026-09-01T10:00:00Z", "messages": [{"id": u, "role": "user", "content": t} for u, t in turns_trim]}])
         import_sessions_jsonl(restored, j_trim) if mode == "jsonl" else sync_sessions(restored, roots=roots)
-        assert [(m["seq"], m["content"]) for m in get_session(restored, sid)["item"]["messages"]] == [(2, turns_full[1][1]), (3, turns_full[2][1])]
+        assert [(m["seq"], m["content"]) for m in _found_msgs(restored, sid)] == [(2, turns_full[1][1]), (3, turns_full[2][1])]
 
         fg2 = ledger.forget(restored, "emergency.contact", space="personal")
         assert fg2["erasure_proof"]["turns_scrubbed"] == 1 and fg2["erasure_proof"]["scrubbed_turn_ids"] == [f"{sid}#2"]
-        assert [m["content"] for m in get_session(restored, sid)["item"]["messages"]] == [turns_full[2][1]]
+        assert [m["content"] for m in _found_msgs(restored, sid)] == [turns_full[2][1]]
         assert_erased_bytes(restored, "My emergency contact is Gwendoline", files=("sessions.sqlite3",))
         assert len(search_sessions(restored, "Gwendoline Manor")) == 1
 
         import_sessions_jsonl(restored, j_trim) if mode == "jsonl" else sync_sessions(restored, roots=roots)
-        assert [m["content"] for m in get_session(restored, sid)["item"]["messages"]] == [turns_full[2][1]]
+        assert [m["content"] for m in _found_msgs(restored, sid)] == [turns_full[2][1]]
 
 
 def test_p0_1_v036_codex_partial_jsonl_import_then_full_import_keeps_erased_turn_gone_and_survivor_intact(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -378,7 +388,7 @@ def test_p0_1_v036_codex_partial_jsonl_import_then_full_import_keeps_erased_turn
     assert ledger.forget(inst, "cabin.address", space="personal")["erasure_proof"]["verified_zero_bytes"] is True
 
     import_session(inst, tmp_path, [{"id": "2", "role": "user", "content": "Pick up fresh rosemary at the market"}], session_id=sid_uuid, harness="codex")
-    assert [m["content"] for m in get_session(inst, f"codex:{sid_uuid}")["item"]["messages"]] == ["Pick up fresh rosemary at the market"] and len(search_sessions(inst, "rosemary")) == 1
+    assert [m["content"] for m in _found_msgs(inst, f"codex:{sid_uuid}")] == ["Pick up fresh rosemary at the market"] and len(search_sessions(inst, "rosemary")) == 1
 
     import_session(inst, tmp_path, [{"id": "1", "role": "user", "content": "Our cabin address is JuniperCottage"}, {"id": "2", "role": "user", "content": "Pick up fresh rosemary at the market"}], session_id=sid_uuid, harness="codex")
     assert search_sessions(inst, "JuniperCottage") == []
@@ -387,12 +397,12 @@ def test_p0_1_v036_codex_partial_jsonl_import_then_full_import_keeps_erased_turn
     search_sessions(inst, "cabin address", semantic_hook=dense)
     assert all("JuniperCottage" not in d for _, d in dense.seen_docs)
     assert "JuniperCottage" not in json.dumps(search.recall(inst, "What is our cabin address?", mode="explicit_recall", scope="personal"))
-    assert [m["content"] for m in get_session(inst, f"codex:{sid_uuid}")["item"]["messages"]] == ["Pick up fresh rosemary at the market"] and len(search_sessions(inst, "rosemary")) == 1
+    assert [m["content"] for m in _found_msgs(inst, f"codex:{sid_uuid}")] == ["Pick up fresh rosemary at the market"] and len(search_sessions(inst, "rosemary")) == 1
 
     import_session(inst, tmp_path, [{"id": "1", "role": "user", "content": "Our cabin address is JuniperCottage."}, {"id": "2", "role": "user", "content": "Pick up fresh rosemary at the market"}], session_id=sid_uuid, harness="codex")
     assert search_sessions(inst, "JuniperCottage") == []
     assert_erased_bytes(inst, "JuniperCottage", files=("sessions.sqlite3",))
-    assert [m["content"] for m in get_session(inst, f"codex:{sid_uuid}")["item"]["messages"]] == ["Pick up fresh rosemary at the market"]
+    assert [m["content"] for m in _found_msgs(inst, f"codex:{sid_uuid}")] == ["Pick up fresh rosemary at the market"]
 
 
 def test_p0_2_mixed_erased_turns_preserve_surviving_seqs_after_backup_restore_across_claude_codex_and_jsonl(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -424,11 +434,11 @@ def test_p0_2_mixed_erased_turns_preserve_surviving_seqs_after_backup_restore_ac
                 import_session(restored, tmp_path, [{"id": u, "role": "user", "content": t} for u, t in turns_part], session_id="sess-gwen4", harness="claude")
             else:
                 sync_sessions(restored, roots=roots)
-            assert [(m["seq"], m["content"]) for m in get_session(restored, sid)["item"]["messages"]] == [(3, turns_full[2][1]), (4, turns_full[3][1])]
+            assert [(m["seq"], m["content"]) for m in _found_msgs(restored, sid)] == [(3, turns_full[2][1]), (4, turns_full[3][1])]
 
             fg3 = ledger.forget(restored, "emergency.contact", space="personal")
             assert fg3["erasure_proof"]["turns_scrubbed"] == 1 and fg3["erasure_proof"]["scrubbed_turn_ids"] == [f"{sid}#3"]
-            assert [m["content"] for m in get_session(restored, sid)["item"]["messages"]] == [turns_full[3][1]]
+            assert [m["content"] for m in _found_msgs(restored, sid)] == [turns_full[3][1]]
             assert_erased_bytes(restored, "My emergency contact is Gwendoline", files=("sessions.sqlite3",))
             assert len(search_sessions(restored, "Gwendoline Manor")) == 1
 
@@ -451,7 +461,7 @@ def test_p0_3_fresh_v1_learning_alias_preserves_original_key_edit_protection(tmp
     dense = StubDenseHook(record_docs=True)
     search_sessions(inst, "cabin address", semantic_hook=dense)
     assert all("JuniperCottage" not in d for _, d in dense.seen_docs)
-    assert [m["content"] for m in get_session(inst, "import:cabin")["item"]["messages"]] == [keep["content"]]
+    assert [m["content"] for m in _found_msgs(inst, "import:cabin")] == [keep["content"]]
 
 
 def test_p0_1_v036_explicit_numeric_ids_preserve_edit_protection_on_upgrade_hermes_claude_and_codex(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -478,7 +488,7 @@ def test_p0_1_v036_explicit_numeric_ids_preserve_edit_protection_on_upgrade_herm
         sync_sessions(inst, roots=roots)
         assert search_sessions(inst, "Birchwood401") == []
         assert_erased_bytes(inst, "Birchwood401", files=("sessions.sqlite3",))
-        assert [m["content"] for m in get_session(inst, sid)["item"]["messages"]] == ["Pick up fresh basil on the way home"]
+        assert [m["content"] for m in _found_msgs(inst, sid)] == ["Pick up fresh basil on the way home"]
 
 
 def test_p0_2_v036_idless_codex_then_jsonl_forgetting_turn1_and_turn2_never_merges_tombstones(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -551,7 +561,8 @@ def test_p0_3_edited_original_and_known_alias_together_are_both_physically_suppr
             dense = StubDenseHook(record_docs=True)
             search_sessions(inst, "cabin address", semantic_hook=dense)
             assert all("JuniperCottage" not in d for _, d in dense.seen_docs)
-            assert [m["content"] for m in get_session(inst, sid)["item"]["messages"]] == [k_txt]
+            assert [m["content"] for m in _found_msgs(inst, sid)] == [k_txt]
+            assert len(search_sessions(inst, "blankets")) == 1
             assert len(sessions_query(inst, "SELECT content FROM messages ORDER BY seq")["rows"]) == 1
 
     inst_u = make_vault(tmp_path, "p27_unlearned_copy_and_edit")
@@ -577,13 +588,13 @@ def test_p0_1_v036_numeric_zero_message_id_upgrade_suppresses_first_and_keeps_se
         sync_sessions(inst, roots=roots)
         assert search_sessions(inst, "CedarZero99") == []
         assert_erased_bytes(inst, "CedarZero99", files=("sessions.sqlite3",))
-        assert [m["content"] for m in get_session(inst, sid)["item"]["messages"]] == ["Buy roasted almonds from the deli"]
+        assert [m["content"] for m in _found_msgs(inst, sid)] == ["Buy roasted almonds from the deli"]
 
         p.write_text(p.read_text(encoding="utf-8").replace("CedarZero99", "CedarZero99."), encoding="utf-8")
         sync_sessions(inst, roots=roots)
         assert search_sessions(inst, "CedarZero99") == []
         assert_erased_bytes(inst, "CedarZero99", files=("sessions.sqlite3",))
-        assert [m["content"] for m in get_session(inst, sid)["item"]["messages"]] == ["Buy roasted almonds from the deli"]
+        assert [m["content"] for m in _found_msgs(inst, sid)] == ["Buy roasted almonds from the deli"]
 
 
 def test_p0_2_v036_renamed_transcript_before_forget_keeps_explicit_numeric_id_edit_protection(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -604,7 +615,7 @@ def test_p0_2_v036_renamed_transcript_before_forget_keeps_explicit_numeric_id_ed
         sync_sessions(inst, roots=roots)
         assert search_sessions(inst, "MaplePin12") == []
         assert_erased_bytes(inst, "MaplePin12", files=("sessions.sqlite3",))
-        assert [m["content"] for m in get_session(inst, sid)["item"]["messages"]] == ["Bring lemon tart for dessert"]
+        assert [m["content"] for m in _found_msgs(inst, sid)] == ["Bring lemon tart for dessert"]
 
 
 def test_p0_3_restored_v036_archive_with_jsonl_alias_never_deletes_unrelated_turn_1(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -628,7 +639,7 @@ def test_p0_3_restored_v036_archive_with_jsonl_alias_never_deletes_unrelated_tur
     import_session(restored, tmp_path, [{"id": "1", "role": "user", "content": "Water the citrus trees on Sunday"}], session_id=sid_uuid, harness="codex")
     assert search_sessions(restored, "Obsidian77") == []
     assert_erased_bytes(restored, "Obsidian77", files=("sessions.sqlite3",))
-    assert [m["content"] for m in get_session(restored, sid)["item"]["messages"]] == ["Water the citrus trees on Sunday"]
+    assert [m["content"] for m in _found_msgs(restored, sid)] == ["Water the citrus trees on Sunday"]
     assert len(search_sessions(restored, "citrus trees")) == 1
 
 

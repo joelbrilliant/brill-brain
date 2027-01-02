@@ -230,10 +230,10 @@ def test_p1_importer_secrets_flat_id_blocks_bom_idless_and_per_turn_as_of(tmp_pa
         not search.preview(router, "What is the future rocket launch pad?", scope="personal", mode="explicit_recall")["would_load"]
     )
 
-    import_session(inst, tmp_path, [{"role": "user", "content": "Secret pin Sapphire99"}, {"role": "user", "content": "Keep my tomato sauce recipe"}], session_id="idl")
+    import_session(inst, tmp_path, [{"role": "user", "content": "Secret pin Sapphire99"}, {"role": "user", "content": "Keep my tomato sauce recipe"}], session_id="idl", started_at=None)
     ledger.remember(inst, key="idl.pin", value="Sapphire99", space="personal", confirmed=True, source_kind="session", source_location="import:idl#1")
     ledger.forget(inst, "idl.pin", space="personal")
-    import_session(inst, tmp_path, [{"role": "user", "content": "Keep my tomato sauce recipe"}], session_id="idl")
+    import_session(inst, tmp_path, [{"role": "user", "content": "Keep my tomato sauce recipe"}], session_id="idl", started_at=None)
     assert len(search_sessions(inst, "tomato sauce recipe")) == 1
 
 
@@ -772,7 +772,7 @@ def test_p1_cross_entity_markdown_double_corrected_title_and_mixed_plural_4word_
 
 
 def test_p1_reordered_4word_slot_as_of_title_leak_and_followup_matching(tmp_path: Path):
-    """v1 Pass 5 P1: Reordered 4-word slot, 2024 as_of title scrub, follow-up matching across ledger and VaultRouter."""
+    """v1 Pass 5 P1-1, P1-2, P1-3: Reordered 4-word slot, 2024 as_of title scrub, follow-up matching across ledger and VaultRouter."""
     inst1 = make_vault(tmp_path, "p1_1")
     import_session(inst1, tmp_path, [{"role": "user", "content": "Dana is the account manager for sales sponsorship."}])
     ledger.remember(inst1, key="sales.sponsorship.account_manager", value="Dana", space="personal", confirmed=True)
@@ -821,7 +821,7 @@ def test_p1_reordered_4word_slot_as_of_title_leak_and_followup_matching(tmp_path
 
 
 def test_p1_9_p1_10_p2_11_reordered_note_dense_max_msg_ts_and_sibling_session_fallback(tmp_path: Path):
-    """v1 Pass 6 P1-9/10, P2-11: Reordered forgotten note slot, dense max_msg_ts cap, sibling session fallback."""
+    """v1 Pass 6 P1-9, P1-10, P2-11: Reordered forgotten note slot, dense max_msg_ts cap, sibling session fallback."""
     inst1 = make_vault(tmp_path, "note_reord")
     import_session(inst1, tmp_path, [{"role": "user", "content": "Dana is the manager of the sales sponsorship account."}])
     rn = ledger.remember(inst1, "Dana manages sales sponsorship accounts.", kind="note", subject="sales.sponsorship.account_manager", space="personal", confirmed=True)
@@ -890,7 +890,7 @@ def test_p1_1_forgotten_five_token_slot_and_long_suffix_blocked_in_fallback(tmp_
 
 
 def test_p0_10_p1_2_p1_3_hyphenated_digit_survivor_stopword_slot_and_long_scattered_query(tmp_path: Path):
-    """v1 Pass 10 P0-10, P1-2/3: Hyphenated 0400-123-456 survives linked forget; on_call and 13-token scattered queries abstain."""
+    """v1 Pass 10 P0-10, P1-2, P1-3: Hyphenated 0400-123-456 survives linked forget; on_call and 13-token scattered queries abstain."""
     inst = make_vault(tmp_path, "dig_hyph")
     import_session(inst, tmp_path, [{"id": "m1", "role": "user", "content": "My phone is 0400 123 456"}, {"id": "m2", "role": "user", "content": "Backup contact 0400-123-456"}])
     ledger.remember(inst, key="user.phone", value="0400 123 456", space="personal", confirmed=True, source_location="import:s1#1")
@@ -930,7 +930,7 @@ def test_p1_12_forgotten_note_who_without_leaf_and_legacy_50e7ef3_and_115e9d2_to
 
 
 def test_p1_11_and_p1_12_status_stem_and_non_leading_who_slot_suppression(tmp_path: Path):
-    """v1 Pass 12 P1-11/12: .status leaf stem MAC suppresses 'How is ... going?'; 'Please, who...' suppresses legacy .name tombstones."""
+    """v1 Pass 12 P1-11, P1-12: .status leaf stem MAC suppresses 'How is ... going?'; 'Please, who...' suppresses legacy .name tombstones."""
     inst1 = make_vault(tmp_path, "p11", scope="work")
     import_session(inst1, tmp_path, [{"id": "1", "role": "user", "content": "The Phoenix database migration status is blocked on schema freeze."}])
     rn1 = ledger.remember(inst1, "The Phoenix database migration status is blocked on schema freeze.", kind="note", subject="phoenix.database.migration.status", space="work", confirmed=True)

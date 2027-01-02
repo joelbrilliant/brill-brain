@@ -43,18 +43,20 @@ def _write_agy_transcript(
     *,
     filename: str = "transcript_full.jsonl",
     wrap_user_request: bool = True,
+    include_step_index: bool = True,
     extra_fields: dict | None = None,
 ) -> None:
     logs = brain_root / cid / ".system_generated" / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     rows = []
     for i, txt in enumerate(messages):
-        row = {
-            "step_index": i,
+        row: dict = {
             "type": "USER_INPUT",
             "created_at": f"2026-07-01T10:0{i}:00Z",
             "content": f"<USER_REQUEST>{txt}</USER_REQUEST>" if wrap_user_request else txt,
         }
+        if include_step_index:
+            row["step_index"] = i
         if extra_fields:
             row.update(extra_fields)
         rows.append(row)
@@ -89,6 +91,7 @@ def test_p0_workspace_exclusions_nested_cwd_single_slash_uri_and_missing_summari
             {"role": "user", "content": "work secret payload", "cwd": "/Work/secret"},
         ],
         session_id="sneaky",
+        started_at=None,
         cwd="/tmp/personal",
     )
     assert imp["sessions_imported"] == 0 and imp["skipped_excluded"] == 1
@@ -135,7 +138,7 @@ def test_p0_8_jsonl_import_retroactively_purges_newly_excluded_cwd(tmp_path: Pat
 
 
 def test_p0_10_and_p0_11_antigravity_upgrade_preserves_verified_and_fails_closed_on_mixed_uris(tmp_path: Path):
-    """v1 Pass 8 P0-10/11: Verified v8 archives survive temporary summaries DB absence; mixed string+dict URIs fail closed."""
+    """v1 Pass 8 P0-10, P0-11: Verified v8 archives survive temporary summaries DB absence; mixed string+dict URIs fail closed."""
     inst = make_vault(tmp_path, "agy_guard")
     work_dir, pers_dir = tmp_path / "Work", tmp_path / "Personal"
     work_dir.mkdir()
@@ -163,7 +166,7 @@ def test_p0_10_and_p0_11_antigravity_upgrade_preserves_verified_and_fails_closed
 
 
 def test_p0_1_and_p0_2_antigravity_missing_db_never_reindexes_and_json_object_uri_fails_closed(tmp_path: Path):
-    """v1 Pass 9 P0-1/2: Missing summaries DB never re-reads modified transcript; JSON object workspace_uris fails closed."""
+    """v1 Pass 9 P0-1, P0-2: Missing summaries DB never re-reads modified transcript; JSON object workspace_uris fails closed."""
     inst = make_vault(tmp_path, "agy_p9")
     work_dir, pers_dir = tmp_path / "Work", tmp_path / "Personal"
     work_dir.mkdir()
@@ -213,7 +216,7 @@ def test_p0_1_antigravity_array_rejects_relative_and_stringified_json_uris(tmp_p
 
 
 def test_p0_8_p0_9_and_p1_11_antigravity_malformed_uris_upgrade_purge_and_no_crash(tmp_path: Path):
-    """v1 Pass 11 P0-8/9, P1-11: Malformed URIs fail closed without crashing; cached invalid v7 entries purge offline."""
+    """v1 Pass 11 P0-8, P0-9, P1-11: Malformed URIs fail closed without crashing; cached invalid v7 entries purge offline."""
     inst = make_vault(tmp_path, "agy_p11")
     pers_dir = tmp_path / "Personal"
     pers_dir.mkdir()
@@ -299,7 +302,7 @@ def test_p0_9_cached_pre_v8_antigravity_tilde_uri_purged_offline_while_valid_v6_
     inst = make_vault(tmp_path, "p09_ag")
     ag_root = tmp_path / "ag" / "brain"
     for cid, txt in (("conv-work-v7", "ConfidentialWorkSecret77"), ("conv-pers-v6", "AllowedPersonalNote66")):
-        _write_agy_transcript(ag_root, cid, [txt], wrap_user_request=False)
+        _write_agy_transcript(ag_root, cid, [txt], wrap_user_request=False, include_step_index=False)
 
     sum_db = ag_root.parent / "conversation_summaries.db"
     _write_agy_summaries(sum_db, [("conv-pers-v6", "Personal", [f"file://{pers_dir}"]), ("conv-work-v7", "Work", [f"file://{pers_dir}"])])
@@ -321,7 +324,7 @@ def test_p0_9_cached_pre_v8_antigravity_tilde_uri_purged_offline_while_valid_v6_
 def test_p0_7_p0_8_p0_9_consolidated_workspace_boundaries_and_offline_pre_v8_antigravity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """v1 Pass 13 P0-7/8/9: Relative prefix after chdir, [Work, '/'] & malformed cwds, offline v6/v7 Antigravity."""
+    """v1 Pass 13 P0-7, P0-8, P0-9: Relative prefix after chdir, [Work, '/'] & malformed cwds, offline v6/v7 Antigravity."""
     work_dir, pers_dir = tmp_path / "Work", tmp_path / "Personal"
     work_dir.mkdir()
     pers_dir.mkdir()
@@ -354,7 +357,7 @@ def test_p0_7_p0_8_p0_9_consolidated_workspace_boundaries_and_offline_pre_v8_ant
     assert len(search_sessions(inst8, "CleanWorkOnly83")) == 1
 
     ag_root8 = tmp_path / "ag8" / "brain"
-    _write_agy_transcript(ag_root8, "c_root", ["AgRootMixLeak84"], wrap_user_request=False)
+    _write_agy_transcript(ag_root8, "c_root", ["AgRootMixLeak84"], wrap_user_request=False, include_step_index=False)
     _write_agy_summaries(ag_root8.parent / "conversation_summaries.db", [("c_root", "Mix", [f"file://{work_dir}", "file:///"])])
     sync_sessions(inst8, roots=harness_roots(tmp_path, antigravity=ag_root8), force=True)
     assert search_sessions(inst8, "AgRootMixLeak84") == []
@@ -363,7 +366,7 @@ def test_p0_7_p0_8_p0_9_consolidated_workspace_boundaries_and_offline_pre_v8_ant
     ag_root9 = tmp_path / "ag9" / "brain"
     entries9 = [("c_v6_mix", "LegacyV6MixedWork91"), ("c_v7_foreign", "LegacyV7ForeignWork92"), ("c_v8_ok", "VerifiedV8Personal93")]
     for cid, txt in entries9:
-        _write_agy_transcript(ag_root9, cid, [txt], wrap_user_request=False)
+        _write_agy_transcript(ag_root9, cid, [txt], wrap_user_request=False, include_step_index=False)
     db9 = ag_root9.parent / "conversation_summaries.db"
     _write_agy_summaries(db9, [(cid, "T", [f"file://{pers_dir}"]) for cid, _ in entries9])
     roots9 = harness_roots(tmp_path, antigravity=ag_root9)
@@ -384,7 +387,7 @@ def test_p0_7_p0_8_p0_9_consolidated_workspace_boundaries_and_offline_pre_v8_ant
 
 
 def test_p0_5_p0_6_p0_7_p0_8_workspace_version_config_fail_closed_read_boundaries_and_windows_paths(tmp_path: Path):
-    """v1 Pass 14 P0-5..8: lossy v8 caches, invalid config fail-closed, pre-resync read boundaries, Windows C:\\Work paths."""
+    """v1 Pass 14 P0-5, P0-6, P0-7, P0-8: lossy v8 caches, invalid config fail-closed, pre-resync read boundaries, Windows C:\\Work paths."""
     work_dir, pers_dir = tmp_path / "Work", tmp_path / "Personal"
     work_dir.mkdir()
     pers_dir.mkdir()

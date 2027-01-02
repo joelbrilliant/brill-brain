@@ -381,7 +381,7 @@ def test_pass4_b1_h3_h4_unreadable_ledger_readonly_mcp_and_fts_shadow_scrubbing(
                     assert marker.lower().encode() not in raw_b.lower(), f"Marker survived in {tbl}!"
     finally:
         ro.close()
-    assert_erased_bytes(inst, marker, files=("sessions.sqlite3", "sessions.sqlite3-wal", "sessions.sqlite3-shm"))
+    assert_erased_bytes(inst, marker, files=("sessions.sqlite3*",))
 
     for bad_sql in (
         "SELECT * FROM messages_fts_data",
@@ -396,7 +396,7 @@ def test_pass4_b1_h3_h4_unreadable_ledger_readonly_mcp_and_fts_shadow_scrubbing(
 
 
 def test_pass4_h2_h5_m4_m5_m6_m7_l1_l2_toc_checkpoints_search_and_init(tmp_path: Path, monkeypatch):
-    """Pass 4 H2, H5, M4–M7, L1, L2: init default name, TOC instance flag & latency, rec-cp guard, scoped search, synonyms."""
+    """Pass 4 H2, H5, M4, M5, M6, M7, L1, L2: init default name, TOC instance flag & latency, rec-cp guard, scoped search, synonyms."""
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
@@ -474,8 +474,8 @@ def test_pass5_h4_concurrent_reader_reports_incomplete_physical_scrub_and_recove
 
     ledger.remember(inst, "Unrelated note triggering pending scrub", kind="note")
     assert store.verify_integrity(inst)["pending_physical_scrub"] is None
-    assert_erased_bytes(inst, fact_marker, files=("brain.sqlite3", "brain.sqlite3-wal", "brain.sqlite3-shm"))
-    assert_erased_bytes(inst, rec_marker, files=("brain.sqlite3", "brain.sqlite3-wal", "brain.sqlite3-shm"))
+    assert_erased_bytes(inst, fact_marker, files=("brain.sqlite3*",))
+    assert_erased_bytes(inst, rec_marker, files=("brain.sqlite3*",))
 
     sess_marker = "ConcurrentSessionSecretToken7733"
     claude_root = tmp_path / "claude"
@@ -488,7 +488,7 @@ def test_pass5_h4_concurrent_reader_reports_incomplete_physical_scrub_and_recove
         assert rs["archive_purged"] is False and rs["physical_scrub_complete"] is False and "purge_warning" in rs
 
     assert sync_sessions(inst, roots=roots)["physical_scrub_complete"] is True
-    assert_erased_bytes(inst, sess_marker, files=("sessions.sqlite3", "sessions.sqlite3-wal", "sessions.sqlite3-shm"))
+    assert_erased_bytes(inst, sess_marker, files=("sessions.sqlite3*",))
 
 
 def test_pass5_l2_consistent_implicit_instance_resolution_and_env_var_on_init(tmp_path: Path, monkeypatch):
@@ -543,7 +543,7 @@ def test_pass6_h4_crash_safe_pending_scrub_correct_retry_and_doctor_smoke_warn(t
 
     ledger.correct(inst, "sec.other", "v2", reason="update")
     assert store.verify_integrity(inst)["pending_physical_scrub"] is None
-    assert_erased_bytes(inst, m1, files=("brain.sqlite3", "brain.sqlite3-wal", "brain.sqlite3-shm"))
+    assert_erased_bytes(inst, m1, files=("brain.sqlite3*",))
 
     r_drop = ledger.remember(inst, f"Secret {m2}", kind="note")
     with _hold_ro_snapshot(inst / "brain.sqlite3", "records"):
@@ -551,7 +551,7 @@ def test_pass6_h4_crash_safe_pending_scrub_correct_retry_and_doctor_smoke_warn(t
         assert store.verify_integrity(inst)["pending_physical_scrub"] is not None
     ledger.correct(inst, n1["id"], "Updated note body", reason="update")
     assert store.verify_integrity(inst)["pending_physical_scrub"] is None
-    assert_erased_bytes(inst, m2, files=("brain.sqlite3", "brain.sqlite3-wal", "brain.sqlite3-shm"))
+    assert_erased_bytes(inst, m2, files=("brain.sqlite3*",))
 
 
 def test_pass7_h1_cas_generation_prevents_concurrent_writer_clearing_newer_pending_scrub(tmp_path: Path):
@@ -575,7 +575,7 @@ def test_pass7_h1_cas_generation_prevents_concurrent_writer_clearing_newer_pendi
 
     ledger.remember(inst, "Trigger uncontended cleanup", kind="note")
     assert store.verify_integrity(inst)["pending_physical_scrub"] is None
-    assert_erased_bytes(inst, "secretb222", files=("brain.sqlite3", "brain.sqlite3-wal", "brain.sqlite3-shm"))
+    assert_erased_bytes(inst, "secretb222", files=("brain.sqlite3*",))
 
     claude_root = tmp_path / "claude"
     for sid, tok in (("s1", "SessTokenA333"), ("s2", "SessTokenB444")):
@@ -598,7 +598,7 @@ def test_pass7_h1_cas_generation_prevents_concurrent_writer_clearing_newer_pendi
 
     assert sync_sessions(inst, roots=roots)["physical_scrub_complete"] is True
     assert sessions_status(inst)["pending_physical_scrub"] is None
-    assert_erased_bytes(inst, "sesstokenb444", files=("sessions.sqlite3", "sessions.sqlite3-wal", "sessions.sqlite3-shm"))
+    assert_erased_bytes(inst, "sesstokenb444", files=("sessions.sqlite3*",))
 
 
 def test_pass8_m1_legacy_plaintext_pending_scrub_retries_without_json_error(tmp_path: Path, monkeypatch) -> None:

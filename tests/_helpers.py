@@ -232,7 +232,7 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> Path:
 
 
 def remove_sessions_archive(inst: Path) -> None:
-    for suf in ("", "-wal", "-shm"):
+    for suf in ("", "-wal", "-shm", "-journal"):
         p = inst / f"sessions.sqlite3{suf}"
         if p.exists():
             p.unlink()
@@ -462,13 +462,26 @@ def assert_erased_bytes(
     inst: Path,
     canary: str,
     *,
-    files: tuple[str, ...] = ("brain.sqlite3", "brain.sqlite3-wal", "sessions.sqlite3", "sessions.sqlite3-wal", "OVERVIEW.md"),
+    files: tuple[str, ...] | None = None,
 ) -> None:
     needle = canary.lower().encode("utf-8")
-    for fname in files:
-        fpath = inst / fname
-        if fpath.is_file():
-            assert needle not in fpath.read_bytes().lower(), f"{canary!r} leaked in {fname}"
+    explicit = files is not None
+    specs = files if files is not None else ("brain.sqlite3", "brain.sqlite3-wal", "sessions.sqlite3", "sessions.sqlite3-wal", "OVERVIEW.md")
+    for spec in specs:
+        if any(ch in spec for ch in "*?["):
+            base_name = spec.rstrip("*")
+            if base_name in ("brain.sqlite3", "sessions.sqlite3"):
+                assert (inst / base_name).is_file(), f"expected {base_name} to exist in {inst}"
+            matches = sorted(p for p in inst.glob(spec) if p.is_file())
+            assert matches, f"expected files matching {spec!r} in {inst}"
+            for fpath in matches:
+                assert needle not in fpath.read_bytes().lower(), f"{canary!r} leaked in {fpath.name}"
+        else:
+            fpath = inst / spec
+            if spec in ("brain.sqlite3", "sessions.sqlite3") and (explicit or spec == "brain.sqlite3"):
+                assert fpath.is_file(), f"expected {spec} to exist in {inst}"
+            if fpath.is_file():
+                assert needle not in fpath.read_bytes().lower(), f"{canary!r} leaked in {spec}"
 
 
 _IMPORT_SEQ = 0
@@ -481,7 +494,7 @@ def import_session(
     *,
     session_id: object = "s1",
     harness: str = "import",
-    started_at: str = "2026-09-01T10:00:00Z",
+    started_at: str | None = "2026-09-01T10:00:00Z",
     title: str | None = None,
     cwd: str | None = None,
     cwds: list[str] | None = None,
@@ -496,9 +509,10 @@ def import_session(
     row: dict[str, Any] = {
         "harness": harness,
         "session_id": session_id,
-        "started_at": started_at,
         "messages": messages,
     }
+    if started_at is not None:
+        row["started_at"] = started_at
     if title is not None:
         row["title"] = title
     if cwd is not None:

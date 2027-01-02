@@ -32,8 +32,18 @@ from brill_brain.sessions.store import get_session, import_sessions_jsonl, searc
 from brill_brain.vaults import VaultRouter
 
 
-def _import_other(inst: Path, tmp_path: Path, sid: str = "other", content: str = "Other") -> dict:
-    return import_session(inst, tmp_path, [{"id": "o1", "role": "user", "content": content}], session_id=sid, started_at="2026-09-02T10:00:00Z")
+def _import_other(
+    inst: Path,
+    tmp_path: Path,
+    sid: str = "other",
+    content: str = "Other",
+    *,
+    msg_id: str | None = None,
+) -> dict:
+    msg: dict = {"role": "user", "content": content}
+    if msg_id is not None:
+        msg["id"] = msg_id
+    return import_session(inst, tmp_path, [msg], session_id=sid, started_at="2026-09-02T10:00:00Z")
 
 
 def test_p0_locked_archive_retry_trivial_scalar_and_unreadable_file_honesty(tmp_path: Path):
@@ -148,7 +158,7 @@ def test_p0_backup_restore_partial_turn_hmac_sync_and_common_word_safety(tmp_pat
     sync_sessions(inst, roots=roots, force=True)
     assert_erased_bytes(inst, "0400 123 456", files=("sessions.sqlite3",))
 
-    import_session(inst, tmp_path, [{"role": "user", "content": "Help me with Python packaging"}], session_id="py1")
+    import_session(inst, tmp_path, [{"role": "user", "content": "Help me with Python packaging"}], session_id="py1", started_at=None)
     ledger.remember(inst, key="user.favourite_language", value="Python", space="personal", confirmed=True)
     r_py = ledger.forget(inst, "user.favourite_language", space="personal")
     assert r_py["erasure_proof"]["sessions_scrubbed"] == 0 and r_py["erasure_proof"]["verified_zero_bytes"] is False
@@ -995,14 +1005,14 @@ def test_p0_3_locked_retry_hmac_scan_covers_router_toml_and_deadletter(tmp_path:
 
 
 def test_p0_4_and_p0_5_identical_siblings_survive_locked_import_and_replaced_id(tmp_path: Path):
-    """v1 Pass 8 P0-4/5: Identical siblings survive locked forget + unrelated import AND replaced-ID forget."""
+    """v1 Pass 8 P0-4, P0-5: Identical siblings survive locked forget + unrelated import AND replaced-ID forget."""
     inst = make_vault(tmp_path, "sib_lock")
     import_session(inst, tmp_path, [{"id": "m1", "role": "user", "content": "Please continue"}])
     ledger.remember(inst, key="cue.one", value="Continue cue", space="personal", confirmed=True, source_location="import:s1#1")
     import_session(inst, tmp_path, [{"id": "m1", "role": "user", "content": "Please continue"}, {"id": "m2", "role": "user", "content": "Please continue"}])
     with hold_db_lock(inst / "sessions.sqlite3"):
         ledger.forget(inst, "cue.one", space="personal")
-    _import_other(inst, tmp_path, content="Unrelated chat")
+    _import_other(inst, tmp_path, content="Unrelated chat", msg_id="o1")
     ledger.forget(inst, "cue.one", space="personal")
     assert len(search_sessions(inst, "Please continue")) == 1
 
@@ -1012,7 +1022,7 @@ def test_p0_4_and_p0_5_identical_siblings_survive_locked_import_and_replaced_id(
     import_session(inst2, tmp_path, [{"id": "b", "role": "user", "content": "Please continue"}, {"id": "c", "role": "user", "content": "Please continue"}])
     ledger.forget(inst2, "cue.a", space="personal")
     assert len(search_sessions(inst2, "Please continue")) == 1
-    _import_other(inst2, tmp_path, content="Unrelated chat")
+    _import_other(inst2, tmp_path, content="Unrelated chat", msg_id="o1")
     assert len(search_sessions(inst2, "Please continue")) == 1
 
 
@@ -1099,7 +1109,7 @@ def test_p0_9_long_phrase_tombstone_never_splits_into_12_word_prefix(tmp_path: P
     ledger.remember(inst, key="note.long", value=val17, space="personal", confirmed=True)
     ledger.forget(inst, "note.long", space="personal", purge_sessions="linked")
     ledger.forget(inst, "note.long", space="personal", purge_sessions="matching")
-    _import_other(inst, tmp_path, sid="s3", content="Unrelated ping")
+    _import_other(inst, tmp_path, sid="s3", content="Unrelated ping", msg_id="m3")
     assert search_sessions(inst, "seventeen") == [] and len(search_sessions(inst, "quarterly budget summary")) == 1
 
 
@@ -1163,14 +1173,14 @@ def test_p0_3_sibling_cleanup_never_wildcards_underscore_in_session_id(tmp_path:
 
 
 def test_p0_6_and_p0_7_and_p1_1_renamed_siblings_duplicate_promotions_and_single_import_multi_purge(tmp_path: Path):
-    """v1 Pass 9 P0-6/7, P1-1: Renamed sibling survives locked import + retry; dual dup promos both delete; single import purges two restored turns."""
+    """v1 Pass 9 P0-6, P0-7, P1-1: Renamed sibling survives locked import + retry; dual dup promos both delete; single import purges two restored turns."""
     inst = make_vault(tmp_path, "ren_sib")
     import_session(inst, tmp_path, [{"id": "a", "role": "user", "content": "Please continue"}])
     ledger.remember(inst, key="cue.a", value="Cue", space="personal", confirmed=True, source_location="import:s1#1")
     import_session(inst, tmp_path, [{"id": "b", "role": "user", "content": "Please continue"}, {"id": "c", "role": "user", "content": "Please continue"}])
     with hold_db_lock(inst / "sessions.sqlite3"):
         ledger.forget(inst, "cue.a", space="personal")
-    _import_other(inst, tmp_path)
+    _import_other(inst, tmp_path, msg_id="o1")
     ledger.forget(inst, "cue.a", space="personal")
     assert len(search_sessions(inst, "Please continue")) == 1
 
@@ -1191,7 +1201,7 @@ def test_p0_6_and_p0_7_and_p1_1_renamed_siblings_duplicate_promotions_and_single
     ledger.forget(inst3, "r.one", space="personal")
     ledger.forget(inst3, "r.two", space="personal")
     restore_sessions_db(inst3, inst_snap)
-    _import_other(inst3, tmp_path)
+    _import_other(inst3, tmp_path, msg_id="o1")
     assert search_sessions(inst3, "MapleRiver1") == [] and search_sessions(inst3, "CedarPeak2") == []
     contents = [r["content"] for r in sessions_query(inst3, "SELECT content FROM messages ORDER BY seq")["rows"]]
     assert "Keep harmless groceries" in contents and not any("MapleRiver1" in c or "CedarPeak2" in c for c in contents)
@@ -1311,7 +1321,7 @@ def test_p0_2_to_p0_5_unified_sibling_reconciliation_across_all_paths(tmp_path: 
     snap4 = make_vault(tmp_path, "snap4")
     import_session(snap4, tmp_path, [{"id": "b", "role": "user", "content": "Please continue"}, {"id": "c", "role": "user", "content": "Please continue"}])
     restore_sessions_db(inst4, snap4)
-    _import_other(inst4, tmp_path)
+    _import_other(inst4, tmp_path, msg_id="o1")
     assert len(search_sessions(inst4, "Please continue")) == 1
 
     inst5 = make_vault(tmp_path, "bk_mir")
@@ -1320,7 +1330,7 @@ def test_p0_2_to_p0_5_unified_sibling_reconciliation_across_all_paths(tmp_path: 
     import_session(inst5, tmp_path, [{"id": "b", "role": "user", "content": "Please continue"}, {"id": "c", "role": "user", "content": "Please continue"}])
     with hold_db_lock(inst5 / "sessions.sqlite3"):
         ledger.forget(inst5, "cue.r5", space="personal")
-    _import_other(inst5, tmp_path)
+    _import_other(inst5, tmp_path, msg_id="o1")
     ledger.forget(inst5, "cue.r5", space="personal")
     assert len(search_sessions(inst5, "Please continue")) == 1
     remove_sessions_archive(inst5)
@@ -1420,7 +1430,7 @@ def test_p0_2_to_p0_5_unified_sibling_import_normalization_separate_forgets_and_
     snap5 = make_vault(tmp_path, "snap5")
     import_session(snap5, tmp_path, [{"id": "b", "role": "user", "content": "Please continue"}, {"id": "c", "role": "user", "content": "Please continue"}])
     restore_sessions_db(inst5, snap5)
-    _import_other(inst5, tmp_path)
+    _import_other(inst5, tmp_path, msg_id="o1")
     assert len(search_sessions(inst5, "Please continue")) == 1
 
 
@@ -1448,7 +1458,7 @@ def test_p0_1_forget_retain_archive_reimport_renamed_key_blocked_jsonl_and_grok(
 
 
 def test_p0_2_to_p0_6_and_p1_10_unified_turn_tombstone_lifecycle(tmp_path: Path):
-    """v1 Pass 12 P0-2..6, P1-10: Unified TurnTombstone lifecycle invariants."""
+    """v1 Pass 12 P0-2, P0-3, P0-4, P0-5, P0-6, P1-10: Unified TurnTombstone lifecycle invariants."""
     inst2 = make_vault(tmp_path, "p02")
     import_session(inst2, tmp_path, [{"id": "a", "role": "user", "content": "Legacy code CopperLeaf11"}, {"id": "b", "role": "user", "content": "Current code JadeRiver22"}])
     ledger.remember(inst2, key="code.a", value="Paraphrase", space="personal", confirmed=True, source_location="import:s1#1")
@@ -1464,7 +1474,7 @@ def test_p0_2_to_p0_6_and_p1_10_unified_turn_tombstone_lifecycle(tmp_path: Path)
     import_session(inst2l, tmp_path, [{"id": "a", "role": "user", "content": "Current code JadeRiver22"}, {"id": "b", "role": "user", "content": "Current code JadeRiver22"}])
     with hold_db_lock(inst2l / "sessions.sqlite3"):
         ledger.forget(inst2l, "code.a", space="personal")
-    _import_other(inst2l, tmp_path, sid="s_other", content="Unrelated chat")
+    _import_other(inst2l, tmp_path, sid="s_other", content="Unrelated chat", msg_id="o1")
     ledger.forget(inst2l, "code.a", space="personal")
     assert sessions_query(inst2l, "SELECT msg_key FROM messages WHERE session_fk = 'import:s1'")["rows"] == [{"msg_key": "b"}]
     remove_sessions_archive(inst2l)
@@ -1488,7 +1498,7 @@ def test_p0_2_to_p0_6_and_p1_10_unified_turn_tombstone_lifecycle(tmp_path: Path)
     remove_sessions_archive(inst4)
     import_session(inst4, tmp_path, [{"id": "z", "role": "user", "content": "Phrase VelvetShore44"}, {"id": "c", "role": "user", "content": "Phrase VelvetShore44"}])
     assert sessions_query(inst4, "SELECT msg_key FROM messages")["rows"] == [{"msg_key": "c"}] and len(search_sessions(inst4, "VelvetShore44")) == 1
-    _import_other(inst4, tmp_path, sid="s2", content="Unrelated lunch plans")
+    _import_other(inst4, tmp_path, sid="s2", content="Unrelated lunch plans", msg_id="u1")
     assert sessions_query(inst4, "SELECT msg_key FROM messages WHERE session_fk = 'import:s1'")["rows"] == [{"msg_key": "c"}] and len(search_sessions(inst4, "VelvetShore44")) == 1
 
     inst5 = make_vault(tmp_path, "p05")
@@ -1503,7 +1513,7 @@ def test_p0_2_to_p0_6_and_p1_10_unified_turn_tombstone_lifecycle(tmp_path: Path)
     ledger.forget(inst5, "harbor.a", space="personal")
     ledger.forget(inst5, "other.note", space="personal")
     restore_sessions_db(inst5, snap_bc)
-    _import_other(inst5, tmp_path, sid="s2", content="Unrelated lunch plans")
+    _import_other(inst5, tmp_path, sid="s2", content="Unrelated lunch plans", msg_id="u1")
     assert sessions_query(inst5, "SELECT msg_key FROM messages WHERE session_fk = 'import:s1'")["rows"] == [{"msg_key": "c"}] and len(search_sessions(inst5, "CobaltHarbor55")) == 1
 
     inst6 = make_vault(tmp_path, "p06")
@@ -1515,7 +1525,7 @@ def test_p0_2_to_p0_6_and_p1_10_unified_turn_tombstone_lifecycle(tmp_path: Path)
     import_session(inst6, tmp_path, [{"id": "z", "role": "user", "content": "Phrase QuartzRidge66"}])
     ledger.forget(inst6, "ridge.a", space="personal")
     restore_sessions_db(inst6, snap_bw)
-    _import_other(inst6, tmp_path, sid="s2", content="Unrelated lunch plans")
+    _import_other(inst6, tmp_path, sid="s2", content="Unrelated lunch plans", msg_id="u1")
     assert sessions_query(inst6, "SELECT msg_key FROM messages WHERE session_fk = 'import:s1' ORDER BY msg_key")["rows"] == [{"msg_key": "b"}, {"msg_key": "w"}]
 
     inst10 = make_vault(tmp_path, "p10")
@@ -1532,7 +1542,7 @@ def test_p0_2_to_p0_6_and_p1_10_unified_turn_tombstone_lifecycle(tmp_path: Path)
     assert gs10["found"] is True and len(gs10["item"]["messages"]) == 1 and gs10["item"]["messages"][0]["seq"] == 2
     with pytest.raises(RuntimeError):
         sessions_query(inst10, "SELECT * FROM messages")
-    _import_other(inst10, tmp_path, sid="s2", content="Unrelated lunch plans")
+    _import_other(inst10, tmp_path, sid="s2", content="Unrelated lunch plans", msg_id="u1")
     assert len(search_sessions(inst10, "MeadowBay10")) == 1 and sessions_query(inst10, "SELECT msg_key FROM messages WHERE session_fk = 'import:s1'")["rows"] == [{"msg_key": "c"}]
 
 

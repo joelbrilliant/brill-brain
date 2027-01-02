@@ -31,6 +31,12 @@ def _rem_sess(key: str, value: str, loc: str) -> dict:
     return {"key": key, "value": value, "space": "personal", "confirmed": True, "source_kind": "session", "source_location": loc}
 
 
+def _found_msgs(inst: Path, sid: str) -> list[dict]:
+    gs = get_session(inst, sid)
+    assert gs["found"] is True, f"expected session {sid} to be found"
+    return gs["item"]["messages"]
+
+
 def _write_claude_idless(path: Path, sid: str, items: list[tuple[object, str]]) -> Path:
     rows = [{"type": "user", "sessionId": sid, "timestamp": ts, "cwd": "/tmp/c", "message": {"role": "user", "content": txt}} for ts, txt in items]
     return write_jsonl(path, rows)
@@ -54,7 +60,7 @@ def test_p0_1_v036_numeric_zero_edited_before_forget_stays_suppressed_on_sync(tm
         sync_sessions(inst, roots=roots)
         assert search_sessions(inst, "JuniperCottage") == []
         assert_erased_bytes(inst, "JuniperCottage", files=("sessions.sqlite3",))
-        assert [m["content"] for m in get_session(inst, sid)["item"]["messages"]] == ["Pick up sourdough from the bakery"]
+        assert [m["content"] for m in _found_msgs(inst, sid)] == ["Pick up sourdough from the bakery"]
 
 
 def test_p0_2_v036_renamed_codex_payload_session_id_with_explicit_2_3_keeps_edit_protection(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -97,7 +103,7 @@ def test_p0_3_offline_v036_claude_archive_and_offline_zero_one_preserve_innocent
     import_session(inst_a, tmp_path, [{"id": "o1", "role": "user", "content": "Unrelated grocery note"}], session_id="other", started_at="2026-09-02T10:00:00Z")
     assert search_sessions(inst_a, "Quartz881") == []
     assert_erased_bytes(inst_a, "Quartz881", files=("sessions.sqlite3",))
-    assert [m["content"] for m in get_session(inst_a, "claude:cl-off-a")["item"]["messages"]] == ["Plant lavender along the driveway"]
+    assert [m["content"] for m in _found_msgs(inst_a, "claude:cl-off-a")] == ["Plant lavender along the driveway"]
 
     inst_b, croot_b = tmp_path / "p29_off_b", tmp_path / "cb"
     p_b = write_native_turns("claude", croot_b, "cl-off-b", [(0, "Vault cipher is CobaltZero0"), (1, "Reserve ferry tickets for Saturday")], filename="zero_off.jsonl")
@@ -110,7 +116,7 @@ def test_p0_3_offline_v036_claude_archive_and_offline_zero_one_preserve_innocent
     sync_sessions(inst_b, roots=roots_b)
     assert search_sessions(inst_b, "CobaltZero0") == []
     assert_erased_bytes(inst_b, "CobaltZero0", files=("sessions.sqlite3",))
-    assert [m["content"] for m in get_session(inst_b, "claude:cl-off-b")["item"]["messages"]] == ["Reserve ferry tickets for Saturday"]
+    assert [m["content"] for m in _found_msgs(inst_b, "claude:cl-off-b")] == ["Reserve ferry tickets for Saturday"]
 
 
 def test_p0_4_prepended_duplicate_alias_preserves_earlier_legacy_seq_references(tmp_path: Path, rev_50e7ef3_src: Path):
@@ -203,7 +209,7 @@ def test_p1_7_idless_timestamp_distinct_twins_preserve_identity_after_external_r
                 assert search_sessions(inst, "Docklands77") == [] and get_session(inst, "claude:cl-twins")["found"] is False
                 assert b"Docklands77" not in (inst / "sessions.sqlite3").read_bytes()
             else:
-                msgs = get_session(inst, "claude:cl-twins")["item"]["messages"]
+                msgs = _found_msgs(inst, "claude:cl-twins")
                 assert len(msgs) == 1 and msgs[0]["timestamp"] == second_ts
 
 
@@ -291,7 +297,7 @@ def test_p0_4_offline_idless_claude_forget_1_then_import_2_under_jsonl_id_1_pres
     p.unlink()
     assert ledger.forget(inst, "sec.tok", space="personal")["erasure_proof"]["verified_zero_bytes"] is True
     import_session(inst, tmp_path, [{"id": "1", "role": "user", "content": "Pick up mint leaves from the market"}], session_id="cl-idless-off", harness="claude")
-    assert [m["content"] for m in get_session(inst, "claude:cl-idless-off")["item"]["messages"]] == ["Pick up mint leaves from the market"]
+    assert [m["content"] for m in _found_msgs(inst, "claude:cl-idless-off")] == ["Pick up mint leaves from the market"]
 
 
 def test_p0_5_fresh_v1_missing_id_and_dup_id_period_edits_before_and_after_forget(tmp_path: Path):
@@ -371,7 +377,7 @@ def test_p1_8_duplicate_explicit_id_identical_twins_preserve_survivor_after_exte
     ledger.remember(inst_j, **_rem_sess("vouch.one", "Cypress88", "import:dj#1"))
     assert ledger.forget(inst_j, "vouch.one", space="personal")["erasure_proof"]["turns_scrubbed"] == 1
     import_session(inst_j, tmp_path, [{"id": "dup", "role": "user", "content": same, "timestamp": ts[1]}], session_id="dj")
-    assert [m["content"] for m in get_session(inst_j, "import:dj")["item"]["messages"]] == [same]
+    assert [m["content"] for m in _found_msgs(inst_j, "import:dj")] == [same]
 
     inst_c, croot = tmp_path / "p30_dup_c", tmp_path / "c_dupc"
     write_native_turns("claude", croot, "cl-dupc", [("dup", same), ("dup", same)], filename="dupc.jsonl", timestamps=ts)
@@ -380,7 +386,7 @@ def test_p1_8_duplicate_explicit_id_identical_twins_preserve_survivor_after_exte
     assert ledger.forget(inst_c, "vouch.one", space="personal")["erasure_proof"]["turns_scrubbed"] == 1
     write_native_turns("claude", croot, "cl-dupc", [("dup", same)], filename="dupc.jsonl", timestamps=[ts[1]])
     sync_sessions(inst_c, roots=roots_c)
-    assert [m["content"] for m in get_session(inst_c, "claude:cl-dupc")["item"]["messages"]] == [same]
+    assert [m["content"] for m in _found_msgs(inst_c, "claude:cl-dupc")] == [same]
 
 
 def test_p30_bonus_grok_explicit_id_upgrade_preserves_edit_protection(tmp_path: Path, rev_50e7ef3_src: Path):
