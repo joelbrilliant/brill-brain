@@ -135,6 +135,7 @@ def preview_instance(
     include_tentative: bool = False,
     semantic_hook: Any = None,
     _requested_scope_raw: str | None = "__unset__",
+    initial_cfg: Any = None,
 ) -> dict[str, Any]:
     """Run read-only preview against a single instance directory or a VaultRouter (persist_receipt=False)."""
     now_ts = truth.parse_iso_utc(as_of) if as_of else datetime.now(timezone.utc).timestamp()
@@ -171,8 +172,8 @@ def preview_instance(
     # Single-instance read-only evaluation (zero writes, zero receipts, identical space_filter to recall()).
     eff_scope = str(scope or "unbound").strip().lower()
     space_filter = eff_scope if eff_scope in ("personal", "work", "general") else None
-    loaded_cfg = None
-    if isinstance(instance_dir_or_router, (str, Path)):
+    loaded_cfg = initial_cfg
+    if loaded_cfg is None and isinstance(instance_dir_or_router, (str, Path)):
         cfg_file = Path(instance_dir_or_router) / "brain.toml"
         if cfg_file.exists() or cfg_file.is_symlink():
             loaded_cfg = load_config(instance_dir_or_router)

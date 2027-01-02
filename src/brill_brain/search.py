@@ -1057,7 +1057,8 @@ def preview(
     """Side-effect-free 'what would load' debugger sharing the exact recall() path."""
     eff_scope = scope
     if isinstance(instance_dir_or_router, (str, Path)):
-        eff_scope = _resolve_recall_scope(instance_dir_or_router, scope, project)
+        loaded_cfg = load_config(instance_dir_or_router)
+        eff_scope = _resolve_recall_scope(instance_dir_or_router, scope, project, cfg=loaded_cfg)
         return preview_mod.preview_instance(
             instance_dir_or_router,
             query,
@@ -1070,6 +1071,7 @@ def preview(
             include_tentative=include_tentative,
             semantic_hook=semantic_hook,
             _requested_scope_raw=scope,
+            initial_cfg=loaded_cfg,
         )
     return preview_mod.preview_instance(
         instance_dir_or_router,
