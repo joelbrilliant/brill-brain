@@ -30,8 +30,8 @@ from brill_brain.store import (
     reject_vault_symlinks,
 )
 from brill_brain.sessions.db import (
-    _connect_ro,
     _format_session_date,
+    _open_ro,
     _sessions_table_cols,
 )
 from brill_brain.sessions.matching import (
@@ -604,7 +604,7 @@ def search_sessions(
         return []
     if required_scope is not None and (live_scope not in ("personal", "work") or live_scope != required_scope):
         return []
-    con = _connect_ro(instance_dir)
+    con = _open_ro(instance_dir)
     if con is None:
         _ledger_session_guards(instance_dir, is_shared_vault=is_shared_s)
         return []
@@ -830,7 +830,7 @@ def search_sessions(
 def get_session(instance_dir: str | Path, session_id: str, *, max_messages: int = 100) -> dict:
     sid = session_id.split("#", 1)[0].strip()
     is_shared_g, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
-    con = _connect_ro(instance_dir)
+    con = _open_ro(instance_dir)
     if con is None:
         _ledger_session_guards(instance_dir, is_shared_vault=is_shared_g)
         return {"entity": "session", "found": False, "item": None}
@@ -1669,7 +1669,7 @@ def sessions_query(instance_dir: str | Path, sql: str, *, limit: int = 50) -> di
 
     # B1: verify config boundaries, ledger tombstones & pending scrubs BEFORE touching archive (fails closed!)
     is_shared_q, include_prefixes, exclude_prefixes = _load_session_guard_config(instance_dir)
-    con = _connect_ro(instance_dir)
+    con = _open_ro(instance_dir)
     if con is None:
         _ledger_session_guards(instance_dir, is_shared_vault=is_shared_q)
         return {"rows": [], "count": 0}

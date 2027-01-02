@@ -38,13 +38,13 @@ from brill_brain.store import (
     utc_now,
 )
 from brill_brain.sessions.db import (
-    _connect_rw,
     _delete_session_rows_in_tx,
     _fallback_title_from_messages,
     _has_keyed_session_tombstones,
     _invalidate_session_semantic_cache,
     _load_unsynced_reconciled_tombstones,
     _mark_reconciled_tombstones_synced,
+    _open_rw,
     _read_session_vault_hmac_key,
     _remove_vault_adapter_if_present,
     _safe_title,
@@ -238,8 +238,8 @@ def _prepare_archive_for_ingest(
     include_prefixes: tuple[str, ...],
     exclude_prefixes: tuple[str, ...],
     state: _IngestSyncState,
-    check_pending_before_loop: bool = False,
-) -> None:
+    check_pending_before_loop: bool = True,
+) -> set[str]:
     """Mirror ledger guards/tombstones and purge forgotten sessions, turns, and excluded workspaces before ingest."""
     migrations_init: dict = {}
     ledger_fgt, tombstones_by_sid, hmac_key, hmacs_global, hmacs_by_session, pending_scrubs = _ledger_session_guards(
@@ -266,8 +266,10 @@ def _prepare_archive_for_ingest(
         con.commit()
 
     if ledger_fgt:
+        con.execute("BEGIN IMMEDIATE")
         fgt_purged_sids: list[str] = []
         fgt_purged_texts: list[str] = []
+        fgt_purged_any = False
         for fsid in ledger_fgt:
             if fsid in deferred_matching_sids:
                 # Preserve target session rows until pending forget retry can collect its canaries!
@@ -288,7 +290,7 @@ def _prepare_archive_for_ingest(
             con.execute("INSERT OR IGNORE INTO forgotten_sessions (id, forgotten_at) VALUES (?, ?)", (fsid, state.now))
             _delete_session_rows_in_tx(con, fsid, delete_feedback=True)
             if had_rows:
-                state.purged_any = True
+                fgt_purged_any = True
         if _scrub_feedback_rows_in_tx(
             con,
             purged_sids=fgt_purged_sids,
@@ -297,7 +299,12 @@ def _prepare_archive_for_ingest(
             hmacs_global=hmacs_global,
             hmacs_by_session=hmacs_by_session,
         ):
+            fgt_purged_any = True
+        if fgt_purged_any:
             state.purged_any = True
+            # Persist pending physical scrub INSIDE the same commit transaction as the deletion so an
+            # interruption before FTS5 rebuild + VACUUM never leaves forgotten FTS blocks unhealed on retry!
+            mark_pending_physical_scrub_in_tx(con, "purged forgotten sessions from archive")
         con.commit()
 
     purged_turns, purge_disc = _purge_unpurged_session_turns_in_archive(
@@ -315,10 +322,14 @@ def _prepare_archive_for_ingest(
         state.purged_any = True
 
     state.purged_excluded = _purge_excluded_sessions_in_archive(
-        con, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes
+        con,
+        include_prefixes=include_prefixes,
+        exclude_prefixes=exclude_prefixes,
+        skip_sids=deferred_matching_sids,
     )
     if state.purged_any or state.purged_excluded or (check_pending_before_loop and has_pending_physical_scrub(con) is not None):
         state.record_scrub(con)
+    return deferred_matching_sids
 
 
 def _upsert_session_in_tx(
@@ -495,9 +506,9 @@ def sync_sessions(
     exclude_prefixes = _normalize_config_prefix_paths(cfg.sessions.exclude_cwd_prefixes, setting_name="exclude_cwd_prefixes")
     state = _IngestSyncState(now=utc_now())
 
-    con = _connect_rw(instance_dir)
+    con = _open_rw(instance_dir)
     try:
-        _prepare_archive_for_ingest(
+        deferred_matching_sids = _prepare_archive_for_ingest(
             instance_dir,
             con,
             include_prefixes=include_prefixes,
@@ -545,7 +556,7 @@ def sync_sessions(
             desc_cwds = _extract_cwds(desc.cwd, desc.cwds)
             if not _cwd_allowed(desc_cwds, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
                 skipped_excluded += 1
-                if full_id in known_by_id:
+                if full_id in known_by_id and full_id not in deferred_matching_sids:
                     con.execute("BEGIN IMMEDIATE")
                     _delete_session_rows_in_tx(con, full_id, delete_feedback=True)
                     state.purged_excluded += 1
@@ -892,15 +903,15 @@ def import_sessions_jsonl(
     source_tag = "import:redacted" if contains_secret(path_obj.name) else f"import:{path_obj.name}"
     state = _IngestSyncState(now=utc_now())
 
-    con = _connect_rw(instance_dir)
+    con = _open_rw(instance_dir)
     try:
-        _prepare_archive_for_ingest(
+        deferred_matching_sids = _prepare_archive_for_ingest(
             instance_dir,
             con,
             include_prefixes=include_prefixes,
             exclude_prefixes=exclude_prefixes,
             state=state,
-            check_pending_before_loop=False,
+            check_pending_before_loop=True,
         )
 
         existing: dict[str, tuple[str, int, int]] = {
@@ -931,7 +942,7 @@ def import_sessions_jsonl(
 
             if not _cwd_allowed(observed_cwds, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
                 skipped_excluded += 1
-                if full_id in existing:
+                if full_id in existing and full_id not in deferred_matching_sids:
                     con.execute("BEGIN IMMEDIATE")
                     _delete_session_rows_in_tx(con, full_id, delete_feedback=True)
                     state.purged_excluded += 1

@@ -15,12 +15,12 @@ from brill_brain.store import (
     utc_now,
 )
 from brill_brain.sessions.db import (
-    _connect_ro,
-    _connect_rw,
     _delete_session_rows_in_tx,
     _fallback_title_from_messages,
     _invalidate_session_semantic_cache,
     _load_reconciled_tombstones_map,
+    _open_ro,
+    _open_rw,
     _remove_vault_adapter_if_present,
     _save_reconciled_tombstones_in_tx,
     _save_session_vault_hmac_key_in_tx,
@@ -32,6 +32,7 @@ from brill_brain.sessions.matching import (
     _compile_canary_matchers,
     _compile_canary_phrase_tokens,
     _decode_cwds_json,
+    _has_exact_same_ts_twin,
     _msg_key_h16,
     _msg_key_h8,
     _parse_key_spec_meta,
@@ -76,7 +77,7 @@ def forget_session(
     """Remove a session, tombstone it, scrub matching session_feedback rows, and physically rebuild FTS5 + VACUUM + checkpoint."""
     sid = session_id.split("#", 1)[0].strip()
     scrubbed_texts: list[str] = []
-    con = _connect_rw(instance_dir, timeout=timeout)
+    con = _open_rw(instance_dir, timeout=timeout)
     try:
         con.execute("BEGIN IMMEDIATE")
         srow_f = con.execute("SELECT title FROM sessions WHERE id = ?", (sid,)).fetchone()
@@ -123,7 +124,7 @@ def collect_session_canaries(
 ) -> list[str]:
     """Collect ALL non-trivial erased text values from a session BEFORE deletion for complete verification."""
     sid = session_id.split("#", 1)[0].strip()
-    con = _connect_ro(instance_dir)
+    con = _open_ro(instance_dir)
     if con is None:
         return []
     out: list[str] = []
@@ -174,7 +175,7 @@ def scan_sessions_decoded_for_canaries(
     has_hmacs = bool(hmac_key is not None and canary_hmacs)
     if not matchers and not canary_tok_seqs and not has_hmacs:
         return 0, []
-    con = _connect_ro(instance_dir)
+    con = _open_ro(instance_dir)
     if con is None:
         return 0, []
     hits = 0
@@ -292,7 +293,7 @@ def session_has_surviving_match(
     hmac_pairs: list[list[object]] | tuple[list[object], ...] = (),
 ) -> bool:
     """Return True if any surviving message or title in `session_id` matches the given canaries or HMACs."""
-    con = _connect_ro(instance_dir)
+    con = _open_ro(instance_dir)
     if con is None:
         return False
     try:
@@ -692,6 +693,7 @@ def _apply_session_scrub_in_tx(
             pt16_cur = _turn_trim_hash16(raw_c, eff_hmac_key)
             if pt16_cur:
                 trim_hashes_tk.add(pt16_cur)
+        primary_h8_excl_s = _msg_key_h8(tk) if (t_ref is not None and _has_exact_same_ts_twin(t_ref)) else ""
         for rm_idx, rm in rem_with_idx:
             raw_rm_mk = str(rm["msg_key"] or "").strip()
             rm_mk = canon_by_idx_s.get(rm_idx, raw_rm_mk)
@@ -700,6 +702,7 @@ def _apply_session_scrub_in_tx(
                 continue
             occ_reassigned_s = (
                 eff_mkey != tk
+                and not (t_ref is not None and _has_exact_same_ts_twin(t_ref) and rm_mk == tk)
                 and (
                     rm_mk == tk
                     or (slot_k_s and rm_mk == slot_k_s)
@@ -710,7 +713,10 @@ def _apply_session_scrub_in_tx(
                 or (trim_hashes_tk and _text_matches_trim_hashes(rm_c, eff_hmac_key, trim_hashes_tk))
             )
             if is_same_content_sib or occ_reassigned_s:
-                sibs_tk.update(_sibling_h8_keys(rm_mk))
+                for sh_s in _sibling_h8_keys(rm_mk):
+                    if primary_h8_excl_s and sh_s == primary_h8_excl_s:
+                        continue
+                    sibs_tk.add(sh_s)
                 if is_same_content_sib and rm_idx in canon_by_idx_s and raw_rm_mk and raw_rm_mk != mkey:
                     sibs_tk.add(_msg_key_h8(raw_rm_mk))
                 if (
@@ -852,7 +858,7 @@ def scrub_sessions_for_forget(
         and not has_target_hmacs
         and not has_whole_scoped
     ):
-        con_cnt = _connect_ro(instance_dir)
+        con_cnt = _open_ro(instance_dir)
         rem_cnt = 0
         if con_cnt is not None:
             try:
@@ -908,7 +914,7 @@ def scrub_sessions_for_forget(
     except Exception:
         pass
 
-    con = _connect_rw(instance_dir, timeout=timeout)
+    con = _open_rw(instance_dir, timeout=timeout)
     try:
         con.execute("BEGIN IMMEDIATE")
         if eff_hmac_key is not None:

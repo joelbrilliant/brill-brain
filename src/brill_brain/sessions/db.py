@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 from datetime import (
     datetime,
     timezone,
@@ -184,6 +185,34 @@ def _connect_ro(instance_dir: str | Path, *, timeout: float | None = None) -> sq
     con.execute(f"PRAGMA busy_timeout = {int(eff_timeout * 1000)}")
     con.execute("PRAGMA query_only = ON")
     return con
+
+
+_ORIG_CONNECT_RW = _connect_rw
+_ORIG_CONNECT_RO = _connect_ro
+
+
+def _open_rw(instance_dir: str | Path, *, timeout: float | None = None) -> sqlite3.Connection:
+    """Open sessions.sqlite3 RW while respecting monkeypatches on `sessions.db` or `sessions.store`."""
+    fn = _connect_rw
+    if fn is _ORIG_CONNECT_RW:
+        smod = sys.modules.get("brill_brain.sessions.store")
+        if smod is not None:
+            sfn = getattr(smod, "_connect_rw", fn)
+            if sfn is not _ORIG_CONNECT_RW:
+                fn = sfn
+    return fn(instance_dir) if timeout is None else fn(instance_dir, timeout=timeout)
+
+
+def _open_ro(instance_dir: str | Path, *, timeout: float | None = None) -> sqlite3.Connection | None:
+    """Open sessions.sqlite3 RO while respecting monkeypatches on `sessions.db` or `sessions.store`."""
+    fn = _connect_ro
+    if fn is _ORIG_CONNECT_RO:
+        smod = sys.modules.get("brill_brain.sessions.store")
+        if smod is not None:
+            sfn = getattr(smod, "_connect_ro", fn)
+            if sfn is not _ORIG_CONNECT_RO:
+                fn = sfn
+    return fn(instance_dir) if timeout is None else fn(instance_dir, timeout=timeout)
 
 
 def _delete_session_rows_in_tx(
@@ -426,7 +455,7 @@ def _mark_reconciled_tombstones_synced(
     if not synced_timestamps:
         return
     try:
-        con = _connect_rw(instance_dir, timeout=min(2.0, _core_store.DEFAULT_SQLITE_TIMEOUT))
+        con = _open_rw(instance_dir, timeout=min(2.0, _core_store.DEFAULT_SQLITE_TIMEOUT))
     except Exception:
         return
     try:
@@ -534,7 +563,7 @@ def _scrub_sessions_fts_and_vacuum(con: sqlite3.Connection, *, rebuild_fts: bool
 
 def session_exists(instance_dir: str | Path, session_id: str) -> bool:
     sid = session_id.split("#", 1)[0].strip()
-    con = _connect_ro(instance_dir)
+    con = _open_ro(instance_dir)
     if con is None:
         return False
     try:

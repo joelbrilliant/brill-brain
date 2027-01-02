@@ -26,12 +26,12 @@ from brill_brain.store import (
     utc_now,
 )
 from brill_brain.sessions.db import (
-    _connect_ro,
     _delete_session_rows_in_tx,
     _fallback_title_from_messages,
     _has_keyed_session_tombstones,
     _load_reconciled_title_hashes_map,
     _load_reconciled_tombstones_map,
+    _open_ro,
     _read_session_vault_hmac_key,
     _save_reconciled_tombstones_in_tx,
     _sessions_table_cols,
@@ -79,6 +79,7 @@ from brill_brain.sessions.matching import (
 from brill_brain.sessions.reconcile import (
     _canonicalize_session_rows_for_reconcile,
     _is_legacy_positional_msg_key,
+    _plan_shifted_twin_key_remaps,
     reconcile_turn_tombstones,
 )
 
@@ -1010,6 +1011,7 @@ def _purge_excluded_sessions_in_archive(
     *,
     include_prefixes: tuple[str, ...],
     exclude_prefixes: tuple[str, ...],
+    skip_sids: set[str] | frozenset[str] = frozenset(),
 ) -> int:
     """Retroactively purge any existing archived sessions violating configured workspace CWD boundaries or provenance."""
     if not include_prefixes and not exclude_prefixes:
@@ -1025,6 +1027,9 @@ def _purge_excluded_sessions_in_archive(
     for r in con.execute(
         f"SELECT id, harness, cwd, {c_expr}, {a_expr}, {w_expr}, source_path FROM sessions"
     ).fetchall():
+        rid = str(r["id"])
+        if rid in skip_sids:
+            continue
         if not _session_row_workspace_allowed(
             r,
             include_prefixes=include_prefixes,
@@ -1033,11 +1038,11 @@ def _purge_excluded_sessions_in_archive(
             has_aver_col=True,
             has_cwds_col=True,
         ):
-            violating.append(str(r["id"]))
+            violating.append(rid)
         elif int(r["adapter_version"] or 0) < 5:
             sp = str(r["source_path"] or "")
             if not sp or not Path(sp).is_file():
-                violating.append(str(r["id"]))
+                violating.append(rid)
     if not violating:
         return 0
     if not con.in_transaction:
@@ -1111,37 +1116,18 @@ def _filter_incoming_messages_against_tombstones(
     ]
     # Preserve surviving exact twins' canonical `~2`..`~n` keys when `#1` is edited in place (`[X., X, ...]`):
     # without this, surviving twins shift down into `#1`'s unsuffixed key during dedupe, hiding a survivor or polluting `sib_h8s`.
-    for t in eff_tombstones:
-        if t.title_only or not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1]):
-            continue
-        twin_mks = _exact_same_ts_twin_keys(t)
-        if not twin_mks:
-            continue
-        exact_at_t1: list[int] = []
-        edited_at_t1: list[int] = []
-        for i_chk, m_chk in enumerate(msgs):
-            if not _at_primary_ts(t, m_chk.role, exp_ts_in[i_chk]):
-                continue
-            if not _same_ts_key_family(t, m_chk.message_key, allow_same_key=True):
-                continue
-            if _turn_content_h12(m_chk.role, m_chk.content) == t.primary_spec[1]:
-                exact_at_t1.append(i_chk)
-            elif (
-                not _is_protected_sibling(m_chk.message_key, m_chk.role, exp_ts_in[i_chk], t, exact_content_phase=False)
-                and _text_matches_trim_hashes(m_chk.content, live_hmac_key, t.trim_hashes)
-            ):
-                edited_at_t1.append(i_chk)
-        if 1 <= len(exact_at_t1) <= len(twin_mks) and len(edited_at_t1) >= 1:
-            for e_idx, target_mk in zip(exact_at_t1, twin_mks):
-                em = msgs[e_idx]
-                if em.message_key != target_mk:
-                    msgs[e_idx] = RawMessage(
-                        message_key=target_mk,
-                        role=em.role,
-                        content=em.content,
-                        timestamp=em.timestamp,
-                        has_explicit_timestamp=em.has_explicit_timestamp,
-                    )
+    raw_tuples = [(m.message_key, m.role, m.content) for m in msgs]
+    body_eff_tombs = [t for t in eff_tombstones if not t.title_only]
+    twin_remaps, _twin_prot = _plan_shifted_twin_key_remaps(raw_tuples, body_eff_tombs, live_hmac_key, exp_ts_in)
+    for e_idx, target_mk in twin_remaps.items():
+        em = msgs[e_idx]
+        msgs[e_idx] = RawMessage(
+            message_key=target_mk,
+            role=em.role,
+            content=em.content,
+            timestamp=em.timestamp,
+            has_explicit_timestamp=em.has_explicit_timestamp,
+        )
 
     tuples = [(m.message_key, m.role, m.content) for m in msgs]
     sup_idx, discovered_updates, sup_by_tk, sat_tkeys = reconcile_turn_tombstones(
@@ -1252,7 +1238,10 @@ def _filter_incoming_messages_against_tombstones(
                         )
                     )
                     if _text_matches_turn_hashes(rm.content, live_hmac_key, {post_h}) or occ_reassigned:
-                        discovered_updates.setdefault(tk, (set(), set(), set()))[1].update(_sibling_h8_keys(rm.message_key))
+                        primary_h8_excl_in = _msg_key_h8(tk) if (t_obj is not None and _has_exact_same_ts_twin(t_obj)) else ""
+                        add_sibs_in = {sh for sh in _sibling_h8_keys(rm.message_key) if not primary_h8_excl_in or sh != primary_h8_excl_in}
+                        if add_sibs_in:
+                            discovered_updates.setdefault(tk, (set(), set(), set()))[1].update(add_sibs_in)
                     elif (
                         ms_at_pts
                         and t_obj is not None
@@ -1391,6 +1380,14 @@ def _purge_unpurged_session_turns_in_archive(
                 started_at=s_started,
                 tombstones=s_tombs,
             )
+            body_tombs_p = [t for t in s_tombs if not t.title_only]
+            norm_ts_p = [_normalize_epoch_seconds(float(ts_v or 0.0)) for ts_v in exp_ts_p]
+            twin_remaps_p, _twin_prot_p = _plan_shifted_twin_key_remaps(tuples, body_tombs_p, hmac_key, norm_ts_p)
+            if twin_remaps_p:
+                tuples = [
+                    (twin_remaps_p[i_t], rl_t, c_t) if i_t in twin_remaps_p else (mk_t, rl_t, c_t)
+                    for i_t, (mk_t, rl_t, c_t) in enumerate(tuples)
+                ]
             sup_idx, discovered_updates, sup_by_tk, _sat = reconcile_turn_tombstones(
                 tuples, s_tombs, hmac_key, legacy_archive=(s_aver < 7), explicit_timestamps=exp_ts_p
             )
@@ -1425,10 +1422,12 @@ def _purge_unpurged_session_turns_in_archive(
                             and _at_primary_ts(t_obj, str(mr_s["role"] or ""), exp_ts_p[idx_s])
                         )
                         t_all_h_p = (set(t_obj.hashes) | {post_h}) if t_obj is not None else {post_h}
+                        primary_h8_excl_p = _msg_key_h8(tk) if (t_obj is not None and _has_exact_same_ts_twin(t_obj)) else ""
                         for rm_idx, rm in remaining_with_idx:
                             rm_eff_mk = canon_by_idx.get(rm_idx, str(rm["msg_key"] or ""))
                             occ_reassigned_p = (
                                 ms_eff_mk != tk
+                                and not (t_obj is not None and _has_exact_same_ts_twin(t_obj) and rm_eff_mk == tk)
                                 and (
                                     rm_eff_mk == tk
                                     or (slot_k_p and rm_eff_mk == slot_k_p)
@@ -1438,7 +1437,9 @@ def _purge_unpurged_session_turns_in_archive(
                                 _text_matches_turn_hashes(str(rm["content"] or ""), hmac_key, {post_h})
                                 or occ_reassigned_p
                             ):
-                                discovered_updates.setdefault(tk, (set(), set(), set()))[1].update(_sibling_h8_keys(rm_eff_mk))
+                                add_sibs_p = {sh for sh in _sibling_h8_keys(rm_eff_mk) if not primary_h8_excl_p or sh != primary_h8_excl_p}
+                                if add_sibs_p:
+                                    discovered_updates.setdefault(tk, (set(), set(), set()))[1].update(add_sibs_p)
                             elif (
                                 ms_at_pts_p
                                 and rm_eff_mk
@@ -1497,6 +1498,11 @@ def _purge_unpurged_session_turns_in_archive(
                 for mr in hit_msgs:
                     con.execute("DELETE FROM messages WHERE id = ?", (int(mr["id"]),))
                     con.execute("DELETE FROM messages_fts WHERE session_fk = ? AND seq = ?", (sid, int(mr["seq"])))
+                if twin_remaps_p:
+                    for rm_idx_u, rm_u in remaining_with_idx:
+                        new_mk_u = twin_remaps_p.get(rm_idx_u)
+                        if new_mk_u and new_mk_u != str(rm_u["msg_key"] or ""):
+                            con.execute("UPDATE messages SET msg_key = ? WHERE id = ?", (new_mk_u, int(rm_u["id"])))
                 new_title = title
                 if title_bad:
                     new_title = _fallback_title_from_messages(remaining, harness=harness)
@@ -1532,7 +1538,7 @@ def _ledger_forgotten_sessions(instance_dir: str | Path) -> set[str]:
 def sessions_status(instance_dir: str | Path, *, check_integrity: bool = False) -> dict:
     """Return fast O(1) session counts for TOC/status, with optional full PRAGMA integrity_check for doctor."""
     fgt_ledger = len(_ledger_forgotten_sessions(instance_dir))
-    con = _connect_ro(instance_dir)
+    con = _open_ro(instance_dir)
     if con is None:
         return {"sessions": 0, "messages": 0, "forgotten": fgt_ledger, "by_harness": {}, "integrity": "absent", "pending_physical_scrub": None}
     try:
@@ -1599,7 +1605,7 @@ def resolve_session_turn_ref_with_content(
         return clean, None
     owns_con = con is None
     if owns_con:
-        con = _connect_ro(instance_dir, timeout=timeout)
+        con = _open_ro(instance_dir, timeout=timeout)
         if con is None:
             return clean, None
     try:

@@ -364,3 +364,137 @@ def test_twin_slot_protected_preserves_surviving_twins_in_step2_and_step3(tmp_pa
             {"content": x_txt},
         ]
 
+        # Second restore of the original [X, X, X] snapshot MUST still suppress forgotten #1 and return ONLY [2, 3]!
+        inst_orig = tmp_path / f"twin_orig_{kind}"
+        store.init_instance(inst_orig, name=f"twin_orig_{kind}", scope="personal", record_sessions=True)
+        import_sessions_jsonl(inst_orig, j1)
+        for suf in ("-wal", "-shm"):
+            p = inst / f"sessions.sqlite3{suf}"
+            if p.exists():
+                p.unlink()
+        shutil.copy2(inst_orig / "sessions.sqlite3", inst / "sessions.sqlite3")
+        got2 = get_session(inst, "import:tw")
+        assert got2["found"] is True
+        assert [m["seq"] for m in got2["item"]["messages"]] == [2, 3]
+        hits2 = search_sessions(inst, "Wattlebridge")
+        assert len(hits2) == 1 and [ex["n"] for ex in hits2[0]["excerpts"]] == [2, 3]
+        sstore.sync_sessions(inst, roots=sstore.SessionRoots(empty, empty, empty, empty))
+        assert [r["seq"] for r in sstore.sessions_query(inst, "SELECT seq FROM messages ORDER BY seq")["rows"]] == [2, 3]
+
+
+def test_both_forgotten_twins_and_interrupted_excluded_sync_erasure(tmp_path: Path, monkeypatch):
+    """v1.2 regression: forgetting all twins suppresses edited restores; interrupted sync persists pending scrub; deferred scrub survives exclusion."""
+    import shutil
+    from brill_brain.sessions import ingest as singest, store as sstore
+
+    x_txt = "Our depot road is Wattlebridge"
+    t1 = "2026-09-01T10:01:00Z"
+    empty = tmp_path / "empty_roots"
+
+    # 1) Forget BOTH twins of [X, X] -> restore [X., X] -> 0 turns in get, search, post-sync SQL, and raw bytes!
+    for kind in ("idless", "dup_id"):
+        def _m(txt: str) -> dict:
+            d = {"role": "user", "content": txt, "timestamp": t1}
+            if kind == "dup_id":
+                d["id"] = "dup"
+            return d
+
+        inst_bak = tmp_path / f"both_bak_{kind}"
+        store.init_instance(inst_bak, name=f"both_bak_{kind}", scope="personal", record_sessions=True)
+        jbak = tmp_path / f"both_jbak_{kind}.jsonl"
+        jbak.write_text(
+            json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(f"{x_txt}."), _m(x_txt)]}) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst_bak, jbak)
+
+        inst = tmp_path / f"both_live_{kind}"
+        store.init_instance(inst, name=f"both_live_{kind}", scope="personal", record_sessions=True)
+        j1 = tmp_path / f"both_j1_{kind}.jsonl"
+        j1.write_text(
+            json.dumps({"harness": "import", "session_id": "tw", "started_at": t1, "messages": [_m(x_txt), _m(x_txt)]}) + "\n",
+            encoding="utf-8",
+        )
+        import_sessions_jsonl(inst, j1)
+        ledger.remember(inst, key="depot.r1", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#1")
+        ledger.remember(inst, key="depot.r2", value="Wattlebridge", space="personal", confirmed=True, source_kind="session", source_location="import:tw#2")
+        ledger.forget(inst, "depot.r1", space="personal")
+        ledger.forget(inst, "depot.r2", space="personal")
+
+        for suf in ("-wal", "-shm"):
+            p = inst / f"sessions.sqlite3{suf}"
+            if p.exists():
+                p.unlink()
+        shutil.copy2(inst_bak / "sessions.sqlite3", inst / "sessions.sqlite3")
+        got = get_session(inst, "import:tw")
+        assert (not got["found"]) or (got["item"]["messages"] == [] and "Wattlebridge" not in got["item"]["title"])
+        assert search_sessions(inst, "Wattlebridge") == []
+        sstore.sync_sessions(inst, roots=sstore.SessionRoots(empty, empty, empty, empty))
+        assert sessions_query(inst, "SELECT content FROM messages")["rows"] == []
+        assert b"Wattlebridge" not in (inst / "sessions.sqlite3").read_bytes()
+
+    # 2) Interrupted sync during excluded-session scan persists pending_physical_scrub and heals to 0 bytes on retry.
+    inst3 = tmp_path / "interrupt_sync"
+    store.init_instance(inst3, name="interrupt_sync", scope="personal", record_sessions=True)
+    j3 = tmp_path / "j3.jsonl"
+    j3.write_text(
+        json.dumps({"harness": "import", "session_id": "sec", "started_at": t1, "cwd": "/tmp/allowed",
+                    "messages": [{"role": "user", "content": "UnicornCobaltToken9911"}]}) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(inst3, j3)
+    bak3 = tmp_path / "bak3.sqlite3"
+    shutil.copy2(inst3 / "sessions.sqlite3", bak3)
+    ledger.forget(inst3, "import:sec", space="personal")
+    for suf in ("-wal", "-shm"):
+        p = inst3 / f"sessions.sqlite3{suf}"
+        if p.exists():
+            p.unlink()
+    shutil.copy2(bak3, inst3 / "sessions.sqlite3")
+    (inst3 / "brain.toml").write_text((inst3 / "brain.toml").read_text() + '\nexclude_cwd_prefixes = ["/tmp/forbidden"]\n', encoding="utf-8")
+
+    def _boom_excl(*_a, **_kw):
+        raise sqlite3.OperationalError("simulated interrupt during excluded scan")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(singest, "_purge_excluded_sessions_in_archive", _boom_excl)
+        import pytest as _pytest
+
+        with _pytest.raises(sqlite3.OperationalError):
+            sstore.sync_sessions(inst3, roots=sstore.SessionRoots(empty, empty, empty, empty))
+    con_chk = sstore._connect_ro(inst3)
+    try:
+        assert store.has_pending_physical_scrub(con_chk) is not None
+    finally:
+        con_chk.close()
+    res3 = sstore.sync_sessions(inst3, roots=sstore.SessionRoots(empty, empty, empty, empty))
+    assert res3["physical_scrub_complete"] is True
+    assert b"UnicornCobaltToken9911" not in (inst3 / "sessions.sqlite3").read_bytes()
+
+    # 3) Deferred matching forget target is preserved across workspace exclusion until retry forget collects its canaries.
+    inst4 = tmp_path / "defer_excl"
+    store.init_instance(inst4, name="defer_excl", scope="personal", record_sessions=True)
+    j4 = tmp_path / "j4.jsonl"
+    j4.write_text(
+        json.dumps({"harness": "import", "session_id": "t_excl", "started_at": t1, "cwd": "/tmp/forbidden",
+                    "messages": [{"role": "user", "content": "SecretCanaryAmberFox77"}]}) + "\n"
+        + json.dumps({"harness": "import", "session_id": "c_ok", "started_at": t1, "cwd": "/tmp/allowed",
+                      "messages": [{"role": "user", "content": "Copy mentions SecretCanaryAmberFox77"}]}) + "\n",
+        encoding="utf-8",
+    )
+    import_sessions_jsonl(inst4, j4)
+    with monkeypatch.context() as mp:
+        def _fail_collect(*_a, **_kw):
+            raise sqlite3.OperationalError("locked during canary collection")
+
+        mp.setattr(sstore, "collect_session_canaries", _fail_collect)
+        res_f4 = ledger.forget(inst4, "import:t_excl", space="personal", purge_sessions="matching")
+        assert res_f4["erasure_proof"]["verified_zero_bytes"] is False
+    (inst4 / "brain.toml").write_text((inst4 / "brain.toml").read_text() + '\nexclude_cwd_prefixes = ["/tmp/forbidden"]\n', encoding="utf-8")
+    sstore.sync_sessions(inst4, roots=sstore.SessionRoots(empty, empty, empty, empty))
+    assert search_sessions(inst4, "SecretCanaryAmberFox77") == []
+    res_retry4 = ledger.forget(inst4, "import:t_excl", space="personal", purge_sessions="matching")
+    assert res_retry4["erasure_proof"]["verified_zero_bytes"] is True
+    assert b"SecretCanaryAmberFox77" not in (inst4 / "sessions.sqlite3").read_bytes()
+
+

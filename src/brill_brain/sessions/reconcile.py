@@ -302,6 +302,80 @@ def _canonicalize_session_rows_for_reconcile(
     return tuples, canon_by_idx, exp_ts_list
 
 
+def _plan_shifted_twin_key_remaps(
+    messages: list[tuple[str, str, str]],
+    body_tombs: list[TurnTombstone],
+    hmac_key: bytes | None,
+    norm_ts: list[float],
+) -> tuple[dict[int, str], dict[str, set[int]]]:
+    """Plan canonical surviving twin keys and slot-swap protection when edited forgotten turns shift twins down.
+
+    Accounts for ALL erased tombstones in `body_tombs` so a twin that was itself forgotten is never treated as a
+    surviving twin, and surviving shifted twins map back onto their canonical non-erased `~2`..`~n` keys without
+    ever poisoning any tombstone's primary key.
+    """
+    erased_primary_keys = {
+        bt.primary_spec[0] for bt in body_tombs if bt.primary_spec is not None and bt.primary_spec[0]
+    } | {bt.tomb_key for bt in body_tombs if bt.tomb_key}
+    erased_alias_h16s = {al for bt in body_tombs for al in bt.alias_h16s}
+
+    remaps: dict[int, str] = {}
+    protected_by_tomb: dict[str, set[int]] = {}
+    for t in body_tombs:
+        if t.title_only or not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1]):
+            continue
+        surviving_twin_mks = [
+            mk_tw
+            for mk_tw in _exact_same_ts_twin_keys(t)
+            if mk_tw not in erased_primary_keys and _msg_key_h16(mk_tw) not in erased_alias_h16s
+        ]
+        if not surviving_twin_mks:
+            continue
+        exact_at_t1: list[int] = []
+        edited_at_t1: list[int] = []
+        for i_chk, (mk_c, role_c, cont_c) in enumerate(messages):
+            if not _at_primary_ts(t, role_c, norm_ts[i_chk]):
+                continue
+            if not _same_ts_key_family(t, mk_c, allow_same_key=True):
+                continue
+            if _turn_content_h12(role_c, cont_c) == t.primary_spec[1]:
+                exact_at_t1.append(i_chk)
+            elif (
+                not _is_protected_sibling(mk_c, role_c, norm_ts[i_chk], t, exact_content_phase=False)
+                and _text_matches_trim_hashes(cont_c, hmac_key, t.trim_hashes)
+            ):
+                edited_at_t1.append(i_chk)
+        if not exact_at_t1 or not edited_at_t1:
+            continue
+
+        if len(exact_at_t1) <= len(surviving_twin_mks):
+            protected_by_tomb[t.tomb_key] = set(exact_at_t1)
+            for idx_e, target_mk in zip(exact_at_t1, surviving_twin_mks):
+                if idx_e not in remaps and messages[idx_e][0] != target_mk:
+                    remaps[idx_e] = target_mk
+        else:
+            surviving_set = set(surviving_twin_mks)
+            already_safe: list[int] = []
+            used_targets: set[str] = set()
+            shifted: list[int] = []
+            for idx_e in exact_at_t1:
+                mk_e = messages[idx_e][0]
+                if mk_e in surviving_set and mk_e not in used_targets:
+                    already_safe.append(idx_e)
+                    used_targets.add(mk_e)
+                else:
+                    shifted.append(idx_e)
+            avail_targets = [mk_tw for mk_tw in surviving_twin_mks if mk_tw not in used_targets]
+            prot: set[int] = set(already_safe)
+            for idx_s, target_mk in zip(shifted, avail_targets):
+                prot.add(idx_s)
+                if idx_s not in remaps and messages[idx_s][0] != target_mk:
+                    remaps[idx_s] = target_mk
+            if prot:
+                protected_by_tomb[t.tomb_key] = prot
+    return remaps, protected_by_tomb
+
+
 def reconcile_turn_tombstones(
     messages: list[tuple[str, str, str]],
     tombstones: list[TurnTombstone],
@@ -339,33 +413,7 @@ def reconcile_turn_tombstones(
     primary_ts_suppressed: set[str] = set()
     orig_exact_satisfied: set[str] = set()
 
-    # Exact-twin slot swap guard (`[X@t1, X@t1, ...] -> forget #1 -> [X.@t1, X@t1, ...]`):
-    # When surviving exact same-timestamp twins (`~2`..`~n` in `sib_h8s`) shift down into `#1`'s primary key slot
-    # after `#1` is edited to `X.@t1`, protect all unchanged surviving twins (up to `len(twin_mks)`) while letting
-    # the edited `X.@t1` satisfy the tombstone in Step 3.
-    twin_slot_protected: dict[str, set[int]] = {}
-    for t in body_tombs:
-        if not (t.trim_hashes and t.primary_spec is not None and t.primary_spec[1]):
-            continue
-        twin_mks = _exact_same_ts_twin_keys(t)
-        if not twin_mks:
-            continue
-        exact_at_t1: list[int] = []
-        edited_at_t1: list[int] = []
-        for i_chk, (mk_c, role_c, cont_c) in enumerate(messages):
-            if not _at_primary_ts(t, role_c, norm_ts[i_chk]):
-                continue
-            if not _same_ts_key_family(t, mk_c, allow_same_key=True):
-                continue
-            if _turn_content_h12(role_c, cont_c) == t.primary_spec[1]:
-                exact_at_t1.append(i_chk)
-            elif (
-                not _is_protected_sibling(mk_c, role_c, norm_ts[i_chk], t, exact_content_phase=False)
-                and _text_matches_trim_hashes(cont_c, hmac_key, t.trim_hashes)
-            ):
-                edited_at_t1.append(i_chk)
-        if 1 <= len(exact_at_t1) <= len(twin_mks) and len(edited_at_t1) >= 1:
-            twin_slot_protected[t.tomb_key] = set(exact_at_t1)
+    _remaps, twin_slot_protected = _plan_shifted_twin_key_remaps(messages, body_tombs, hmac_key, norm_ts)
 
     for idx, (mk, role, content) in enumerate(messages):
         mk_h16 = _msg_key_h16(mk)
