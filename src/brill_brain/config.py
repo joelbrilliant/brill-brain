@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from brill_brain import BrillBrainError
+
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 FACT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$")
 DEFAULT_INSTANCE_DIR = Path.home() / "Brains" / "my-ledger"
@@ -34,7 +36,7 @@ def default_ledger_name(principal: str = "") -> str:
     return "my-ledger"
 
 
-class ConfigError(Exception):
+class ConfigError(BrillBrainError):
     """Raised when brain.toml or workspace.toml is missing or invalid."""
 
 
@@ -79,8 +81,6 @@ class BrainConfig:
     allow_agent_writes: bool = True
     sessions: SessionConfig = field(default_factory=SessionConfig)
     scope: Literal["personal", "work", "shared"] = "shared"
-    local_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    generic_stoplist: frozenset[str] = frozenset()
     semantic: SemanticConfig = field(default_factory=SemanticConfig)
     capture: CaptureConfig = field(default_factory=CaptureConfig)
 
@@ -378,28 +378,6 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
         include_cwd_prefixes=_cwd_prefix_list_opt(sess, "include_cwd_prefixes"),
     )
 
-    ret_raw = raw.get("retrieval")
-    if ret_raw is not None and not isinstance(ret_raw, dict):
-        raise ConfigError(f"{path}: [retrieval] must be a TOML table")
-    ret = ret_raw or {}
-    aliases: dict[str, tuple[str, ...]] = {}
-    aliases_raw = ret.get("local_aliases")
-    if aliases_raw is not None:
-        if not isinstance(aliases_raw, dict):
-            raise ConfigError(f"{path}: [retrieval.local_aliases] must be a TOML table")
-        for k, vals in aliases_raw.items():
-            if not isinstance(k, str) or not k.strip() or not isinstance(vals, list):
-                raise ConfigError(f"{path}: retrieval.local_aliases entries must map string -> list[str]")
-            clean_vals = tuple(str(v).strip() for v in vals if isinstance(v, str) and v.strip())
-            if clean_vals:
-                aliases[k.strip().lower()] = clean_vals
-    stop_raw = ret.get("generic_stoplist")
-    stoplist: frozenset[str] = frozenset()
-    if stop_raw is not None:
-        if not isinstance(stop_raw, list) or not all(isinstance(x, str) for x in stop_raw):
-            raise ConfigError(f"{path}: retrieval.generic_stoplist must be a list of strings")
-        stoplist = frozenset(x.strip().lower() for x in stop_raw if x.strip())
-
     sem_raw = raw.get("semantic")
     if sem_raw is not None and not isinstance(sem_raw, dict):
         raise ConfigError(f"{path}: [semantic] must be a TOML table")
@@ -456,8 +434,6 @@ def load_config(instance_dir: str | Path) -> BrainConfig:
         allow_agent_writes=allow_writes,
         sessions=sessions,
         scope=raw_scope,  # type: ignore[arg-type]
-        local_aliases=aliases,
-        generic_stoplist=stoplist,
         semantic=semantic_cfg,
         capture=capture_cfg,
     )

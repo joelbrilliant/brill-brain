@@ -19,6 +19,7 @@ from pathlib import Path
 
 from urllib.parse import quote
 
+from brill_brain import BrillBrainError
 from brill_brain.config import FACT_KEY_RE, BrainConfig, load_config, sanitize_name
 from brill_brain.store import (
     add_pending_session_scrub_in_tx,
@@ -85,7 +86,7 @@ VALID_RECORD_STATUSES = (*WRITABLE_RECORD_STATUSES, "forgotten")
 RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
-class LedgerError(Exception):
+class LedgerError(BrillBrainError):
     """Raised on validation, policy, conflict, or not-found errors."""
 
 

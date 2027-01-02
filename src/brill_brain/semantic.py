@@ -16,16 +16,15 @@ import json
 import math
 import re
 import threading
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from brill_brain import BrillBrainError
 from brill_brain.config import SemanticConfig
 
 
-class SemanticPluginError(Exception):
+class SemanticPluginError(BrillBrainError):
     """Raised when an explicitly requested local semantic backend cannot load."""
 
 
@@ -66,6 +65,19 @@ class SemanticHook(Protocol):
         cache_tag: str | None = None,
     ) -> list[tuple[str, float]]:
         return []
+
+    def rank_cached_if_hit(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        top_k: int,
+        *,
+        cache_tag: str,
+    ) -> list[tuple[str, float]] | None:
+        if self._embedder is None or not hasattr(self._embedder, "rank_cached_if_hit"):
+            return None
+        return self._embedder.rank_cached_if_hit(vault_key, write_seq, query, top_k, cache_tag=cache_tag)
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
         return None
@@ -112,6 +124,19 @@ class NoOpSemanticHook:
         cache_tag: str | None = None,
     ) -> list[tuple[str, float]]:
         return []
+
+    def rank_cached_if_hit(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        top_k: int,
+        *,
+        cache_tag: str,
+    ) -> list[tuple[str, float]] | None:
+        if self._embedder is None or not hasattr(self._embedder, "rank_cached_if_hit"):
+            return None
+        return self._embedder.rank_cached_if_hit(vault_key, write_seq, query, top_k, cache_tag=cache_tag)
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
         return None
@@ -363,7 +388,7 @@ class PotionEmbedder:
         self._np = np
         self._tok = _load_hf_tokenizer(root / "tokenizer.json")
         with safe_open(str(root / "model.safetensors"), framework="numpy") as fh:
-            self._emb = fh.get_tensor("embeddings").astype(np.float32)
+            self._emb = fh.get_tensor("embeddings").astype(np.float32, copy=False)
         self._dim = int(self._emb.shape[1])
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, int, str], tuple[list[str], Any]] = {}
@@ -484,13 +509,61 @@ class PotionEmbedder:
     def _encode_batch(self, texts: list[str]) -> Any:
         np = self._np
         out = np.zeros((len(texts), self._dim), dtype=np.float32)
+        emb = self._emb
+        add_reduce = np.add.reduce
         for idx, enc in enumerate(self._tok.encode_batch([str(t or "") for t in texts], add_special_tokens=False)):
-            if enc.ids:
-                vec = self._emb[enc.ids].mean(axis=0)
-                norm = float(np.linalg.norm(vec))
-                if norm > 1e-12:
-                    out[idx] = vec / norm
+            ids = enc.ids
+            if ids:
+                add_reduce(emb[ids], axis=0, out=out[idx])
+        norms = np.linalg.norm(out, axis=1, keepdims=True)
+        np.divide(out, norms, out=out, where=norms > 1e-12)
         return out
+
+    def _score_matrix(
+        self,
+        vault_key: str,
+        query: str,
+        ids: list[str],
+        mat: Any,
+        top_k: int,
+    ) -> list[tuple[str, float]]:
+        np = self._np
+        qv = self._encode_one(query)
+        adapter_W = self._load_vault_adapter(vault_key)
+        if adapter_W is not None:
+            proj = qv @ adapter_W
+            pnorm = float(np.linalg.norm(proj))
+            if pnorm > 1e-12:
+                qv = proj / pnorm
+        sims = mat @ qv
+        if top_k < len(sims) and hasattr(np, "argpartition"):
+            part = np.argpartition(-sims, top_k - 1)[:top_k]
+            order = sorted((int(i) for i in part), key=lambda idx: (-float(sims[idx]), idx))
+        else:
+            order = [int(i) for i in np.argsort(-sims)[:top_k]]
+        return [(ids[i], float(sims[i])) for i in order]
+
+    def rank_cached_if_hit(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        top_k: int,
+        *,
+        cache_tag: str,
+    ) -> list[tuple[str, float]] | None:
+        """Score directly against the cached matrix on exact key match without rebuilding item payloads."""
+        if top_k <= 0 or not cache_tag:
+            return None
+        ckey = (vault_key, write_seq, cache_tag)
+        with self._lock:
+            cached = self._cache.get(ckey)
+        if cached is None:
+            return None
+        ids, mat = cached
+        if not ids:
+            return []
+        return self._score_matrix(vault_key, query, ids, mat, min(top_k, len(ids)))
 
     def rank_scored(
         self,
@@ -504,7 +577,6 @@ class PotionEmbedder:
     ) -> list[tuple[str, float]]:
         if not items or top_k <= 0:
             return []
-        np = self._np
         ids = [it[0] for it in items]
         digest = cache_tag if cache_tag is not None else _items_cache_digest(items)
         ckey = (vault_key, write_seq, digest)
@@ -520,16 +592,7 @@ class PotionEmbedder:
                     if len(self._cache) >= 16:
                         self._cache.clear()
                     self._cache[ckey] = (ids, mat)
-        qv = self._encode_one(query)
-        adapter_W = self._load_vault_adapter(vault_key)
-        if adapter_W is not None:
-            proj = qv @ adapter_W
-            pnorm = float(np.linalg.norm(proj))
-            if pnorm > 1e-12:
-                qv = proj / pnorm
-        sims = mat @ qv
-        order = np.argsort(-sims)[:top_k]
-        return [(ids[int(i)], float(sims[int(i)])) for i in order]
+        return self._score_matrix(vault_key, query, ids, mat, min(top_k, len(ids)))
 
     def rank(
         self,
@@ -583,6 +646,9 @@ class OllamaEmbedder:
     def _embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        import urllib.error
+        import urllib.request
+
         payload = json.dumps({"model": self._model, "input": texts}).encode("utf-8")
         req = urllib.request.Request(
             self._endpoint,
@@ -730,6 +796,19 @@ class ConfiguredSemanticHook:
         ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
         return [(cid, None) for cid in ranked_ids]
 
+    def rank_cached_if_hit(
+        self,
+        vault_key: str,
+        write_seq: int,
+        query: str,
+        top_k: int,
+        *,
+        cache_tag: str,
+    ) -> list[tuple[str, float]] | None:
+        if self._embedder is None or not hasattr(self._embedder, "rank_cached_if_hit"):
+            return None
+        return self._embedder.rank_cached_if_hit(vault_key, write_seq, query, top_k, cache_tag=cache_tag)
+
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
         if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):
             self._embedder.clear_vault_cache(vault_key)
@@ -745,7 +824,7 @@ class ConfiguredSemanticHook:
 
 
 _HOOK_CACHE_LOCK = threading.Lock()
-_HOOK_CACHE: dict[SemanticConfig, ConfiguredSemanticHook] = {}
+_HOOK_CACHE: dict[tuple[SemanticConfig, bool, bool], ConfiguredSemanticHook] = {}
 
 
 def clear_semantic_cache(vault_key: str | None = None) -> None:
@@ -759,28 +838,38 @@ def clear_semantic_cache(vault_key: str | None = None) -> None:
                 hook.clear_vault_cache(vault_key)
 
 
-def load_semantic_hook(cfg: SemanticConfig) -> ConfiguredSemanticHook | None:
+def load_semantic_hook(
+    cfg: SemanticConfig,
+    *,
+    load_embedder: bool = True,
+    load_verifier: bool = True,
+) -> ConfiguredSemanticHook | None:
     """Instantiate (and cache) the configured local semantic hook, or return None if disabled."""
     if not cfg.enabled:
         return None
-    if cfg.verifier == "none" and cfg.embedder == "none":
+    want_verifier = bool(load_verifier and cfg.verifier != "none")
+    want_embedder = bool(load_embedder and cfg.embedder != "none")
+    if not want_verifier and not want_embedder:
         return None
+    ckey = (cfg, want_embedder, want_verifier)
     with _HOOK_CACHE_LOCK:
-        cached = _HOOK_CACHE.get(cfg)
+        cached = _HOOK_CACHE.get(ckey)
     if cached is not None:
         return cached
 
     verifier: Any = None
-    if cfg.verifier == "onnx_squad2":
-        verifier = OnnxSquad2Verifier(cfg.verifier_model)
-    elif cfg.verifier == "torch_squad2":
-        verifier = TorchSquad2Verifier(cfg.verifier_model)
+    if want_verifier:
+        if cfg.verifier == "onnx_squad2":
+            verifier = OnnxSquad2Verifier(cfg.verifier_model)
+        elif cfg.verifier == "torch_squad2":
+            verifier = TorchSquad2Verifier(cfg.verifier_model)
 
     embedder: Any = None
-    if cfg.embedder == "potion":
-        embedder = PotionEmbedder(cfg.embedder_model or "minishlab/potion-base-8M")
-    elif cfg.embedder == "ollama":
-        embedder = OllamaEmbedder(cfg.embedder_model or "nomic-embed-text", base_url=cfg.ollama_url)
+    if want_embedder:
+        if cfg.embedder == "potion":
+            embedder = PotionEmbedder(cfg.embedder_model or "minishlab/potion-base-8M")
+        elif cfg.embedder == "ollama":
+            embedder = OllamaEmbedder(cfg.embedder_model or "nomic-embed-text", base_url=cfg.ollama_url)
 
     hook = ConfiguredSemanticHook(
         verifier=verifier,
@@ -790,5 +879,5 @@ def load_semantic_hook(cfg: SemanticConfig) -> ConfiguredSemanticHook | None:
         top_k=cfg.top_k,
     )
     with _HOOK_CACHE_LOCK:
-        _HOOK_CACHE[cfg] = hook
+        _HOOK_CACHE[ckey] = hook
     return hook

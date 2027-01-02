@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from brill_brain import __version__, mcp_server
+from brill_brain import BrillBrainError, __version__, mcp_server
 from brill_brain.store import DB_FILENAME, StoreError, db_path, reject_vault_symlinks, utc_now
 
 CLIENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -42,7 +42,7 @@ DEFAULT_AUTH_FAIL_LIMIT = (20, 300.0)   # 20 failed auth attempts per 5 min per 
 DEFAULT_CALL_LIMIT = (180, 60.0)        # 180 calls per minute per client
 
 
-class HttpServerError(Exception):
+class HttpServerError(BrillBrainError):
     """Raised when HTTP MCP configuration or auth setup is invalid."""
 
 

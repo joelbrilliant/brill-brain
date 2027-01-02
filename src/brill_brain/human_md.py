@@ -28,6 +28,8 @@ import time
 import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+
+from brill_brain import BrillBrainError
 from pathlib import Path
 from typing import Any
 
@@ -126,7 +128,7 @@ _STANDING_EXCLUDED_STATUSES = frozenset({
 _ITEM_BLOCK_RE = re.compile(r"^<!--\s*brill-brain:item\s*-->$")
 
 
-class EditConflictError(Exception):
+class EditConflictError(BrillBrainError):
     """Raised when live SQLite version/hash drifted since export-md or a target was tombstoned."""
 
 

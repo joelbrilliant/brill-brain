@@ -6,6 +6,7 @@ reconcile.py, ledger.py, gate.py, search.py, human_md.py, and vaults.py.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
@@ -16,6 +17,8 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
+
+from brill_brain import BrillBrainError
 
 Space = Literal["personal", "work", "general"]
 VaultScope = Literal["personal", "work"]
@@ -170,7 +173,7 @@ _WEEK_DEICTIC_RES = (
 )
 
 
-class TruthValidationError(ValueError):
+class TruthValidationError(BrillBrainError, ValueError):
     """Raised when an event, timestamp, ID, or enum fails strict validation."""
 
 
@@ -275,42 +278,78 @@ def slot_bag_tombstone_hash(slot: str | None) -> str | None:
     return normalize_content_hash("slotbag:" + "|".join(parts))
 
 
-_CURRENCY_CHARS: str = "".join(
-    chr(cp)
-    for rng in (range(0x10000), range(0x11000, 0x1F000))
-    for cp in rng
-    if unicodedata.category(chr(cp)) == "Sc"
-)
-_CURR_RE_CLS: str = "[" + re.escape(_CURRENCY_CHARS) + "]"
 _CJK_THAI_CLS: str = r"\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f"
-_CJK_THAI_CHAR_RE = re.compile(rf"^[{_CJK_THAI_CLS}]$", re.UNICODE)
 _WORD_NON_CJK_CLS: str = rf"[^\W_{_CJK_THAI_CLS}]"
 _NUM_UNIT_SYMBOL_CHARS: str = "%\u00b0\u2030\u2031\u2103\u2109\u5186\u5143\u5713\uc6d0\u92ad\u5206\u4e07\u5104\u5146\u5ea6"
-_NUM_UNIT_SYM_CLS: str = "[" + re.escape(_NUM_UNIT_SYMBOL_CHARS) + "]"
-_NUM_UNIT_TAIL: str = rf"(?:{_NUM_UNIT_SYM_CLS}|{_CURR_RE_CLS}|{_WORD_NON_CJK_CLS})*"
 
-_PHRASE_TOK_RE = re.compile(
-    rf"(?<!{_WORD_NON_CJK_CLS})(?<![+\-\u2212])(?:[a-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212]+(?:[a-z]{{0,3}}{_CURR_RE_CLS})?\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
-    + rf"|(?<!{_WORD_NON_CJK_CLS})(?:[a-z]{{0,3}}{_CURR_RE_CLS})\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
-    + rf"|(?<!{_WORD_NON_CJK_CLS})\d+(?:[.,]\d+)*{_NUM_UNIT_TAIL}"
-    + rf"|[{_CJK_THAI_CLS}]"
-    + rf"|{_WORD_NON_CJK_CLS}+(?:\+\+|#)?",
-    re.UNICODE,
-)
 
-_LEAD_SIGN_NUM_RE = re.compile(
-    rf"(?:(?<!{_WORD_NON_CJK_CLS})-|[+\u2212]|(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})?[+\-\u2212]+(?:[A-Za-z]{{0,3}}{_CURR_RE_CLS})|[A-Za-z]{{0,3}}{_CURR_RE_CLS}[+\-\u2212]+|{_CURR_RE_CLS}|\d[.,])$",
-    re.UNICODE,
-)
-_LEAD_SIGN_CURR_RE = re.compile(
-    rf"(?:(?<!{_WORD_NON_CJK_CLS})-|[+\u2212]|[+\-\u2212][A-Za-z]{{1,3}}|[A-Za-z])$",
-    re.UNICODE,
-)
-_LEAD_CURR_PREFIX_NUM_RE = re.compile(rf"^[A-Za-z]{{1,3}}{_CURR_RE_CLS}\d", re.UNICODE)
+@functools.lru_cache(maxsize=1)
+def _phrase_tables() -> tuple[
+    str,
+    re.Pattern[str],
+    re.Pattern[str],
+    re.Pattern[str],
+    re.Pattern[str],
+]:
+    """Lazily compute Unicode currency classes & phrase regexes on first erasure/tokenization use."""
+    currency_chars = "".join(
+        chr(cp)
+        for rng in (range(0x10000), range(0x11000, 0x1F000))
+        for cp in rng
+        if unicodedata.category(chr(cp)) == "Sc"
+    )
+    curr_re_cls = "[" + re.escape(currency_chars) + "]"
+    num_unit_sym_cls = "[" + re.escape(_NUM_UNIT_SYMBOL_CHARS) + "]"
+    num_unit_tail = rf"(?:{num_unit_sym_cls}|{curr_re_cls}|{_WORD_NON_CJK_CLS})*"
+    phrase_tok_re = re.compile(
+        rf"(?<!{_WORD_NON_CJK_CLS})(?<![+\-\u2212])(?:[a-z]{{0,3}}{curr_re_cls})?[+\-\u2212]+(?:[a-z]{{0,3}}{curr_re_cls})?\d+(?:[.,]\d+)*{num_unit_tail}"
+        + rf"|(?<!{_WORD_NON_CJK_CLS})(?:[a-z]{{0,3}}{curr_re_cls})\d+(?:[.,]\d+)*{num_unit_tail}"
+        + rf"|(?<!{_WORD_NON_CJK_CLS})\d+(?:[.,]\d+)*{num_unit_tail}"
+        + rf"|[{_CJK_THAI_CLS}]"
+        + rf"|{_WORD_NON_CJK_CLS}+(?:\+\+|#)?",
+        re.UNICODE,
+    )
+    lead_sign_num_re = re.compile(
+        rf"(?:(?<!{_WORD_NON_CJK_CLS})-|[+\u2212]|(?:[A-Za-z]{{0,3}}{curr_re_cls})?[+\-\u2212]+(?:[A-Za-z]{{0,3}}{curr_re_cls})|[A-Za-z]{{0,3}}{curr_re_cls}[+\-\u2212]+|{curr_re_cls}|\d[.,])$",
+        re.UNICODE,
+    )
+    lead_sign_curr_re = re.compile(
+        rf"(?:(?<!{_WORD_NON_CJK_CLS})-|[+\u2212]|[+\-\u2212][A-Za-z]{{1,3}}|[A-Za-z])$",
+        re.UNICODE,
+    )
+    lead_curr_prefix_num_re = re.compile(rf"^[A-Za-z]{{1,3}}{curr_re_cls}\d", re.UNICODE)
+    return (currency_chars, phrase_tok_re, lead_sign_num_re, lead_sign_curr_re, lead_curr_prefix_num_re)
+
+
+def __getattr__(name: str) -> object:
+    if name in ("_CURRENCY_CHARS", "_CURR_RE_CLS", "_PHRASE_TOK_RE", "_LEAD_SIGN_NUM_RE", "_LEAD_SIGN_CURR_RE", "_LEAD_CURR_PREFIX_NUM_RE"):
+        c_chars, p_re, lsn_re, lsc_re, lcp_re = _phrase_tables()
+        vals = {
+            "_CURRENCY_CHARS": c_chars,
+            "_CURR_RE_CLS": "[" + re.escape(c_chars) + "]",
+            "_PHRASE_TOK_RE": p_re,
+            "_LEAD_SIGN_NUM_RE": lsn_re,
+            "_LEAD_SIGN_CURR_RE": lsc_re,
+            "_LEAD_CURR_PREFIX_NUM_RE": lcp_re,
+        }
+        globals().update(vals)
+        return vals[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _is_cjk_or_thai(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        0x3040 <= o <= 0x30FF
+        or 0x3400 <= o <= 0x4DBF
+        or 0x4E00 <= o <= 0x9FFF
+        or 0xAC00 <= o <= 0xD7AF
+        or 0x0E00 <= o <= 0x0E7F
+    )
 
 
 def _is_non_cjk_word_char(ch: str) -> bool:
-    return bool(ch and (ch == "_" or (ch.isalnum() and not _CJK_THAI_CHAR_RE.match(ch))))
+    return bool(ch and (ch == "_" or (ch.isalnum() and not _is_cjk_or_thai(ch))))
 
 
 def is_long_unbounded_identifier(collapsed: str) -> bool:
@@ -328,14 +367,15 @@ def canary_boundary_ok(prefix: str, suffix: str, collapsed: str) -> bool:
     """Single source of truth for numeric, currency, sign, decimal, CJK/unspaced, unit, and operator canary boundaries (str & bytes)."""
     if not collapsed:
         return True
+    _, _, lead_sign_num_re, lead_sign_curr_re, lead_curr_prefix_num_re = _phrase_tables()
     c0 = collapsed[0]
     if prefix:
         p_last = prefix[-1]
         if c0.isascii() and c0.isdigit():
-            if _is_non_cjk_word_char(p_last) or _LEAD_SIGN_NUM_RE.search(prefix):
+            if _is_non_cjk_word_char(p_last) or lead_sign_num_re.search(prefix):
                 return False
         elif unicodedata.category(c0) == "Sc":
-            if _LEAD_SIGN_CURR_RE.search(prefix):
+            if lead_sign_curr_re.search(prefix):
                 return False
         elif c0 in "+-\u2212":
             if (
@@ -347,8 +387,8 @@ def canary_boundary_ok(prefix: str, suffix: str, collapsed: str) -> bool:
         elif _is_non_cjk_word_char(c0):
             if _is_non_cjk_word_char(p_last):
                 return False
-            if _LEAD_CURR_PREFIX_NUM_RE.match(collapsed) and (
-                p_last in "+-\u2212" or _LEAD_SIGN_CURR_RE.search(prefix)
+            if lead_curr_prefix_num_re.match(collapsed) and (
+                p_last in "+-\u2212" or lead_sign_curr_re.search(prefix)
             ):
                 return False
     c_end = collapsed[-1]
@@ -425,7 +465,7 @@ def phrase_tokens(text: str | None) -> list[str]:
     """Normalize text to lowercase Unicode word/digit tokens (splitting CJK chars and alpha/digit boundaries)."""
     if not text:
         return []
-    return _PHRASE_TOK_RE.findall(str(text).casefold())
+    return _phrase_tables()[1].findall(str(text).casefold())
 
 
 TRIVIAL_SCALAR_HASHES: frozenset[str] = frozenset(
@@ -683,7 +723,7 @@ class EvaluatedTruth:
 
 
 def _json_list(raw: object) -> list[str]:
-    if not raw:
+    if not raw or raw == "[]":
         return []
     if isinstance(raw, list):
         return [str(x) for x in raw if x is not None and str(x).strip()]

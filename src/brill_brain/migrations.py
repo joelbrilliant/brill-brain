@@ -5,11 +5,11 @@ import os
 import sqlite3
 from pathlib import Path
 
-from brill_brain import SCHEMA_VERSION
+from brill_brain import BrillBrainError, SCHEMA_VERSION
 from brill_brain.truth import normalize_content_hash
 
 
-class MigrationError(Exception):
+class MigrationError(BrillBrainError):
     """Raised when a ledger cannot be safely migrated to schema v2."""
 
 

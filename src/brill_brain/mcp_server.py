@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import shlex
 import sys
-import traceback
 from pathlib import Path
 
 from brill_brain import __version__, search
@@ -331,6 +330,8 @@ def serve(instance_dir: str | Path, stdin=None, stdout=None) -> int:
         try:
             resp, protocol = dispatch(inst, msg, protocol)
         except Exception:
+            import traceback
+
             traceback.print_exc(file=sys.stderr)
             resp = _err(msg.get("id") if isinstance(msg, dict) else None, -32603, "Internal error")
         if resp is not None:

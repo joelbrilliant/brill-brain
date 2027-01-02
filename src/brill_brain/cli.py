@@ -4,17 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import secrets
 import sys
 from pathlib import Path
 
-from brill_brain import __version__, adapter, doctor, http_server, ledger, mcp_server, migrations, search, setup_cmd
-from brill_brain.config import ConfigError, default_ledger_name, render_agent_snippet, resolve_instance, sanitize_name
-from brill_brain.connect import HARNESSES, ConnectError, connect_all
-from brill_brain.semantic import SemanticPluginError
-from brill_brain.sessions.store import import_sessions_jsonl, search_sessions, sessions_status, sync_sessions
-from brill_brain.store import StoreError, backup_instance, init_instance, utc_now
-from brill_brain.truth import MemoryEvent, TruthValidationError
+from brill_brain import BrillBrainError, __version__
+
+_CONNECT_HARNESSES = ("codex", "antigravity", "t3", "cursor", "claude", "gemini", "hermes", "grok")
 
 
 def _out(data, *, as_json: bool = False) -> None:
@@ -360,7 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     ssp.add_argument("--json", action="store_true", dest="as_json")
 
     sp = sub.add_parser("connect", help="Connect or disconnect local agent harnesses via MCP.")
-    sp.add_argument("target", choices=["all", *HARNESSES])
+    sp.add_argument("target", choices=["all", *_CONNECT_HARNESSES])
     sp.add_argument("--instance")
     sp.add_argument("--remove", action="store_true")
     sp.add_argument("--yes", action="store_true", help="Apply changes (without --yes, shows dry-run plan).")
@@ -400,16 +395,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if not raw_argv:
+        _out(_welcome_text(), as_json=False)
+        return 0
+    if raw_argv == ["--version"]:
+        print(f"brill-brain {__version__}")
+        return 0
     parser = build_parser()
-    ns = parser.parse_args(argv)
+    ns = parser.parse_args(raw_argv)
     if not ns.cmd:
         _out(_welcome_text(), as_json=False)
         return 0
     try:
         if ns.cmd == "serve":
+            from brill_brain import mcp_server
+            from brill_brain.config import resolve_instance
+
             return mcp_server.serve(resolve_instance(ns.instance))
 
         if ns.cmd == "serve-http":
+            from brill_brain import http_server
+            from brill_brain.config import resolve_instance
+
             if ns.init_token:
                 if not ns.auth_file:
                     raise http_server.HttpServerError("--auth-file is required with --init-token")
@@ -430,6 +438,9 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if ns.cmd == "init":
+            from brill_brain.config import default_ledger_name, resolve_instance, sanitize_name
+            from brill_brain.store import init_instance
+
             env_inst = os.environ.get("BRILL_BRAIN_INSTANCE", "").strip()
             if ns.instance:
                 inst = resolve_instance(ns.instance)
@@ -452,6 +463,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "setup":
+            from brill_brain import setup_cmd
+
             res = setup_cmd.run_setup(
                 name=ns.name,
                 base_dir=ns.base_dir,
@@ -467,12 +480,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             return 0 if res["status"] in ("verified", "restart_required", "partial") else 1
 
+        from brill_brain.config import resolve_instance
+
         inst = resolve_instance(getattr(ns, "instance", None))
 
         if ns.cmd == "migrate":
+            from brill_brain import migrations
+
             res = migrations.migrate_instance(inst, backup=not ns.no_backup)
             _out(res, as_json=True)
             return 0
+
+        if ns.cmd in ("remember", "note", "correct", "forget", "settle", "resolve", "retract", "checkpoint"):
+            from brill_brain import ledger
 
         if ns.cmd == "remember":
             trigs = tuple(t.strip() for t in (ns.triggers or "").split(",") if t.strip()) if ns.triggers is not None else None
@@ -506,6 +526,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "note":
+            import secrets
+            from brill_brain.store import utc_now
+            from brill_brain.truth import MemoryEvent
+
             trigs = tuple(t.strip() for t in (ns.triggers or "").split(",") if t.strip())
             tags = tuple(t.strip() for t in (ns.tags or "").split(",") if t.strip())
             eff_note_space = ledger.resolve_instance_space(inst, project_id=ns.project, explicit_space=ns.space)
@@ -610,6 +634,9 @@ def main(argv: list[str] | None = None) -> int:
             _out(res, as_json=True)
             return 0
 
+        if ns.cmd in ("recall", "preview", "toc", "brief", "search", "fact-get", "query", "get"):
+            from brill_brain import search
+
         if ns.cmd == "recall":
             res = search.recall(
                 inst,
@@ -644,6 +671,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if ns.cmd == "capture":
             from brill_brain.capture import capture_turn
+            from brill_brain.store import StoreError
 
             raw_text = ns.text
             if raw_text is None or raw_text == "-":
@@ -794,12 +822,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if ns.cmd == "sessions":
             if ns.sessions_cmd == "sync":
+                from brill_brain.sessions.store import sync_sessions
+
                 res = sync_sessions(inst, force=ns.force)
             elif ns.sessions_cmd == "status":
+                from brill_brain.sessions.store import sessions_status
+
                 res = sessions_status(inst)
             elif ns.sessions_cmd == "search":
+                from brill_brain.sessions.store import search_sessions
+
                 res = {"query": ns.query, "sessions": search_sessions(inst, ns.query, limit=ns.limit)}
             elif ns.sessions_cmd == "import":
+                from brill_brain.sessions.store import import_sessions_jsonl
+
                 res = import_sessions_jsonl(
                     inst,
                     ns.file,
@@ -809,8 +845,12 @@ def main(argv: list[str] | None = None) -> int:
                     default_session_id=ns.session_id,
                 )
             elif ns.sessions_cmd == "feedback":
+                from brill_brain import adapter
+
                 res = adapter.record_session_feedback(inst, ns.query, ns.session_id)
             elif ns.sessions_cmd == "adapt":
+                from brill_brain import adapter
+
                 if ns.reset:
                     removed = adapter.remove_vault_potion_adapter(inst)
                     res = {"reset": True, "removed": removed, "instance": str(inst)}
@@ -823,50 +863,44 @@ def main(argv: list[str] | None = None) -> int:
                         epochs=ns.epochs,
                     )
             else:
+                from brill_brain import ledger
+
                 res = ledger.forget(inst, ns.session_id, reason=ns.reason, agent=ns.agent)
             _out(res, as_json=True)
             return 0
 
         if ns.cmd == "connect":
+            from brill_brain.connect import connect_all
+
             targets = None if ns.target == "all" else [ns.target]
             res = connect_all(inst, targets=targets, remove=ns.remove, dry_run=not ns.yes)
             _out(res, as_json=True)
             return 0 if res["overall"] in ("verified", "restart_required", "partial", "planned", "removed") else 1
 
         if ns.cmd == "doctor":
+            from brill_brain import doctor
+
             res = doctor.run_doctor(inst, smoke=ns.smoke)
             _out(res, as_json=True)
             return 0 if res["ok"] else 1
 
         if ns.cmd == "snippet":
+            from brill_brain.config import render_agent_snippet
+
             text = render_agent_snippet(inst)
             _out({"instance": str(inst), "snippet": text} if ns.as_json else text, as_json=ns.as_json)
             return 0
 
         if ns.cmd == "backup":
+            from brill_brain.store import backup_instance
+
             res = backup_instance(inst, ns.out, label=ns.label)
             _out(res, as_json=True)
             return 0
 
-    except (
-        ConfigError,
-        StoreError,
-        http_server.HttpServerError,
-        SemanticPluginError,
-        ledger.LedgerError,
-        migrations.MigrationError,
-        ConnectError,
-        TruthValidationError,
-        ValueError,
-        FileNotFoundError,
-    ) as exc:
+    except (BrillBrainError, ValueError, FileNotFoundError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
-    except Exception as exc:
-        if type(exc).__name__ == "EditConflictError":
-            print(json.dumps({"error": str(exc)}), file=sys.stderr)
-            return 1
-        raise
     return 0
 
 

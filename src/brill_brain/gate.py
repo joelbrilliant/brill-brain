@@ -12,13 +12,13 @@ import sqlite3
 import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from brill_brain import truth, wording
-from brill_brain.config import ConfigError, load_config
+from brill_brain.config import load_config
 from brill_brain.store import connect_ro, read_vault_hmac_key
 
 RecallMode = Literal["auto_turn", "explicit_recall"]
@@ -556,28 +556,6 @@ class VaultRecallResult:
     not_loaded: dict[str, int]
     latency_ms: float
 
-    def to_dict(
-        self,
-        *,
-        query: str,
-        mode: str,
-        scope: str,
-        as_of: str,
-    ) -> dict:
-        return {
-            "query": query,
-            "mode": mode,
-            "scope": scope,
-            "as_of": as_of,
-            "abstained": self.abstained,
-            "abstain_reason": self.abstain_reason,
-            "items": list(self.items),
-            "injected_text": self.injected_text,
-            "tokens_injected": self.tokens_injected,
-            "not_loaded": dict(self.not_loaded),
-            "latency_ms": round(self.latency_ms, 3),
-        }
-
 
 @dataclass(frozen=True)
 class WhFocus:
@@ -594,7 +572,6 @@ class QueryGroup:
     term: str
     lit: tuple[str, ...]
     syns: tuple[str, ...]
-    is_cap: bool = False
     is_value_like: bool = False
     is_faint: bool = False
 
@@ -602,7 +579,6 @@ class QueryGroup:
 @dataclass(frozen=True)
 class QueryAnalysis:
     raw: str
-    folded: str
     groups: tuple[QueryGroup, ...]
     whole_idents: frozenset[str]
     has_memory_cue: bool
@@ -611,7 +587,6 @@ class QueryAnalysis:
     is_plural_list: bool
     utility_kind: Literal["none", "hard", "textbook"]
     wh_focus: WhFocus
-    query_dev_ratio: float
     named_entities: frozenset[str] = frozenset()
 
 
@@ -624,7 +599,6 @@ class CandidateSurfaces:
     explicit_dotted_leaf_tokens: frozenset[str]
     predicate_tokens: frozenset[str]
     predicate_forms: frozenset[str]
-    value_tokens: frozenset[str]
     full_folded_text: str
     exact_addresses: frozenset[str]
     exact_phrases: frozenset[str]
@@ -635,11 +609,11 @@ class CandidateSurfaces:
     has_temporal: bool = False
     has_concrete_temporal: bool = False
     has_measurement: bool = False
+    text_words: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class _VaultStats:
-    schema_version: int
     fts_has_space: bool
     has_space_col: bool
     has_v2_tables: bool
@@ -664,8 +638,9 @@ class _VaultStats:
     exact_address_refs: dict[str, tuple[tuple[str, str, str], ...]]
     slot_leaf_refs: dict[str, tuple[tuple[str, str, str], ...]]
     acronym_phrases: dict[str, tuple[str, ...]]
-    spaces_present: frozenset[str]
     fts_vocab: frozenset[str]
+    vault_anchor_pool: frozenset[str] = frozenset()
+    vault_hmac_key: bytes | None = None
     alias_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
     surfaces_cache: dict[tuple[str, str, str, str, bool], CandidateSurfaces] = field(default_factory=dict)
 
@@ -920,7 +895,6 @@ def _build_vault_stats(
     leaf_refs_map: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
     acronym_map: dict[str, list[str]] = defaultdict(list)
     alias_raw_map: dict[str, list[str]] = defaultdict(list)
-    spaces_present: set[str] = set()
     fts_vocab: set[str] = set()
     prev_transition_ts = float("-inf")
     next_transition_ts = float("inf")
@@ -1092,8 +1066,6 @@ def _build_vault_stats(
 
     for frow in frows:
         fspace = str(frow["space"]) if has_space_col else "general"
-        if has_space_col:
-            spaces_present.add(fspace)
         if "epistemic" in fact_cols and str(frow["epistemic"]) == "tentative" and not include_tentative:
             continue
         if "source_id" in fact_cols and frow["source_id"] and str(frow["source_id"]) in redacted_source_ids:
@@ -1210,8 +1182,6 @@ def _build_vault_stats(
 
     for rrow in rrows:
         rspace = str(rrow["space"]) if has_space_col else "general"
-        if has_space_col:
-            spaces_present.add(rspace)
         if "epistemic" in rec_cols and str(rrow["epistemic"]) == "tentative" and not include_tentative:
             continue
         if "source_id" in rec_cols and rrow["source_id"] and str(rrow["source_id"]) in redacted_source_ids:
@@ -1311,9 +1281,10 @@ def _build_vault_stats(
         fts_vocab.update(structural_tokens)
 
     body_only_cap_values = frozenset(cap_value_candidates - structural_tokens)
+    frozen_key_prefixes = frozenset(key_prefixes)
+    frozen_project_tokens = frozenset(project_tokens)
 
     return _VaultStats(
-        schema_version=schema_ver,
         fts_has_space=fts_has_space,
         has_space_col=has_space_col,
         has_v2_tables=has_v2_tables,
@@ -1329,17 +1300,18 @@ def _build_vault_stats(
         next_transition_ts=next_transition_ts,
         n_docs=n_docs,
         df=dict(df),
-        key_prefixes=frozenset(key_prefixes),
+        key_prefixes=frozen_key_prefixes,
         key_leaf_props=frozenset(key_leaf_props),
-        project_tokens=frozenset(project_tokens),
+        project_tokens=frozen_project_tokens,
         project_titles=project_titles,
         project_doc_counts=dict(project_doc_counts),
         body_only_cap_values=body_only_cap_values,
         exact_address_refs={k: tuple(dict.fromkeys(v)) for k, v in exact_refs_map.items()},
         slot_leaf_refs={k: tuple(dict.fromkeys(v)) for k, v in leaf_refs_map.items()},
         acronym_phrases={k: tuple(v) for k, v in acronym_map.items()},
-        spaces_present=frozenset(spaces_present),
         fts_vocab=frozenset(fts_vocab),
+        vault_anchor_pool=frozen_project_tokens | frozen_key_prefixes,
+        vault_hmac_key=hmac_key_stats,
         alias_map={k: tuple(v) for k, v in alias_raw_map.items()},
     )
 
@@ -1638,7 +1610,6 @@ def analyze_query(query: str, stats: _VaultStats) -> QueryAnalysis:
                 term=cand_j,
                 lit=lit_j,
                 syns=syn_j[:12],
-                is_cap=False,
                 is_value_like=False,
                 is_faint=False,
             )
@@ -1685,14 +1656,13 @@ def analyze_query(query: str, stats: _VaultStats) -> QueryAnalysis:
                 term=primary,
                 lit=tuple(lit_list),
                 syns=tuple(extra_syns[:12]),
-                is_cap=is_cap,
                 is_value_like=is_val,
                 is_faint=is_faint,
             )
         )
 
     # Known vault anchors appearing in query (used to isolate asked attributes in wh-focus).
-    vault_anchor_pool = stats.project_tokens | stats.key_prefixes
+    vault_anchor_pool = stats.vault_anchor_pool
     wh_focus = extract_wh_focus(raw, anchor_tokens=vault_anchor_pool)
 
     # Detect utility intent + high dev-tutorial keyword ratio.
@@ -1711,7 +1681,6 @@ def analyze_query(query: str, stats: _VaultStats) -> QueryAnalysis:
 
     return QueryAnalysis(
         raw=raw,
-        folded=folded,
         groups=tuple(q_groups),
         whole_idents=whole_idents,
         has_memory_cue=has_memory_cue,
@@ -1720,7 +1689,6 @@ def analyze_query(query: str, stats: _VaultStats) -> QueryAnalysis:
         is_plural_list=is_plural_list,
         utility_kind=util_kind,
         wh_focus=wh_focus,
-        query_dev_ratio=dev_ratio,
         named_entities=_extract_query_named_entities(raw),
     )
 
@@ -1922,7 +1890,6 @@ def build_candidate_surfaces(
         explicit_dotted_leaf_tokens=frozenset(explicit_dotted_leaf_tokens),
         predicate_tokens=frozenset(predicate_tokens),
         predicate_forms=frozenset(predicate_forms),
-        value_tokens=frozenset(value_tokens),
         full_folded_text=full_folded_text,
         exact_addresses=frozenset(exact_addresses),
         exact_phrases=frozenset(exact_phrases),
@@ -1933,6 +1900,7 @@ def build_candidate_surfaces(
         has_temporal=has_temporal,
         has_concrete_temporal=has_concrete_temporal,
         has_measurement=has_measurement,
+        text_words=tuple(wording.words(wording.camel_split(cand.text or ""))),
     )
 
 
@@ -2196,7 +2164,7 @@ def _hydrate_and_evaluate_refs(
     tomb_space_ids: set[tuple[str, str]] = set()
     tomb_space_hashes: set[tuple[str, str]] = set()
     sup_rec_ids_by_space: dict[str, set[str]] = defaultdict(set)
-    hmac_key_eval = read_vault_hmac_key(con) if stats.has_v2_tables else None
+    hmac_key_eval = stats.vault_hmac_key if stats.has_v2_tables else None
     if stats.has_v2_tables and (stats.has_tombstones or stats.has_superseded_tombstones):
         if stats.has_tombstones and (rec_rows_by_id or fact_rows):
             all_ids_lower = sorted({
@@ -2817,191 +2785,38 @@ def _match_standing_trigger(cand: CandidateItem, q_analysis: QueryAnalysis) -> s
     return None
 
 
-def _evaluate_candidate(
-    cand: CandidateItem,
+@dataclass(frozen=True, slots=True)
+class _QueryEvalContext:
+    """Query + vault invariants precomputed once per recall instead of per candidate."""
+
+    q_padded: str
+    active_groups: tuple[QueryGroup, ...]
+    proj_f: str
+    ambient_df_cutoff: int
+    entity_terms: tuple[tuple[str, tuple[str, ...]], ...]
+    query_all_forms: frozenset[str]
+    wh_head_forms: frozenset[str]
+    q_raw_toks: tuple[wording.Token, ...]
+    group_idf: dict[int, float]
+    group_flood: dict[int, bool]
+    is_pref_inv: bool
+    has_self_ref: bool
+    base_pref_qualifiers: tuple[QueryGroup, ...]
+
+
+def _build_query_eval_context(
     q_analysis: QueryAnalysis,
     stats: _VaultStats,
-    *,
-    mode: RecallMode,
     project: str | None,
-    eligible_count_by_group: dict[int, int],
-    surfaces: CandidateSurfaces | None = None,
-) -> tuple[AdmittedItem | None, str | None]:
-    """Evaluate a single eligible candidate against Path S and mode-specific Stage-2 gates.
-
-    Returns (AdmittedItem, None) on admission, or (None, reject_reason) on rejection.
-    """
-    # Disputed items are strictly suppressed in auto_turn.
-    if mode == "auto_turn" and cand.status == "disputed":
-        return None, "disputed"
-
-    if surfaces is None:
-        surfaces = build_candidate_surfaces(cand, stats)
-
-    # 1. Shared Path S — Standing human safety constraints (even on utility turns!)
-    if cand.standing and cand.kind == "constraint" and cand.source_type == "user_direct":
-        matched_trig = _match_standing_trigger(cand, q_analysis)
-        if matched_trig is not None:
-            proj_f = wording.fold(project or "")
-            cand_proj_f = wording.fold(cand.project_id)
-            proj_count = stats.project_doc_counts.get(cand_proj_f, 0)
-            other_max_proj = max(
-                (
-                    cnt
-                    for pid, cnt in stats.project_doc_counts.items()
-                    if pid != cand_proj_f and pid not in _GENERIC_PROJECT_NAMES
-                ),
-                default=0,
-            )
-            cand_proj_toks = set(_split_ident(cand_proj_f))
-            explicit_other_proj_arg = bool(
-                proj_f and proj_f not in _GENERIC_PROJECT_NAMES and proj_f != cand_proj_f
-            )
-            query_names_other_proj = any(
-                (
-                    lt in stats.project_tokens
-                    and lt not in cand_proj_toks
-                    and lt not in surfaces.entity_anchors
-                    and lt not in _GENERIC_PROJECT_NAMES
-                )
-                for g in q_analysis.groups
-                if not g.is_faint
-                for lt in g.lit
-            )
-            is_dominant_workspace = bool(
-                cand_proj_f
-                and not explicit_other_proj_arg
-                and not query_names_other_proj
-                and stats.n_docs >= 25
-                and proj_count >= max(15, int(0.25 * stats.n_docs))
-                and proj_count >= 2 * other_max_proj
-            )
-            scope_ok = (
-                cand_proj_f in _GENERIC_PROJECT_NAMES
-                or is_dominant_workspace
-                or (proj_f and proj_f == cand_proj_f)
-                or any(
-                    (set(g.lit) & surfaces.entity_anchors)
-                    for g in q_analysis.groups
-                    if not g.is_faint
-                )
-            )
-            if scope_ok:
-                return (
-                    AdmittedItem(
-                        candidate=cand,
-                        score=1.0,
-                        path="S_standing",
-                        match_reason=f"standing safety rule: {matched_trig}",
-                        reason_code="standing_trigger",
-                        matched_groups=(),
-                        covered_pred_groups=(),
-                        focus_matched=True,
-                        anchored=True,
-                        is_standing=True,
-                        is_override=cand.is_override,
-                        is_disputed=(cand.status == "disputed"),
-                        pred_coverage=1.0,
-                        exact_slot_or_addr=True,
-                        veto_exempt=True,
-                        matched_pred_idf=4.0,
-                        subdomain_tokens=surfaces.subdomain_tokens,
-                    ),
-                    None,
-                )
-
-    # 2. Hard utility-task brake (mechanical transforms / greetings / haikus without memory cue)
-    if q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue:
-        return None, "utility_task"
-
-    # 3. Separate literal machine address hits (dotted key / rec-id / exact cand.id)
-    # from multi-word natural-language phrases (surfaces.exact_phrases).
-    # ONLY literal_addr_hit may override wh_focus / unmatched_named_entities and auto-admit!
-    literal_addr_hit: str | None = None
-    ov_target_fold = wording.fold(cand.overrides_target) if (cand.is_override and cand.overrides_target) else ""
-    for ident in q_analysis.whole_idents:
-        if ident in surfaces.exact_addresses:
-            is_compact_code = (
-                len(ident) >= 4
-                and any(ch.isalpha() for ch in ident)
-                and any(ch.isdigit() for ch in ident)
-            )
-            if (
-                "." in ident
-                or ident.startswith("rec-")
-                or ident == wording.fold(cand.id)
-                or (ov_target_fold and ident == ov_target_fold)
-                or is_compact_code
-            ):
-                literal_addr_hit = ident
-                break
-    q_padded = f" {wording.phrase(q_analysis.raw)} "
-    exact_phrase_hit: str | None = None
-    for ph in surfaces.exact_phrases:
-        if len(ph.split()) >= 2 and f" {ph} " in q_padded:
-            exact_phrase_hit = ph
-            break
-
-    # 4. Partition non-FAINT query groups into entity-anchor groups vs predicate groups.
-    active_groups = [g for g in q_analysis.groups if not g.is_faint]
-    if not active_groups:
-        active_groups = list(q_analysis.groups)
-
-    anchor_group_indices: list[int] = []
-    anchor_matched_terms: list[str] = []
-    non_ambient_anchor = False
-    pred_groups: list[QueryGroup] = []
+) -> _QueryEvalContext:
+    active_groups = tuple(g for g in q_analysis.groups if not g.is_faint) or q_analysis.groups
     ambient_df_cutoff = max(15, int(0.18 * stats.n_docs)) if stats.n_docs >= 25 else 0
-    for g in active_groups:
-        # Check literal/form match against this candidate's entity_anchors
-        if any(lt in surfaces.entity_anchors for lt in g.lit):
-            anchor_group_indices.append(g.index)
-            anchor_matched_terms.append(g.term)
-            if not (ambient_df_cutoff and stats.df.get(g.term, 0) >= ambient_df_cutoff):
-                non_ambient_anchor = True
-        else:
-            pred_groups.append(g)
 
-    pfx_base = cand.slot.split(".", 1)[0] if (cand.slot and "." in cand.slot) else cand.project_id
-    pfx_parts_set = {
-        pt
-        for pt in _split_ident(pfx_base)
-        if len(pt) >= 2 and pt not in _GENERIC_PROJECT_NAMES and pt not in _PERSONAL_SLOT_PREFIXES
-    }
-    has_compound_prefix_anchor = bool(
-        len(pfx_parts_set) >= 2
-        and len(set(anchor_matched_terms) & pfx_parts_set) >= 2
-    )
-    explicit_anchor = (
-        non_ambient_anchor
-        or has_compound_prefix_anchor
-        or (len(anchor_group_indices) > 0 and ambient_df_cutoff == 0)
-    )
-    proj_f = wording.fold(project or "")
-    cand_proj_f = wording.fold(cand.project_id)
-    ambient_project_anchor = bool(
-        proj_f and proj_f not in _GENERIC_PROJECT_NAMES and proj_f == cand_proj_f
-    )
-    personal_self_anchor = bool(
-        q_analysis.has_first_person
-        and (cand.space == "personal" or surfaces.is_personal_self_slot or cand_proj_f == "personal")
-        and (surfaces.is_personal_self_slot or cand_proj_f in _GENERIC_PROJECT_NAMES)
-    )
-
-    # Detect explicit named entities in the query that are completely absent from this candidate.
-    unmatched_named_entities: set[str] = set()
+    entity_terms: list[tuple[str, tuple[str, ...]]] = []
     if q_analysis.named_entities:
         group_by_term = {g.term: g for g in q_analysis.groups}
-        cand_surface_union = (
-            surfaces.entity_anchors
-            | surfaces.slot_attribute
-            | surfaces.slot_leaf_forms
-            | surfaces.predicate_tokens
-            | surfaces.predicate_forms
-        )
         for ent in q_analysis.named_entities:
-            # On large vaults, an ambient vault-wide entity (e.g. employer name in >=18% of docs) is not a rare conflict.
-            if stats.n_docs >= 25 and stats.df.get(ent, 0) >= max(15, int(0.18 * stats.n_docs)):
+            if ambient_df_cutoff and stats.df.get(ent, 0) >= ambient_df_cutoff:
                 continue
             cand_terms: list[str] = [ent, *wording.forms(ent)]
             grp = group_by_term.get(ent)
@@ -3014,181 +2829,158 @@ def _evaluate_candidate(
                 cand_terms.extend(stats.alias_map.get(ent, ()))
             if ent in stats.alias_map:
                 cand_terms.extend(stats.alias_map[ent])
-            matched_ent = False
-            for t in cand_terms:
-                if not t:
-                    continue
-                if " " not in t:
-                    if t in cand_surface_union or f" {t} " in surfaces.full_folded_text:
-                        matched_ent = True
-                        break
-                elif _phrase_present(surfaces.full_folded_text, t):
-                    matched_ent = True
-                    break
-            if not matched_ent:
-                unmatched_named_entities.add(ent)
+            entity_terms.append((ent, tuple(t for t in cand_terms if t)))
 
-    # Reject before unique-slot / E2 / E4 / E3 when query names an explicit entity absent from this candidate
-    # AND this candidate belongs to its own distinct entity anchor, personal self-slot, or unslotted personal fact.
-    if unmatched_named_entities and literal_addr_hit is None and not explicit_anchor:
-        if surfaces.entity_anchors or surfaces.is_personal_self_slot or (personal_self_anchor and cand.kind == "fact"):
-            return None, "below_gate"
-
-    # Check unique in-scope slot anchor (e.g. direct auto_turn question naming a unique key/slot leaf).
-    unique_slot_anchor = False
-    unique_slot_term: str | None = None
-    if not unmatched_named_entities or explicit_anchor:
-        for g in pred_groups:
-            if g.is_value_like:
-                continue
-            slot_hit = _match_terms_against_forms(g.lit, surfaces.slot_leaf_forms, surfaces.full_folded_text, allow_full_text_phrases=False)
-            if slot_hit is not None:
-                owners = stats.slot_leaf_refs.get(slot_hit, stats.slot_leaf_refs.get(g.term, ()))
-                same_space_owners = [o for o in owners if o[1] == cand.space]
-                if len(same_space_owners) == 1 and same_space_owners[0] == (cand.entity, cand.space, cand.id):
-                    unique_slot_anchor = True
-                    unique_slot_term = slot_hit
-                    break
-
-    # Textbook utility brake (overridden by memory cue, explicit anchor, exact addr, or personal slot in explicit_recall)
-    if q_analysis.utility_kind == "textbook" and not q_analysis.has_memory_cue:
-        allow_personal_slot = (
-            mode == "explicit_recall"
-            and (personal_self_anchor or surfaces.is_personal_self_slot)
-            and any(
-                _match_terms_against_forms(g.lit, surfaces.slot_leaf_forms, surfaces.full_folded_text, allow_full_text_phrases=False)
-                for g in pred_groups
-            )
-        )
-        if not explicit_anchor and not literal_addr_hit and not allow_personal_slot:
-            return None, "utility_task"
-
-    # 5. Match predicate groups: literal/form first, then synonyms (subject to foothold rule).
-    lit_pred_indices: list[int] = []
-    lit_pred_terms: list[str] = []
-    exact_slot_leaf_hit = False
-    matched_slot_term: str | None = None
-
-    for g in pred_groups:
-        if g.is_value_like:
-            continue
-        # Check slot_attribute strictly against slot_leaf_forms / slot exact phrases (NEVER full body!)
-        s_hit = _match_terms_against_forms(g.lit, surfaces.slot_leaf_forms, "", allow_full_text_phrases=False)
-        if s_hit is None and surfaces.exact_phrases:
-            for lt in g.lit:
-                if " " in lt and lt in surfaces.exact_phrases:
-                    s_hit = lt
-                    break
-        if s_hit is not None:
-            exact_slot_leaf_hit = True
-            if matched_slot_term is None:
-                matched_slot_term = s_hit
-            lit_pred_indices.append(g.index)
-            lit_pred_terms.append(g.term)
-            continue
-        # Check predicate_tokens / predicate_forms
-        p_hit = _match_terms_against_forms(g.lit, surfaces.predicate_forms, surfaces.full_folded_text, allow_full_text_phrases=True)
-        if p_hit is not None:
-            lit_pred_indices.append(g.index)
-            lit_pred_terms.append(g.term)
-
-    # Foothold determination: synonyms count ONLY with a foothold (or explicit_recall E4 / multi-synonym convergence).
-    has_foothold = bool(
-        literal_addr_hit is not None
-        or exact_phrase_hit is not None
-        or explicit_anchor
-        or unique_slot_anchor
-        or len(lit_pred_indices) >= 1
-        or (cand.pass_hit == "literal_and" and (explicit_anchor or len(lit_pred_indices) >= 1))
-        or (mode == "explicit_recall" and (ambient_project_anchor or personal_self_anchor))
-    )
-
-    query_all_forms: set[str] = set()
+    query_all_forms_set: set[str] = set()
+    group_idf: dict[int, float] = {}
+    group_flood: dict[int, bool] = {}
     for g in q_analysis.groups:
-        query_all_forms.add(g.term)
-        query_all_forms.update(g.lit)
-        query_all_forms.update(g.syns)
+        query_all_forms_set.add(g.term)
+        query_all_forms_set.update(g.lit)
+        query_all_forms_set.update(g.syns)
+        group_idf[g.index] = stats.idf(g.term)
+        group_flood[g.index] = stats.is_flood_generic(g.term)
 
-    unasked_non_temporal_leaf = bool(
-        surfaces.explicit_dotted_leaf_tokens
-        and ((surfaces.explicit_dotted_leaf_tokens & _NON_TEMPORAL_ATTR_LEAVES) - query_all_forms)
-        and not (surfaces.explicit_dotted_leaf_tokens & _TEMPORAL_TERMS)
+    head_tok = q_analysis.wh_focus.head_token
+    wh_head_forms: frozenset[str] = (
+        frozenset({head_tok, *wording.forms(head_tok), *wording.synonyms(head_tok)})
+        if (q_analysis.wh_focus.focus_type == "what" and head_tok)
+        else frozenset()
     )
-    has_non_temporal_pred_modifier = any(
-        not pg.is_value_like and pg.term not in _TEMPORAL_HEAD_NOUNS
-        for pg in pred_groups
+    is_pref_inv = _is_preference_inventory_query(q_analysis)
+    has_self_ref = bool(_SELF_REF_RE.search(q_analysis.raw)) if is_pref_inv else False
+    base_pref_qualifiers = (
+        tuple(
+            g
+            for g in q_analysis.groups
+            if not g.is_faint
+            and g.term not in _PREF_QUERY_TERMS
+            and not (set(g.lit) & _PREF_QUERY_TERMS)
+            and g.term not in _PREF_SCOPE_FILLER
+        )
+        if is_pref_inv
+        else ()
+    )
+    return _QueryEvalContext(
+        q_padded=f" {wording.phrase(q_analysis.raw)} ",
+        active_groups=active_groups,
+        proj_f=wording.fold(project or ""),
+        ambient_df_cutoff=ambient_df_cutoff,
+        entity_terms=tuple(entity_terms),
+        query_all_forms=frozenset(query_all_forms_set),
+        wh_head_forms=wh_head_forms,
+        q_raw_toks=tuple(wording.tokens(q_analysis.raw[:500])),
+        group_idf=group_idf,
+        group_flood=group_flood,
+        is_pref_inv=is_pref_inv,
+        has_self_ref=has_self_ref,
+        base_pref_qualifiers=base_pref_qualifiers,
     )
 
-    syn_pred_indices: list[int] = []
-    syn_pred_terms: list[str] = []
-    syn_slot_leaf_hit = False
-    lit_idx_set = set(lit_pred_indices)
 
-    for g in pred_groups:
-        if g.index in lit_idx_set or g.is_value_like:
-            continue
-        s_hit = _match_terms_against_forms(g.syns, surfaces.slot_leaf_forms, "", allow_full_text_phrases=False)
-        if s_hit is None and surfaces.exact_phrases:
-            for st in g.syns:
-                if " " in st and st in surfaces.exact_phrases:
-                    s_hit = st
-                    break
-        if s_hit is not None:
-            syn_slot_leaf_hit = True
-            if matched_slot_term is None:
-                matched_slot_term = s_hit
-            syn_pred_indices.append(g.index)
-            syn_pred_terms.append(g.term)
-            continue
-        p_hit = _match_terms_against_forms(g.syns, surfaces.predicate_forms, surfaces.full_folded_text, allow_full_text_phrases=True)
-        if p_hit is not None:
-            syn_pred_indices.append(g.index)
-            syn_pred_terms.append(g.term)
-            continue
-        # General temporal-schedule preference applicability (e.g. "time"/"book" matching a day/clock schedule preference)
-        if (
-            cand.kind in ("preference", "constraint")
-            and (explicit_anchor or personal_self_anchor or len(lit_pred_indices) >= 1)
-            and g.term in _SCHEDULE_QUERY_WORDS
-            and surfaces.has_schedule_expr
-            and not unasked_non_temporal_leaf
-        ):
-            syn_pred_indices.append(g.index)
-            syn_pred_terms.append(g.term)
-            continue
-        # General temporal attribute equivalence (e.g. "date"/"deadline" matching a date/schedule claim with a foothold)
-        if (
-            (explicit_anchor or personal_self_anchor or len(lit_pred_indices) >= 1)
-            and g.term in _TEMPORAL_HEAD_NOUNS
-            and surfaces.has_temporal
-            and not unasked_non_temporal_leaf
-            and (not has_non_temporal_pred_modifier or len(lit_pred_indices) >= 1)
-        ):
-            syn_pred_indices.append(g.index)
-            syn_pred_terms.append(g.term)
+def _try_standing_admission(
+    cand: CandidateItem,
+    surfaces: CandidateSurfaces,
+    q_analysis: QueryAnalysis,
+    q_ctx: _QueryEvalContext,
+    stats: _VaultStats,
+) -> AdmittedItem | None:
+    """Shared Path S: standing human safety constraints (even on utility turns)."""
+    if not (cand.standing and cand.kind == "constraint" and cand.source_type == "user_direct"):
+        return None
+    matched_trig = _match_standing_trigger(cand, q_analysis)
+    if matched_trig is None:
+        return None
+    proj_f = q_ctx.proj_f
+    cand_proj_f = wording.fold(cand.project_id)
+    proj_count = stats.project_doc_counts.get(cand_proj_f, 0)
+    other_max_proj = max(
+        (
+            cnt
+            for pid, cnt in stats.project_doc_counts.items()
+            if pid != cand_proj_f and pid not in _GENERIC_PROJECT_NAMES
+        ),
+        default=0,
+    )
+    cand_proj_toks = set(_split_ident(cand_proj_f))
+    explicit_other_proj_arg = bool(
+        proj_f and proj_f not in _GENERIC_PROJECT_NAMES and proj_f != cand_proj_f
+    )
+    query_names_other_proj = any(
+        (
+            lt in stats.project_tokens
+            and lt not in cand_proj_toks
+            and lt not in surfaces.entity_anchors
+            and lt not in _GENERIC_PROJECT_NAMES
+        )
+        for g in q_analysis.groups
+        if not g.is_faint
+        for lt in g.lit
+    )
+    is_dominant_workspace = bool(
+        cand_proj_f
+        and not explicit_other_proj_arg
+        and not query_names_other_proj
+        and stats.n_docs >= 25
+        and proj_count >= max(15, int(0.25 * stats.n_docs))
+        and proj_count >= 2 * other_max_proj
+    )
+    scope_ok = (
+        cand_proj_f in _GENERIC_PROJECT_NAMES
+        or is_dominant_workspace
+        or (proj_f and proj_f == cand_proj_f)
+        or any(
+            (set(g.lit) & surfaces.entity_anchors)
+            for g in q_analysis.groups
+            if not g.is_faint
+        )
+    )
+    if not scope_ok:
+        return None
+    return AdmittedItem(
+        candidate=cand,
+        score=1.0,
+        path="S_standing",
+        match_reason=f"standing safety rule: {matched_trig}",
+        reason_code="standing_trigger",
+        matched_groups=(),
+        covered_pred_groups=(),
+        focus_matched=True,
+        anchored=True,
+        is_standing=True,
+        is_override=cand.is_override,
+        is_disputed=(cand.status == "disputed"),
+        pred_coverage=1.0,
+        exact_slot_or_addr=True,
+        veto_exempt=True,
+        matched_pred_idf=4.0,
+        subdomain_tokens=surfaces.subdomain_tokens,
+    )
 
-    # Apply foothold gate to synonym hits:
-    # - auto_turn NEVER admits on synonym-only without a foothold.
-    # - explicit_recall without foothold allows synonyms ONLY for unique single-attribute E4 or >=2-synonym convergence.
-    allow_syn = has_foothold
-    if not allow_syn and mode == "explicit_recall" and syn_pred_indices:
-        if len(syn_pred_indices) >= 2:
-            allow_syn = True
-        elif len(pred_groups) <= 2 and syn_pred_indices:
-            # Allow E4 uniqueness check downstream when single-attribute synonym matches a unique row in scope.
-            if all(eligible_count_by_group.get(idx, 99) <= 2 for idx in syn_pred_indices):
-                allow_syn = True
 
-    active_syn_indices = syn_pred_indices if allow_syn else []
-    active_syn_terms = syn_pred_terms if allow_syn else []
-    if not allow_syn:
-        syn_slot_leaf_hit = False
+def _check_wh_focus_and_compound_guard(
+    cand: CandidateItem,
+    surfaces: CandidateSurfaces,
+    q_analysis: QueryAnalysis,
+    q_ctx: _QueryEvalContext,
+    pred_groups: list[QueryGroup],
+    matched_pred_set: set[int],
+    lit_pred_indices: list[int],
+    *,
+    literal_addr_hit: str | None,
+    explicit_anchor: bool,
+    ambient_project_anchor: bool,
+    personal_self_anchor: bool,
+    exact_slot_leaf_hit: bool,
+    syn_slot_leaf_hit: bool,
+    matched_slot_term: str | None,
+    unasked_non_temporal_leaf: bool,
+    has_non_temporal_pred_modifier: bool,
+) -> tuple[bool, bool, bool, str | None, bool]:
+    """Step 6 + 6b: grammatical wh-focus checks and compound-modifier contrast guard.
 
-    matched_pred_set = set(lit_pred_indices) | set(active_syn_indices)
-    matched_pred_indices = tuple(sorted(matched_pred_set))
-    all_matched_indices = tuple(sorted(set(anchor_group_indices) | matched_pred_set))
-
-    # 6. Universal grammatical wh-focus weighting & contradiction checks.
+    Returns `(focus_matched, contradicts_focus, exact_slot_leaf_hit, matched_slot_term, compound_rejected)`.
+    """
     wh = q_analysis.wh_focus
     focus_matched = False
     contradicts_focus = False
@@ -3206,7 +2998,6 @@ def _evaluate_candidate(
         elif surfaces.has_spatial:
             focus_matched = True
         else:
-            # Non-spatial candidate on a Where question without matching any spatial action verb
             spatial_query_hit = any(
                 (g.term in _SPATIAL_TERMS or bool(set(g.syns) & _SPATIAL_TERMS))
                 for g in pred_groups
@@ -3230,7 +3021,6 @@ def _evaluate_candidate(
             if not temporal_query_hit and literal_addr_hit is None:
                 contradicts_focus = True
     elif wh.focus_type == "who":
-        # Check if any matched predicate group or slot_attribute covers the asked role
         who_slot_hit = bool(surfaces.slot_leaf_forms & wh.focus_forms)
         focus_matched = bool(
             who_slot_hit
@@ -3244,7 +3034,6 @@ def _evaluate_candidate(
             exact_slot_leaf_hit = True
             if matched_slot_term is None and wh.head_token:
                 matched_slot_term = wh.head_token
-        # Penalize/reject explicit contradicting role leaf (e.g. .author when asking for approver)
         leaf_toks = surfaces.explicit_dotted_leaf_tokens
         if (
             literal_addr_hit is None
@@ -3256,11 +3045,7 @@ def _evaluate_candidate(
             contradicts_focus = True
     elif wh.focus_type == "what":
         head_tok = wh.head_token
-        head_forms: frozenset[str] = (
-            frozenset({head_tok, *wording.forms(head_tok), *wording.synonyms(head_tok)})
-            if head_tok
-            else frozenset()
-        )
+        head_forms = q_ctx.wh_head_forms
         head_matched = bool(
             head_tok
             and (
@@ -3334,14 +3119,14 @@ def _evaluate_candidate(
                 and not head_matched
                 and literal_addr_hit is None
                 and surfaces.explicit_dotted_leaf_tokens
-                and bool((surfaces.explicit_dotted_leaf_tokens & _NON_POLICY_ATTR_LEAVES) - query_all_forms)
+                and bool((surfaces.explicit_dotted_leaf_tokens & _NON_POLICY_ATTR_LEAVES) - q_ctx.query_all_forms)
             ):
                 contradicts_focus = True
 
     # 6b. Compound modifier contrast guard (e.g. "ballot envelopes" MUST NOT match "donation envelopes"!)
     if literal_addr_hit is None and not explicit_anchor and len(pred_groups) >= 2 and matched_pred_set:
-        q_raw_toks = wording.tokens(q_analysis.raw[:500])
-        cand_raw_words = wording.words(wording.camel_split(cand.text or ""))
+        q_raw_toks = q_ctx.q_raw_toks
+        cand_raw_words = surfaces.text_words
         unmatched_pred_terms = {g.term for g in pred_groups if g.index not in matched_pred_set and not g.is_value_like}
         matched_pred_terms_set = {g.term for g in pred_groups if g.index in matched_pred_set}
         for i_t in range(len(q_raw_toks) - 1):
@@ -3354,7 +3139,6 @@ def _evaluate_candidate(
                 and not q_raw_toks[i_t].asking
                 and len(w_mod) >= 3
             ):
-                # Check if candidate places a DIFFERENT non-asking content word directly before w_head!
                 head_forms_c = {w_head, wording.singular(w_head), *wording.forms(w_head)}
                 for j_c in range(1, len(cand_raw_words)):
                     if cand_raw_words[j_c] in head_forms_c:
@@ -3364,11 +3148,608 @@ def _evaluate_candidate(
                             and prev_w not in wording.ASKING
                             and prev_w not in wording.FAINT
                             and len(prev_w) >= 3
-                            and prev_w not in query_all_forms
+                            and prev_w not in q_ctx.query_all_forms
                         ):
-                            return None, "focus_mismatch"
+                            return focus_matched, contradicts_focus, exact_slot_leaf_hit, matched_slot_term, True
+
+    return focus_matched, contradicts_focus, exact_slot_leaf_hit, matched_slot_term, False
+
+
+def _admit_auto_turn_candidate(
+    cand: CandidateItem,
+    surfaces: CandidateSurfaces,
+    q_analysis: QueryAnalysis,
+    pred_groups: list[QueryGroup],
+    asked_pred_groups: list[QueryGroup],
+    matched_pred_set: set[int],
+    matched_pred_indices: tuple[int, ...],
+    lit_pred_indices: list[int],
+    lit_pred_terms: list[str],
+    active_syn_terms: list[str],
+    *,
+    literal_addr_hit: str | None,
+    exact_phrase_hit: str | None,
+    explicit_anchor: bool,
+    unique_slot_anchor: bool,
+    personal_self_anchor: bool,
+    exact_slot_leaf_hit: bool,
+    focus_matched: bool,
+    contradicts_focus: bool,
+    pred_coverage: float,
+    raw_matched_pred_idf: float,
+    anchor_label: str,
+    attr_label: str,
+    admit_fn: Any,
+) -> tuple[AdmittedItem | None, str | None]:
+    """Mode-specific Stage-2 admission for `auto_turn` (A0 / A2 / A1 / A3)."""
+    wh = q_analysis.wh_focus
+    if literal_addr_hit is not None and not contradicts_focus:
+        label = f"matched key {cand.id}" if cand.entity == "fact" else f"matched id {literal_addr_hit}"
+        return admit_fn("A0_exact", "exact_key", label, anchored_flag=True)
+
+    if contradicts_focus:
+        return None, "focus_mismatch"
+
+    if any(g.term in _PREF_QUERY_TERMS for g in pred_groups):
+        has_non_pref_hit = any(
+            g.index in matched_pred_set and g.term not in _PREF_QUERY_TERMS
+            for g in pred_groups
+        )
+        has_unmatched_qual = any(
+            g.index not in matched_pred_set
+            and g.term not in _PREF_QUERY_TERMS
+            and g.term not in _PREF_SCOPE_FILLER
+            for g in pred_groups
+        )
+        if has_unmatched_qual and not has_non_pref_hit:
+            return None, "below_gate"
+
+    if cand.kind in ("preference", "constraint"):
+        if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1 and (exact_slot_leaf_hit or raw_matched_pred_idf >= 1.2):
+            reason = f"{cand.kind} for {anchor_label or cand.project_id}"
+            return admit_fn("A2_preference", "preference_match", reason, anchored_flag=True)
+        if (
+            personal_self_anchor
+            and len(lit_pred_indices) >= 1
+            and len(matched_pred_indices) >= 2
+            and raw_matched_pred_idf >= 2.2
+        ):
+            reason = f"{cand.kind} matching {', '.join((lit_pred_terms + active_syn_terms)[:2])}"
+            return admit_fn("A2_preference", "preference_match", reason, anchored_flag=True)
+
+    if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1:
+        if unique_slot_anchor and not explicit_anchor:
+            raw_leaf_parts = [
+                p
+                for p in re.split(r"[_\-\s]+", wording.fold(surfaces.explicit_dotted_leaf or ""))
+                if len(p) >= 2 and p not in wording.FAINT and p not in wording.ASKING
+            ]
+            has_multi_pred = len(matched_pred_indices) >= 2
+            has_leaf_phrase = bool(exact_phrase_hit and exact_phrase_hit in surfaces.exact_phrases)
+            is_direct_ask = bool(
+                wh.focus_type != "none"
+                or "?" in q_analysis.raw
+                or q_analysis.has_memory_cue
+                or personal_self_anchor
+            )
+            if len(raw_leaf_parts) >= 2 and not has_multi_pred and not has_leaf_phrase:
+                return None, "below_gate"
+            if not has_multi_pred and not is_direct_ask:
+                return None, "below_gate"
+            if len(raw_leaf_parts) == 1 and not has_multi_pred and not has_leaf_phrase:
+                seg = raw_leaf_parts[0]
+                seg_forms = {seg, wording.singular(seg), *wording.forms(seg), *wording.synonyms(seg)}
+                matched_forms = {
+                    lt
+                    for g in pred_groups
+                    if g.index in matched_pred_set
+                    for lt in (g.term, *g.lit, *g.syns)
+                }
+                if not (seg_forms & matched_forms):
+                    return None, "below_gate"
+        if (
+            wh.focus_type in ("who", "what")
+            and len(asked_pred_groups) >= 3
+            and not focus_matched
+            and not exact_slot_leaf_hit
+            and pred_coverage < 0.38
+        ):
+            return None, "below_gate"
+        if (
+            exact_slot_leaf_hit
+            or (pred_coverage >= 0.30 and raw_matched_pred_idf >= 1.5)
+            or (len(lit_pred_indices) >= 2 and raw_matched_pred_idf >= 1.8)
+        ):
+            path = "A3_unique_slot" if (unique_slot_anchor and not explicit_anchor) else "A1_anchored"
+            if anchor_label and attr_label:
+                reason = f"anchor {anchor_label} + attribute {attr_label}"
+            else:
+                reason = f"matched attribute {attr_label or anchor_label}"
+            return admit_fn(path, "anchored_attribute", reason, anchored_flag=True)
+
+    return None, "below_gate"
+
+
+def _admit_explicit_recall_candidate(
+    cand: CandidateItem,
+    surfaces: CandidateSurfaces,
+    q_analysis: QueryAnalysis,
+    q_ctx: _QueryEvalContext,
+    stats: _VaultStats,
+    asked_pred_groups: list[QueryGroup],
+    matched_pred_indices: tuple[int, ...],
+    lit_pred_indices: list[int],
+    lit_pred_terms: list[str],
+    active_syn_indices: list[int],
+    active_syn_terms: list[str],
+    anchor_matched_terms: list[str],
+    unmatched_named_entities: set[str],
+    eligible_count_by_group: dict[int, int],
+    *,
+    literal_addr_hit: str | None,
+    explicit_anchor: bool,
+    unique_slot_anchor: bool,
+    ambient_project_anchor: bool,
+    personal_self_anchor: bool,
+    has_foothold: bool,
+    exact_slot_leaf_hit: bool,
+    syn_slot_leaf_hit: bool,
+    focus_matched: bool,
+    contradicts_focus: bool,
+    pred_coverage: float,
+    generic_ratio: float,
+    raw_matched_pred_idf: float,
+    anchor_label: str,
+    attr_label: str,
+    admit_fn: Any,
+) -> tuple[AdmittedItem | None, str | None]:
+    """Mode-specific Stage-2 admission for `explicit_recall` (E1 / E2-pref / E2 / E4 / E3)."""
+    wh = q_analysis.wh_focus
+    if literal_addr_hit is not None and not contradicts_focus:
+        label = f"matched key {cand.id}" if cand.entity == "fact" else f"matched key {literal_addr_hit}"
+        return admit_fn("E1_exact", "exact_key", label, anchored_flag=True)
+
+    if contradicts_focus:
+        return None, "focus_mismatch"
+
+    vault_anchor_pool = stats.vault_anchor_pool
+    query_has_other_vault_anchor = bool(
+        not explicit_anchor
+        and any(g.term in vault_anchor_pool for g in asked_pred_groups)
+    )
+
+    if q_ctx.is_pref_inv:
+        has_self_ref = q_ctx.has_self_ref
+        anchor_hit_set = set(anchor_matched_terms)
+        qualifiers = [g for g in q_ctx.base_pref_qualifiers if g.term not in anchor_hit_set]
+        cand_forms = surfaces.predicate_forms | surfaces.slot_leaf_forms | surfaces.entity_anchors
+
+        def _qual_matches(qg: QueryGroup) -> bool:
+            q_forms = set(qg.lit) | set(qg.syns) | {qg.term}
+            alias_forms = _PREF_SUBJECT_ALIASES.get(qg.term, frozenset())
+            return (
+                bool(q_forms & cand_forms)
+                or any(" " in t and _phrase_present(surfaces.full_folded_text, t) for t in q_forms)
+                or bool(alias_forms & cand_forms)
+            )
+
+        pref_other_anchor = bool(
+            not explicit_anchor
+            and any(
+                g.term in vault_anchor_pool and g.term not in _PREF_SUBJECT_ALIASES
+                for g in asked_pred_groups
+            )
+        )
+        if cand.kind == "preference" and not pref_other_anchor and not unmatched_named_entities:
+            if not qualifiers:
+                if has_self_ref:
+                    return admit_fn("E2_preference_inventory", "preference_match", "saved preference", anchored_flag=True, score_override=4.5)
+                return None, "below_gate"
+            if has_self_ref and all(_qual_matches(qg) for qg in qualifiers):
+                return admit_fn(
+                    "E2_preference_subject",
+                    "preference_match",
+                    f"preference for {qualifiers[0].term}",
+                    anchored_flag=True,
+                    score_override=5.0,
+                )
+            return None, "below_gate"
+        if not qualifiers and not has_self_ref:
+            return None, "below_gate"
+        if qualifiers and not any(_qual_matches(qg) for qg in qualifiers):
+            return None, "below_gate"
+
+    is_e2_anchored = explicit_anchor or unique_slot_anchor or ambient_project_anchor or personal_self_anchor
+    if is_e2_anchored:
+        if q_analysis.is_entity_inspect and (explicit_anchor or ambient_project_anchor) and len(asked_pred_groups) == 0:
+            return admit_fn(
+                "E2_entity_inspect",
+                "entity_inspect",
+                f"project overview for {anchor_label or cand.project_id}",
+                anchored_flag=True,
+            )
+
+        if wh.focus_type == "who" and focus_matched and exact_slot_leaf_hit and (explicit_anchor or ambient_project_anchor or personal_self_anchor):
+            reason = f"anchor {anchor_label or cand.project_id} + role {attr_label or wh.head_token}"
+            return admit_fn("E2_anchored", "anchored_attribute", reason, anchored_flag=True)
+
+        if len(matched_pred_indices) >= 1:
+            if (
+                not wh.is_multi_aspect
+                and len(asked_pred_groups) >= 3
+                and len(matched_pred_indices) == 1
+                and not focus_matched
+                and not exact_slot_leaf_hit
+                and pred_coverage < 0.30
+            ):
+                return None, "below_gate"
+            if (
+                wh.focus_type in ("who", "what")
+                and not wh.is_multi_aspect
+                and len(asked_pred_groups) >= 3
+                and not focus_matched
+                and not exact_slot_leaf_hit
+                and pred_coverage < 0.35
+            ):
+                return None, "below_gate"
+            if (
+                personal_self_anchor
+                and not explicit_anchor
+                and not unique_slot_anchor
+                and len(asked_pred_groups) >= 3
+                and len(matched_pred_indices) == 1
+                and pred_coverage < 0.45
+            ):
+                return None, "below_gate"
+
+            admits_e2 = (
+                (exact_slot_leaf_hit and explicit_anchor and pred_coverage >= 0.10)
+                or (exact_slot_leaf_hit and ambient_project_anchor and pred_coverage >= 0.18)
+                or (exact_slot_leaf_hit and unique_slot_anchor and len(asked_pred_groups) <= 3 and (q_analysis.has_memory_cue or pred_coverage >= 0.22))
+                or (exact_slot_leaf_hit and (pred_coverage >= 0.30 or len(matched_pred_indices) >= 2 or len(asked_pred_groups) <= 2))
+                or (syn_slot_leaf_hit and (has_foothold or personal_self_anchor) and (pred_coverage >= 0.40 or len(matched_pred_indices) >= 2 or len(asked_pred_groups) <= 2))
+                or (wh.is_multi_aspect and (explicit_anchor or ambient_project_anchor) and len(lit_pred_indices) >= 1 and raw_matched_pred_idf >= 1.8 and pred_coverage >= 0.15)
+                or (focus_matched and pred_coverage >= 0.25 and raw_matched_pred_idf >= 1.4)
+                or (pred_coverage >= 0.30 and raw_matched_pred_idf >= 1.8)
+                or (
+                    len(matched_pred_indices) >= 2
+                    and pred_coverage >= 0.25
+                    and raw_matched_pred_idf >= 1.8
+                    and (not wh.focus_tokens or focus_matched or wh.is_multi_aspect)
+                )
+            )
+            if admits_e2:
+                if personal_self_anchor and not explicit_anchor:
+                    reason = f"asked attribute {attr_label}" if attr_label else "matched personal attribute"
+                    return admit_fn("E2_self_anchored", "self_anchored_attribute", reason, anchored_flag=True)
+                if anchor_label and attr_label:
+                    reason = f"anchor {anchor_label} + attribute {attr_label}"
+                else:
+                    reason = f"matched attribute {attr_label or anchor_label}"
+                return admit_fn("E2_anchored", "anchored_attribute", reason, anchored_flag=True)
+
+    if len(matched_pred_indices) >= 1 and generic_ratio <= 0.50 and not query_has_other_vault_anchor and not unmatched_named_entities:
+        focused_small = 1 <= len(asked_pred_groups) <= 2
+        if focused_small:
+            unique_in_scope = (
+                (exact_slot_leaf_hit and surfaces.is_personal_self_slot)
+                or q_analysis.is_plural_list
+                or all(eligible_count_by_group.get(idx, 99) <= 2 for idx in matched_pred_indices)
+            )
+            attr_ok = (
+                exact_slot_leaf_hit
+                or syn_slot_leaf_hit
+                or (pred_coverage >= 0.45 and raw_matched_pred_idf >= 1.8 and (len(lit_pred_indices) >= 1 or unique_in_scope))
+            )
+            if unique_in_scope and attr_ok:
+                reason = f"asked attribute {attr_label}" if attr_label else "matched asked attribute"
+                return admit_fn("E4_single_attr", "asked_attribute", reason, anchored_flag=bool(surfaces.is_personal_self_slot))
+
+    if len(matched_pred_indices) >= 2 and generic_ratio <= 0.45:
+        if query_has_other_vault_anchor and not (len(lit_pred_indices) >= 2 and pred_coverage >= 0.55):
+            return None, "below_gate"
+        has_lit_or_multi_syn = (
+            len(lit_pred_indices) >= 1
+            or (len(active_syn_indices) >= 2 and pred_coverage >= 0.45 and raw_matched_pred_idf >= 2.5)
+        )
+        cov_ok = (
+            (pred_coverage >= 0.38 and raw_matched_pred_idf >= 2.0)
+            or (len(lit_pred_indices) >= 2 and pred_coverage >= 0.32 and raw_matched_pred_idf >= 2.0)
+        )
+        if has_lit_or_multi_syn and cov_ok:
+            terms_str = ", ".join((lit_pred_terms + active_syn_terms)[:3])
+            return admit_fn("E3_unanchored", "multi_term_match", f"matched terms: {terms_str}", anchored_flag=False)
+
+    return None, "below_gate"
+
+
+def _evaluate_candidate(
+    cand: CandidateItem,
+    q_analysis: QueryAnalysis,
+    stats: _VaultStats,
+    *,
+    mode: RecallMode,
+    project: str | None,
+    eligible_count_by_group: dict[int, int],
+    surfaces: CandidateSurfaces | None = None,
+    q_ctx: _QueryEvalContext | None = None,
+) -> tuple[AdmittedItem | None, str | None]:
+    """Evaluate a single eligible candidate against Path S and mode-specific Stage-2 gates.
+
+    Returns (AdmittedItem, None) on admission, or (None, reject_reason) on rejection.
+    """
+    if mode == "auto_turn" and cand.status == "disputed":
+        return None, "disputed"
+
+    if surfaces is None:
+        surfaces = build_candidate_surfaces(cand, stats)
+    if q_ctx is None:
+        q_ctx = _build_query_eval_context(q_analysis, stats, project)
+
+    # 1. Shared Path S — Standing human safety constraints (even on utility turns!)
+    standing_item = _try_standing_admission(cand, surfaces, q_analysis, q_ctx, stats)
+    if standing_item is not None:
+        return standing_item, None
+
+    # 2. Hard utility-task brake (mechanical transforms / greetings / haikus without memory cue)
+    if q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue:
+        return None, "utility_task"
+
+    # 3. Separate literal machine address hits from multi-word natural-language phrases.
+    literal_addr_hit: str | None = None
+    ov_target_fold = wording.fold(cand.overrides_target) if (cand.is_override and cand.overrides_target) else ""
+    for ident in q_analysis.whole_idents:
+        if ident in surfaces.exact_addresses:
+            is_compact_code = (
+                len(ident) >= 4
+                and any(ch.isalpha() for ch in ident)
+                and any(ch.isdigit() for ch in ident)
+            )
+            if (
+                "." in ident
+                or ident.startswith("rec-")
+                or ident == wording.fold(cand.id)
+                or (ov_target_fold and ident == ov_target_fold)
+                or is_compact_code
+            ):
+                literal_addr_hit = ident
+                break
+    exact_phrase_hit: str | None = None
+    for ph in surfaces.exact_phrases:
+        if len(ph.split()) >= 2 and f" {ph} " in q_ctx.q_padded:
+            exact_phrase_hit = ph
+            break
+
+    # 4. Partition non-FAINT query groups into entity-anchor groups vs predicate groups.
+    anchor_group_indices: list[int] = []
+    anchor_matched_terms: list[str] = []
+    non_ambient_anchor = False
+    pred_groups: list[QueryGroup] = []
+    ambient_df_cutoff = q_ctx.ambient_df_cutoff
+    for g in q_ctx.active_groups:
+        if any(lt in surfaces.entity_anchors for lt in g.lit):
+            anchor_group_indices.append(g.index)
+            anchor_matched_terms.append(g.term)
+            if not (ambient_df_cutoff and stats.df.get(g.term, 0) >= ambient_df_cutoff):
+                non_ambient_anchor = True
+        else:
+            pred_groups.append(g)
+
+    pfx_base = cand.slot.split(".", 1)[0] if (cand.slot and "." in cand.slot) else cand.project_id
+    pfx_parts_set = {
+        pt
+        for pt in _split_ident(pfx_base)
+        if len(pt) >= 2 and pt not in _GENERIC_PROJECT_NAMES and pt not in _PERSONAL_SLOT_PREFIXES
+    }
+    has_compound_prefix_anchor = bool(
+        len(pfx_parts_set) >= 2
+        and len(set(anchor_matched_terms) & pfx_parts_set) >= 2
+    )
+    explicit_anchor = (
+        non_ambient_anchor
+        or has_compound_prefix_anchor
+        or (len(anchor_group_indices) > 0 and ambient_df_cutoff == 0)
+    )
+    proj_f = q_ctx.proj_f
+    cand_proj_f = wording.fold(cand.project_id)
+    ambient_project_anchor = bool(
+        proj_f and proj_f not in _GENERIC_PROJECT_NAMES and proj_f == cand_proj_f
+    )
+    personal_self_anchor = bool(
+        q_analysis.has_first_person
+        and (cand.space == "personal" or surfaces.is_personal_self_slot or cand_proj_f == "personal")
+        and (surfaces.is_personal_self_slot or cand_proj_f in _GENERIC_PROJECT_NAMES)
+    )
+
+    unmatched_named_entities: set[str] = set()
+    if q_ctx.entity_terms:
+        cand_surface_union = (
+            surfaces.entity_anchors
+            | surfaces.slot_attribute
+            | surfaces.slot_leaf_forms
+            | surfaces.predicate_tokens
+            | surfaces.predicate_forms
+        )
+        for ent, cand_terms in q_ctx.entity_terms:
+            matched_ent = False
+            for t in cand_terms:
+                if " " not in t:
+                    if t in cand_surface_union or f" {t} " in surfaces.full_folded_text:
+                        matched_ent = True
+                        break
+                elif _phrase_present(surfaces.full_folded_text, t):
+                    matched_ent = True
+                    break
+            if not matched_ent:
+                unmatched_named_entities.add(ent)
+
+    if unmatched_named_entities and literal_addr_hit is None and not explicit_anchor:
+        if surfaces.entity_anchors or surfaces.is_personal_self_slot or (personal_self_anchor and cand.kind == "fact"):
+            return None, "below_gate"
+
+    unique_slot_anchor = False
+    unique_slot_term: str | None = None
+    if not unmatched_named_entities or explicit_anchor:
+        for g in pred_groups:
+            if g.is_value_like:
+                continue
+            slot_hit = _match_terms_against_forms(g.lit, surfaces.slot_leaf_forms, surfaces.full_folded_text, allow_full_text_phrases=False)
+            if slot_hit is not None:
+                owners = stats.slot_leaf_refs.get(slot_hit, stats.slot_leaf_refs.get(g.term, ()))
+                same_space_owners = [o for o in owners if o[1] == cand.space]
+                if len(same_space_owners) == 1 and same_space_owners[0] == (cand.entity, cand.space, cand.id):
+                    unique_slot_anchor = True
+                    unique_slot_term = slot_hit
+                    break
+
+    if q_analysis.utility_kind == "textbook" and not q_analysis.has_memory_cue:
+        allow_personal_slot = (
+            mode == "explicit_recall"
+            and (personal_self_anchor or surfaces.is_personal_self_slot)
+            and any(
+                _match_terms_against_forms(g.lit, surfaces.slot_leaf_forms, surfaces.full_folded_text, allow_full_text_phrases=False)
+                for g in pred_groups
+            )
+        )
+        if not explicit_anchor and not literal_addr_hit and not allow_personal_slot:
+            return None, "utility_task"
+
+    # 5. Match predicate groups: literal/form first, then synonyms (subject to foothold rule).
+    lit_pred_indices: list[int] = []
+    lit_pred_terms: list[str] = []
+    exact_slot_leaf_hit = False
+    matched_slot_term: str | None = None
+
+    for g in pred_groups:
+        if g.is_value_like:
+            continue
+        s_hit = _match_terms_against_forms(g.lit, surfaces.slot_leaf_forms, "", allow_full_text_phrases=False)
+        if s_hit is None and surfaces.exact_phrases:
+            for lt in g.lit:
+                if " " in lt and lt in surfaces.exact_phrases:
+                    s_hit = lt
+                    break
+        if s_hit is not None:
+            exact_slot_leaf_hit = True
+            if matched_slot_term is None:
+                matched_slot_term = s_hit
+            lit_pred_indices.append(g.index)
+            lit_pred_terms.append(g.term)
+            continue
+        p_hit = _match_terms_against_forms(g.lit, surfaces.predicate_forms, surfaces.full_folded_text, allow_full_text_phrases=True)
+        if p_hit is not None:
+            lit_pred_indices.append(g.index)
+            lit_pred_terms.append(g.term)
+
+    has_foothold = bool(
+        literal_addr_hit is not None
+        or exact_phrase_hit is not None
+        or explicit_anchor
+        or unique_slot_anchor
+        or len(lit_pred_indices) >= 1
+        or (cand.pass_hit == "literal_and" and (explicit_anchor or len(lit_pred_indices) >= 1))
+        or (mode == "explicit_recall" and (ambient_project_anchor or personal_self_anchor))
+    )
+
+    unasked_non_temporal_leaf = bool(
+        surfaces.explicit_dotted_leaf_tokens
+        and ((surfaces.explicit_dotted_leaf_tokens & _NON_TEMPORAL_ATTR_LEAVES) - q_ctx.query_all_forms)
+        and not (surfaces.explicit_dotted_leaf_tokens & _TEMPORAL_TERMS)
+    )
+    has_non_temporal_pred_modifier = any(
+        not pg.is_value_like and pg.term not in _TEMPORAL_HEAD_NOUNS
+        for pg in pred_groups
+    )
+
+    syn_pred_indices: list[int] = []
+    syn_pred_terms: list[str] = []
+    syn_slot_leaf_hit = False
+    lit_idx_set = set(lit_pred_indices)
+
+    for g in pred_groups:
+        if g.index in lit_idx_set or g.is_value_like:
+            continue
+        s_hit = _match_terms_against_forms(g.syns, surfaces.slot_leaf_forms, "", allow_full_text_phrases=False)
+        if s_hit is None and surfaces.exact_phrases:
+            for st in g.syns:
+                if " " in st and st in surfaces.exact_phrases:
+                    s_hit = st
+                    break
+        if s_hit is not None:
+            syn_slot_leaf_hit = True
+            if matched_slot_term is None:
+                matched_slot_term = s_hit
+            syn_pred_indices.append(g.index)
+            syn_pred_terms.append(g.term)
+            continue
+        p_hit = _match_terms_against_forms(g.syns, surfaces.predicate_forms, surfaces.full_folded_text, allow_full_text_phrases=True)
+        if p_hit is not None:
+            syn_pred_indices.append(g.index)
+            syn_pred_terms.append(g.term)
+            continue
+        if (
+            cand.kind in ("preference", "constraint")
+            and (explicit_anchor or personal_self_anchor or len(lit_pred_indices) >= 1)
+            and g.term in _SCHEDULE_QUERY_WORDS
+            and surfaces.has_schedule_expr
+            and not unasked_non_temporal_leaf
+        ):
+            syn_pred_indices.append(g.index)
+            syn_pred_terms.append(g.term)
+            continue
+        if (
+            (explicit_anchor or personal_self_anchor or len(lit_pred_indices) >= 1)
+            and g.term in _TEMPORAL_HEAD_NOUNS
+            and surfaces.has_temporal
+            and not unasked_non_temporal_leaf
+            and (not has_non_temporal_pred_modifier or len(lit_pred_indices) >= 1)
+        ):
+            syn_pred_indices.append(g.index)
+            syn_pred_terms.append(g.term)
+
+    allow_syn = has_foothold
+    if not allow_syn and mode == "explicit_recall" and syn_pred_indices:
+        if len(syn_pred_indices) >= 2:
+            allow_syn = True
+        elif len(pred_groups) <= 2 and syn_pred_indices:
+            if all(eligible_count_by_group.get(idx, 99) <= 2 for idx in syn_pred_indices):
+                allow_syn = True
+
+    active_syn_indices = syn_pred_indices if allow_syn else []
+    active_syn_terms = syn_pred_terms if allow_syn else []
+    if not allow_syn:
+        syn_slot_leaf_hit = False
+
+    matched_pred_set = set(lit_pred_indices) | set(active_syn_indices)
+    matched_pred_indices = tuple(sorted(matched_pred_set))
+    all_matched_indices = tuple(sorted(set(anchor_group_indices) | matched_pred_set))
+
+    # 6 & 6b. Wh-focus weighting, contradiction checks, and compound-modifier guard.
+    focus_matched, contradicts_focus, exact_slot_leaf_hit, matched_slot_term, compound_rejected = (
+        _check_wh_focus_and_compound_guard(
+            cand,
+            surfaces,
+            q_analysis,
+            q_ctx,
+            pred_groups,
+            matched_pred_set,
+            lit_pred_indices,
+            literal_addr_hit=literal_addr_hit,
+            explicit_anchor=explicit_anchor,
+            ambient_project_anchor=ambient_project_anchor,
+            personal_self_anchor=personal_self_anchor,
+            exact_slot_leaf_hit=exact_slot_leaf_hit,
+            syn_slot_leaf_hit=syn_slot_leaf_hit,
+            matched_slot_term=matched_slot_term,
+            unasked_non_temporal_leaf=unasked_non_temporal_leaf,
+            has_non_temporal_pred_modifier=has_non_temporal_pred_modifier,
+        )
+    )
+    if compound_rejected:
+        return None, "focus_mismatch"
 
     # 7. Decoupled predicate coverage (strictly over non-anchor, non-FAINT, non-value predicate groups!).
+    wh = q_analysis.wh_focus
     asked_pred_groups = [g for g in pred_groups if not g.is_value_like]
     total_weighted_pred_idf = 0.0
     matched_weighted_pred_idf = 0.0
@@ -3376,7 +3757,7 @@ def _evaluate_candidate(
     generic_matched_count = 0
 
     for g in asked_pred_groups:
-        g_idf = stats.idf(g.term)
+        g_idf = q_ctx.group_idf.get(g.index, stats.idf(g.term))
         focus_mult = 1.0
         if wh.focus_type == "who" and (g.term in wh.focus_tokens or bool(set(g.lit) & wh.focus_tokens)):
             focus_mult = 2.5
@@ -3391,12 +3772,12 @@ def _evaluate_candidate(
         if g.index in lit_idx_set:
             matched_weighted_pred_idf += g_idf * focus_mult * 1.0
             raw_matched_pred_idf += g_idf
-            if stats.is_flood_generic(g.term):
+            if q_ctx.group_flood.get(g.index, False):
                 generic_matched_count += 1
         elif g.index in matched_pred_set:
             matched_weighted_pred_idf += g_idf * focus_mult * 0.85
             raw_matched_pred_idf += g_idf * 0.85
-            if stats.is_flood_generic(g.term):
+            if q_ctx.group_flood.get(g.index, False):
                 generic_matched_count += 1
 
     pred_coverage = (
@@ -3410,12 +3791,10 @@ def _evaluate_candidate(
         else 1.0
     )
 
-    # Deduplicated single-unit anchor IDF mass (compound entity counts as 1 unit, never 3!).
     anchor_idf_unit = max((stats.idf(t) for t in anchor_matched_terms), default=0.0)
     matched_total_idf = raw_matched_pred_idf + anchor_idf_unit
 
     # 8. Internal ranking score (never exposed in preview!).
-    # Keep weights well-separated so partial-coverage siblings stay cleanly below the 0.78 cliff.
     idf_norm = matched_total_idf / (matched_total_idf + 3.0)
     pred_sig = (
         1.0 if (lit_pred_indices or exact_slot_leaf_hit)
@@ -3436,23 +3815,28 @@ def _evaluate_candidate(
     if contradicts_focus:
         score *= 0.40
 
-    # Episode guard in auto_turn (settled episodes are for explicit_recall unless strongly anchored).
     if mode == "auto_turn" and cand.kind == "episode":
         if literal_addr_hit is None and not (explicit_anchor and len(lit_pred_indices) >= 2 and pred_coverage >= 0.45):
             return None, "episode_suppressed"
 
-    # Build plain-language match_reason (ZERO numeric scores!).
     anchor_label = (
         anchor_matched_terms[0] if anchor_matched_terms
         else (cand.project_id if ambient_project_anchor else (unique_slot_term or ""))
     )
     attr_label = matched_slot_term or (lit_pred_terms[0] if lit_pred_terms else (active_syn_terms[0] if active_syn_terms else ""))
 
-    def _admit(path: str, reason_code: str, match_reason: str, *, anchored_flag: bool) -> tuple[AdmittedItem, None]:
+    def _admit(
+        path: str,
+        reason_code: str,
+        match_reason: str,
+        *,
+        anchored_flag: bool,
+        score_override: float | None = None,
+    ) -> tuple[AdmittedItem, None]:
         return (
             AdmittedItem(
                 candidate=cand,
-                score=score,
+                score=score if score_override is None else score_override,
                 path=path,
                 match_reason=match_reason,
                 reason_code=reason_code,
@@ -3484,280 +3868,63 @@ def _evaluate_candidate(
 
     # 9. Mode-Specific Stage-2 Admission Paths
     if mode == "auto_turn":
-        # A0: Exact whole-token literal machine address/key/id match ONLY
-        if literal_addr_hit is not None and not contradicts_focus:
-            label = f"matched key {cand.id}" if cand.entity == "fact" else f"matched id {literal_addr_hit}"
-            return _admit("A0_exact", "exact_key", label, anchored_flag=True)
-
-        if contradicts_focus:
-            return None, "focus_mismatch"
-
-        # Prevent bare literal 'preferences' in auto_turn from admitting an unrelated qualified preference
-        # (e.g. 'What are my Acme travel preferences?' against an Acme communication preference).
-        if any(g.term in _PREF_QUERY_TERMS for g in pred_groups):
-            has_non_pref_hit = any(
-                g.index in matched_pred_set and g.term not in _PREF_QUERY_TERMS
-                for g in pred_groups
-            )
-            has_unmatched_qual = any(
-                g.index not in matched_pred_set
-                and g.term not in _PREF_QUERY_TERMS
-                and g.term not in _PREF_SCOPE_FILLER
-                for g in pred_groups
-            )
-            if has_unmatched_qual and not has_non_pref_hit:
-                return None, "below_gate"
-
-        # A2: Record-centric preference / constraint applicability (prevents full-prompt dilution).
-        if cand.kind in ("preference", "constraint"):
-            if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1 and (exact_slot_leaf_hit or raw_matched_pred_idf >= 1.2):
-                reason = f"{cand.kind} for {anchor_label or cand.project_id}"
-                return _admit("A2_preference", "preference_match", reason, anchored_flag=True)
-            if (
-                personal_self_anchor
-                and len(lit_pred_indices) >= 1
-                and len(matched_pred_indices) >= 2
-                and raw_matched_pred_idf >= 2.2
-            ):
-                reason = f"{cand.kind} matching {', '.join((lit_pred_terms + active_syn_terms)[:2])}"
-                return _admit("A2_preference", "preference_match", reason, anchored_flag=True)
-
-        # A1 / A3: Anchored decision/fact/task OR unique in-scope slot direct question (NEVER ambient project alone!)
-        if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1:
-            if unique_slot_anchor and not explicit_anchor:
-                # A3_unique_slot must never fire on one sub-word of a multi-word leaf (e.g. 'role' in
-                # 'partner_role' or bare 'iso' in 'iso27001_status') or on casual non-question statements,
-                # while still admitting direct full-slot questions like 'What is the ISO 27001 status?'.
-                raw_leaf_parts = [
-                    p
-                    for p in re.split(r"[_\-\s]+", wording.fold(surfaces.explicit_dotted_leaf or ""))
-                    if len(p) >= 2 and p not in wording.FAINT and p not in wording.ASKING
-                ]
-                has_multi_pred = len(matched_pred_indices) >= 2
-                has_leaf_phrase = bool(exact_phrase_hit and exact_phrase_hit in surfaces.exact_phrases)
-                is_direct_ask = bool(
-                    wh.focus_type != "none"
-                    or "?" in q_analysis.raw
-                    or q_analysis.has_memory_cue
-                    or personal_self_anchor
-                )
-                if len(raw_leaf_parts) >= 2 and not has_multi_pred and not has_leaf_phrase:
-                    return None, "below_gate"
-                if not has_multi_pred and not is_direct_ask:
-                    return None, "below_gate"
-                if len(raw_leaf_parts) == 1 and not has_multi_pred and not has_leaf_phrase:
-                    seg = raw_leaf_parts[0]
-                    seg_forms = {seg, wording.singular(seg), *wording.forms(seg), *wording.synonyms(seg)}
-                    matched_forms = {
-                        lt
-                        for g in pred_groups
-                        if g.index in matched_pred_set
-                        for lt in (g.term, *g.lit, *g.syns)
-                    }
-                    if not (seg_forms & matched_forms):
-                        return None, "below_gate"
-            if (
-                wh.focus_type in ("who", "what")
-                and len(asked_pred_groups) >= 3
-                and not focus_matched
-                and not exact_slot_leaf_hit
-                and pred_coverage < 0.38
-            ):
-                return None, "below_gate"
-            if (
-                exact_slot_leaf_hit
-                or (pred_coverage >= 0.30 and raw_matched_pred_idf >= 1.5)
-                or (len(lit_pred_indices) >= 2 and raw_matched_pred_idf >= 1.8)
-            ):
-                path = "A3_unique_slot" if (unique_slot_anchor and not explicit_anchor) else "A1_anchored"
-                if anchor_label and attr_label:
-                    reason = f"anchor {anchor_label} + attribute {attr_label}"
-                else:
-                    reason = f"matched attribute {attr_label or anchor_label}"
-                return _admit(path, "anchored_attribute", reason, anchored_flag=True)
-
-        return None, "below_gate"
-
-    # mode == "explicit_recall"
-    # E1: Exact whole-token literal machine key/id match ONLY
-    if literal_addr_hit is not None and not contradicts_focus:
-        label = f"matched key {cand.id}" if cand.entity == "fact" else f"matched key {literal_addr_hit}"
-        return _admit("E1_exact", "exact_key", label, anchored_flag=True)
-
-    if contradicts_focus:
-        return None, "focus_mismatch"
-
-    # Did the query explicitly name a different vault entity/project anchor that this candidate lacks?
-    vault_anchor_pool = stats.project_tokens | stats.key_prefixes
-    query_has_other_vault_anchor = bool(
-        not explicit_anchor
-        and any(g.term in vault_anchor_pool for g in asked_pred_groups)
+        return _admit_auto_turn_candidate(
+            cand,
+            surfaces,
+            q_analysis,
+            pred_groups,
+            asked_pred_groups,
+            matched_pred_set,
+            matched_pred_indices,
+            lit_pred_indices,
+            lit_pred_terms,
+            active_syn_terms,
+            literal_addr_hit=literal_addr_hit,
+            exact_phrase_hit=exact_phrase_hit,
+            explicit_anchor=explicit_anchor,
+            unique_slot_anchor=unique_slot_anchor,
+            personal_self_anchor=personal_self_anchor,
+            exact_slot_leaf_hit=exact_slot_leaf_hit,
+            focus_matched=focus_matched,
+            contradicts_focus=contradicts_focus,
+            pred_coverage=pred_coverage,
+            raw_matched_pred_idf=raw_matched_pred_idf,
+            anchor_label=anchor_label,
+            attr_label=attr_label,
+            admit_fn=_admit,
+        )
+    return _admit_explicit_recall_candidate(
+        cand,
+        surfaces,
+        q_analysis,
+        q_ctx,
+        stats,
+        asked_pred_groups,
+        matched_pred_indices,
+        lit_pred_indices,
+        lit_pred_terms,
+        active_syn_indices,
+        active_syn_terms,
+        anchor_matched_terms,
+        unmatched_named_entities,
+        eligible_count_by_group,
+        literal_addr_hit=literal_addr_hit,
+        explicit_anchor=explicit_anchor,
+        unique_slot_anchor=unique_slot_anchor,
+        ambient_project_anchor=ambient_project_anchor,
+        personal_self_anchor=personal_self_anchor,
+        has_foothold=has_foothold,
+        exact_slot_leaf_hit=exact_slot_leaf_hit,
+        syn_slot_leaf_hit=syn_slot_leaf_hit,
+        focus_matched=focus_matched,
+        contradicts_focus=contradicts_focus,
+        pred_coverage=pred_coverage,
+        generic_ratio=generic_ratio,
+        raw_matched_pred_idf=raw_matched_pred_idf,
+        anchor_label=anchor_label,
+        attr_label=attr_label,
+        admit_fn=_admit,
     )
-
-    # E2-pref: Bounded explicit_recall-only lookup over scoped kind='preference' records.
-    # Runs BEFORE generic E2/E4 so a bare 'preferences'->'prefer' hit cannot hijack a qualified
-    # preference question like 'What are my travel preferences?' or 'What are my coding preferences?'.
-    if _is_preference_inventory_query(q_analysis):
-        has_self_ref = bool(_SELF_REF_RE.search(q_analysis.raw))
-        anchor_hit_set = set(anchor_matched_terms)
-        qualifiers = [
-            g
-            for g in q_analysis.groups
-            if not g.is_faint
-            and g.term not in _PREF_QUERY_TERMS
-            and not (set(g.lit) & _PREF_QUERY_TERMS)
-            and g.term not in _PREF_SCOPE_FILLER
-            and g.term not in anchor_hit_set
-        ]
-        cand_forms = surfaces.predicate_forms | surfaces.slot_leaf_forms | surfaces.entity_anchors
-
-        def _qual_matches(qg: QueryGroup) -> bool:
-            q_forms = set(qg.lit) | set(qg.syns) | {qg.term}
-            alias_forms = _PREF_SUBJECT_ALIASES.get(qg.term, frozenset())
-            return (
-                bool(q_forms & cand_forms)
-                or any(" " in t and _phrase_present(surfaces.full_folded_text, t) for t in q_forms)
-                or bool(alias_forms & cand_forms)
-            )
-
-        pref_other_anchor = bool(
-            not explicit_anchor
-            and any(
-                g.term in vault_anchor_pool and g.term not in _PREF_SUBJECT_ALIASES
-                for g in asked_pred_groups
-            )
-        )
-        if cand.kind == "preference" and not pref_other_anchor and not unmatched_named_entities:
-            if not qualifiers:
-                if has_self_ref:
-                    score = 4.5
-                    return _admit("E2_preference_inventory", "preference_match", "saved preference", anchored_flag=True)
-                return None, "below_gate"
-            if has_self_ref and all(_qual_matches(qg) for qg in qualifiers):
-                score = 5.0
-                return _admit(
-                    "E2_preference_subject",
-                    "preference_match",
-                    f"preference for {qualifiers[0].term}",
-                    anchored_flag=True,
-                )
-            return None, "below_gate"
-        if not qualifiers and not has_self_ref:
-            return None, "below_gate"
-        if qualifiers and not any(_qual_matches(qg) for qg in qualifiers):
-            return None, "below_gate"
-
-    # E2: Anchored (explicit entity anchor, unique slot, ambient project, or personal self-anchor)
-    is_e2_anchored = explicit_anchor or unique_slot_anchor or ambient_project_anchor or personal_self_anchor
-    if is_e2_anchored:
-        # Entity-inspect cue ("what do we know about X", "status of X") with no unstored asked attribute
-        if q_analysis.is_entity_inspect and (explicit_anchor or ambient_project_anchor) and len(asked_pred_groups) == 0:
-            return _admit(
-                "E2_entity_inspect",
-                "entity_inspect",
-                f"project overview for {anchor_label or cand.project_id}",
-                anchored_flag=True,
-            )
-
-        if wh.focus_type == "who" and focus_matched and exact_slot_leaf_hit and (explicit_anchor or ambient_project_anchor or personal_self_anchor):
-            reason = f"anchor {anchor_label or cand.project_id} + role {attr_label or wh.head_token}"
-            return _admit("E2_anchored", "anchored_attribute", reason, anchored_flag=True)
-
-        if len(matched_pred_indices) >= 1:
-            # Missing-attribute decoy check: 3+ asked predicates with only 1 non-focus modifier hit
-            if (
-                not wh.is_multi_aspect
-                and len(asked_pred_groups) >= 3
-                and len(matched_pred_indices) == 1
-                and not focus_matched
-                and not exact_slot_leaf_hit
-                and pred_coverage < 0.30
-            ):
-                return None, "below_gate"
-            # Multi-predicate wh-question where focus head missed and coverage is weak
-            if (
-                wh.focus_type in ("who", "what")
-                and not wh.is_multi_aspect
-                and len(asked_pred_groups) >= 3
-                and not focus_matched
-                and not exact_slot_leaf_hit
-                and pred_coverage < 0.35
-            ):
-                return None, "below_gate"
-
-            # Self-anchored personal slot guard: a single broad verb/leaf match (e.g. collect->pickup)
-            # cannot hijack a multi-predicate question whose object nouns are absent from the candidate.
-            if (
-                personal_self_anchor
-                and not explicit_anchor
-                and not unique_slot_anchor
-                and len(asked_pred_groups) >= 3
-                and len(matched_pred_indices) == 1
-                and pred_coverage < 0.45
-            ):
-                return None, "below_gate"
-
-            admits_e2 = (
-                (exact_slot_leaf_hit and explicit_anchor and pred_coverage >= 0.10)
-                or (exact_slot_leaf_hit and ambient_project_anchor and pred_coverage >= 0.18)
-                or (exact_slot_leaf_hit and unique_slot_anchor and len(asked_pred_groups) <= 3 and (q_analysis.has_memory_cue or pred_coverage >= 0.22))
-                or (exact_slot_leaf_hit and (pred_coverage >= 0.30 or len(matched_pred_indices) >= 2 or len(asked_pred_groups) <= 2))
-                or (syn_slot_leaf_hit and (has_foothold or personal_self_anchor) and (pred_coverage >= 0.40 or len(matched_pred_indices) >= 2 or len(asked_pred_groups) <= 2))
-                or (wh.is_multi_aspect and (explicit_anchor or ambient_project_anchor) and len(lit_pred_indices) >= 1 and raw_matched_pred_idf >= 1.8 and pred_coverage >= 0.15)
-                or (focus_matched and pred_coverage >= 0.25 and raw_matched_pred_idf >= 1.4)
-                or (pred_coverage >= 0.30 and raw_matched_pred_idf >= 1.8)
-                or (
-                    len(matched_pred_indices) >= 2
-                    and pred_coverage >= 0.25
-                    and raw_matched_pred_idf >= 1.8
-                    and (not wh.focus_tokens or focus_matched or wh.is_multi_aspect)
-                )
-            )
-            if admits_e2:
-                if personal_self_anchor and not explicit_anchor:
-                    reason = f"asked attribute {attr_label}" if attr_label else "matched personal attribute"
-                    return _admit("E2_self_anchored", "self_anchored_attribute", reason, anchored_flag=True)
-                if anchor_label and attr_label:
-                    reason = f"anchor {anchor_label} + attribute {attr_label}"
-                else:
-                    reason = f"matched attribute {attr_label or anchor_label}"
-                return _admit("E2_anchored", "anchored_attribute", reason, anchored_flag=True)
-
-    # E4: Single-attribute personal / scope question (avoids requiring 2-word unanchored floor).
-    if len(matched_pred_indices) >= 1 and generic_ratio <= 0.50 and not query_has_other_vault_anchor and not unmatched_named_entities:
-        focused_small = 1 <= len(asked_pred_groups) <= 2
-        if focused_small:
-            unique_in_scope = (
-                (exact_slot_leaf_hit and surfaces.is_personal_self_slot)
-                or q_analysis.is_plural_list
-                or all(eligible_count_by_group.get(idx, 99) <= 2 for idx in matched_pred_indices)
-            )
-            attr_ok = (
-                exact_slot_leaf_hit
-                or syn_slot_leaf_hit
-                or (pred_coverage >= 0.45 and raw_matched_pred_idf >= 1.8 and (len(lit_pred_indices) >= 1 or unique_in_scope))
-            )
-            if unique_in_scope and attr_ok:
-                reason = f"asked attribute {attr_label}" if attr_label else "matched asked attribute"
-                return _admit("E4_single_attr", "asked_attribute", reason, anchored_flag=bool(surfaces.is_personal_self_slot))
-
-    # E3: Unanchored multi-token recall
-    if len(matched_pred_indices) >= 2 and generic_ratio <= 0.45:
-        if query_has_other_vault_anchor and not (len(lit_pred_indices) >= 2 and pred_coverage >= 0.55):
-            return None, "below_gate"
-        has_lit_or_multi_syn = (
-            len(lit_pred_indices) >= 1
-            or (len(active_syn_indices) >= 2 and pred_coverage >= 0.45 and raw_matched_pred_idf >= 2.5)
-        )
-        cov_ok = (
-            (pred_coverage >= 0.38 and raw_matched_pred_idf >= 2.0)
-            or (len(lit_pred_indices) >= 2 and pred_coverage >= 0.32 and raw_matched_pred_idf >= 2.0)
-        )
-        if has_lit_or_multi_syn and cov_ok:
-            terms_str = ", ".join((lit_pred_terms + active_syn_terms)[:3])
-            return _admit("E3_unanchored", "multi_term_match", f"matched terms: {terms_str}", anchored_flag=False)
-
-    return None, "below_gate"
 
 
 def render_claim_line(cand: CandidateItem, *, label_scope: bool = False, text_override: str | None = None) -> str:
@@ -4081,7 +4248,6 @@ def _apply_unanchored_flood_guard(admitted: list[AdmittedItem], not_loaded: dict
 
 @dataclass
 class _PackUnit:
-    unit_key: tuple
     items: list[AdmittedItem]
     is_standing: bool
     is_disputed: bool
@@ -4156,28 +4322,7 @@ def pack_admitted_units(
                     if unrequested_sub and (a.pred_coverage < top.pred_coverage or a.score < top.score):
                         new_score *= 0.72
                 if new_score != a.score:
-                    a = AdmittedItem(
-                        candidate=a.candidate,
-                        score=new_score,
-                        path=a.path,
-                        match_reason=a.match_reason,
-                        reason_code=a.reason_code,
-                        matched_groups=a.matched_groups,
-                        covered_pred_groups=a.covered_pred_groups,
-                        focus_matched=a.focus_matched,
-                        anchored=a.anchored,
-                        is_standing=a.is_standing,
-                        is_override=a.is_override,
-                        is_disputed=a.is_disputed,
-                        pred_coverage=a.pred_coverage,
-                        exact_slot_or_addr=a.exact_slot_or_addr,
-                        matched_pred_idf=a.matched_pred_idf,
-                        contradicts_focus=a.contradicts_focus,
-                        subdomain_tokens=a.subdomain_tokens,
-                        dispute_peers=a.dispute_peers,
-                        is_personal_self=a.is_personal_self,
-                        explicit_anchored=a.explicit_anchored,
-                    )
+                    a = replace(a, score=new_score)
             adjusted.append(a)
         work = adjusted
         work.sort(key=_rank_key, reverse=True)
@@ -4265,11 +4410,9 @@ def pack_admitted_units(
                             matched_pred_idf=a.matched_pred_idf,
                         )
                     )
-            unit_key = tuple(sorted((it.candidate.space, it.candidate.entity, it.candidate.id) for it in unit_items))
             cov_union = frozenset().union(*(it.covered_pred_groups for it in unit_items))
             units.append(
                 _PackUnit(
-                    unit_key=unit_key,
                     items=unit_items,
                     is_standing=False,
                     is_disputed=True,
@@ -4287,7 +4430,6 @@ def pack_admitted_units(
             consumed_refs.add(ref_key)
             units.append(
                 _PackUnit(
-                    unit_key=(ref_key,),
                     items=[a],
                     is_standing=a.is_standing,
                     is_disputed=a.is_disputed,
@@ -4489,6 +4631,7 @@ def evaluate_vault_recall(
     label_scope: bool = False,
     pack: bool = True,
     semantic_hook: Any = None,
+    cfg: Any = None,
 ) -> VaultRecallResult:
     """Run full Stage-1 discovery + truth evaluation + Stage-2 admission + optional semantic hook + packing."""
     t0 = time.perf_counter()
@@ -4497,19 +4640,24 @@ def evaluate_vault_recall(
         return (time.perf_counter() - t0) * 1000.0
 
     # Fail closed on unbound, unknown, or vault-conflicting scope
-    loaded_cfg = None
+    loaded_cfg = cfg
     cfg_scope: str | None = None
-    if isinstance(instance_dir_or_con, (str, Path)):
+    if loaded_cfg is None and isinstance(instance_dir_or_con, (str, Path)):
         cfg_file = Path(instance_dir_or_con) / "brain.toml"
         if cfg_file.exists() or cfg_file.is_symlink():
             loaded_cfg = load_config(instance_dir_or_con)
-            cfg_scope = str(loaded_cfg.scope or "shared").strip().lower()
+    if loaded_cfg is not None:
+        cfg_scope = str(loaded_cfg.scope or "shared").strip().lower()
 
+    # Automatic semantic_rescue is retired in v1.0: gate.py only uses an optional verifier veto,
+    # so never load an embedder-only semantic hook (e.g. potion-base-8M) during ledger recall.
     active_hook = semantic_hook
-    if active_hook is None and loaded_cfg is not None and loaded_cfg.semantic.enabled:
+    if active_hook is None and loaded_cfg is not None and loaded_cfg.semantic.enabled and loaded_cfg.semantic.verifier != "none":
         from brill_brain import semantic as semantic_mod
 
-        active_hook = semantic_mod.load_semantic_hook(loaded_cfg.semantic)
+        active_hook = semantic_mod.load_semantic_hook(
+            loaded_cfg.semantic, load_embedder=False, load_verifier=True
+        )
     if active_hook is not None and not (active_hook.has_verifier() or active_hook.has_embedder()):
         active_hook = None
     hook_params: tuple[float, float, int] | None = None
@@ -4519,17 +4667,6 @@ def evaluate_vault_recall(
     norm_scope = str(scope or "unbound").strip().lower()
     norm_sf = str(space_filter).strip().lower() if space_filter else None
     if norm_scope == "unbound" or norm_scope not in ("personal", "work", "both", "general"):
-        return VaultRecallResult(
-            abstained=True,
-            abstain_reason="unbound_scope",
-            items=[],
-            admitted=[],
-            injected_text="",
-            tokens_injected=0,
-            not_loaded={"unbound_scope": 1},
-            latency_ms=_elapsed_ms(),
-        )
-    if cfg_scope == "unbound" and norm_sf is None and norm_scope == "general":
         return VaultRecallResult(
             abstained=True,
             abstain_reason="unbound_scope",
@@ -4677,6 +4814,7 @@ def evaluate_vault_recall(
                             cnt += 1
                     eligible_count_by_group[g.index] = cnt
 
+            q_ctx = _build_query_eval_context(q_analysis, stats, project)
             for cand, surf in zip(eligible, surfaces_list):
                 adm, rej = _evaluate_candidate(
                     cand,
@@ -4686,6 +4824,7 @@ def evaluate_vault_recall(
                     project=project,
                     eligible_count_by_group=eligible_count_by_group,
                     surfaces=surf,
+                    q_ctx=q_ctx,
                 )
                 if adm is not None:
                     if adm.is_disputed:

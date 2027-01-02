@@ -32,10 +32,6 @@ def _resolve_read_space(cfg: BrainConfig, requested_space: str | None) -> tuple[
         if req is None or req == cfg_scope:
             return cfg_scope, False
         return None, True
-    if cfg_scope == "unbound":
-        if req is None or req == "unbound":
-            return None, True
-        return req, False
     if req == "unbound":
         return None, True
     return req, False
@@ -46,13 +42,10 @@ def _session_space_allowed(cfg: BrainConfig, requested_space: str | None) -> boo
 
     sessions.sqlite3 has no per-row space column:
     - Dedicated personal/work vaults only allow omitted space or matching cfg.scope.
-    - Unbound vaults always fail closed.
     - Shared vaults allow unscoped session access (space=None) and fail closed when an
       explicit space filter is requested so unscoped transcripts never leak across spaces.
     """
     cfg_scope = str(cfg.scope or "shared").strip().lower()
-    if cfg_scope == "unbound":
-        return False
     req = str(requested_space).strip().lower() if requested_space else None
     if req is None:
         return True
@@ -65,16 +58,16 @@ def _resolve_recall_scope(
     instance_dir: str | Path,
     scope: str | None,
     project: str | None = None,
+    *,
+    cfg: BrainConfig | None = None,
 ) -> str:
     """Resolve effective scope identically for recall() and preview() on a single instance."""
-    cfg = load_config(instance_dir)
-    cfg_scope = str(cfg.scope or "shared").strip().lower()
+    loaded_cfg = cfg if cfg is not None else load_config(instance_dir)
+    cfg_scope = str(loaded_cfg.scope or "shared").strip().lower()
     req = str(scope).strip().lower() if scope is not None else None
 
     if req == "unbound":
         return "unbound"
-    if cfg_scope == "unbound":
-        return req if req in ("personal", "work", "both", "general") else "unbound"
     if cfg_scope in ("personal", "work"):
         return cfg_scope if req is None else req
 
@@ -725,10 +718,12 @@ def search(
             if len(groups) > 1:
                 passes.append((False, False))
 
+            seen_fts_exprs: set[str] = set()
             for req_all, lit_only in passes:
                 expr = _build_fts_expr(groups, require_all=req_all, literal_only=lit_only)
-                if not expr:
+                if not expr or expr in seen_fts_exprs:
                     continue
+                seen_fts_exprs.add(expr)
                 sql_where = ["search_fts MATCH ?", f"entity IN ({ent_marks})"]
                 params: list = [expr, *ledger_entities]
                 if eff_space:
@@ -973,7 +968,8 @@ def recall(
             semantic_hook=semantic_hook,
         )
 
-    eff_scope = _resolve_recall_scope(instance_dir_or_router, scope, project)
+    loaded_cfg = load_config(instance_dir_or_router)
+    eff_scope = _resolve_recall_scope(instance_dir_or_router, scope, project, cfg=loaded_cfg)
     now_ts = truth.parse_iso_utc(as_of) if as_of else datetime.now(timezone.utc).timestamp()
     assert now_ts is not None
     as_of_iso = truth.format_iso_utc(now_ts)
@@ -993,6 +989,7 @@ def recall(
         label_scope=(eff_scope == "both"),
         pack=True,
         semantic_hook=semantic_hook,
+        cfg=loaded_cfg,
     )
     if mode == "explicit_recall" and res.abstained:
         from brill_brain.sessions.store import explicit_recall_session_fallback
@@ -1011,6 +1008,7 @@ def recall(
             ledger_abstain_reason=res.abstain_reason,
             ledger_not_loaded=res.not_loaded,
             semantic_hook=semantic_hook,
+            cfg=loaded_cfg,
         )
         if fb is not None:
             return {

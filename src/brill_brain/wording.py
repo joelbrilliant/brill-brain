@@ -214,7 +214,10 @@ class Token:
 
 def fold(text: str) -> str:
     """Lowercase without combining accents, matching SQLite unicode61 folding."""
-    norm = unicodedata.normalize("NFKD", str(text or ""))
+    s = str(text or "")
+    if s.isascii():
+        return s.lower()
+    norm = unicodedata.normalize("NFKD", s)
     return "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
 
 

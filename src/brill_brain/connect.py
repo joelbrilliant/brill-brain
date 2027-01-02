@@ -23,13 +23,14 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from brill_brain import BrillBrainError
 from brill_brain.config import load_config
 from brill_brain.store import utc_now
 
 HARNESSES = ("codex", "antigravity", "t3", "cursor", "claude", "gemini", "hermes", "grok")
 
 
-class ConnectError(Exception):
+class ConnectError(BrillBrainError):
     """Raised when connect prerequisites fail."""
 
 

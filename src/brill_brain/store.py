@@ -8,14 +8,13 @@ import os
 import re
 import secrets
 import sqlite3
-import tarfile
 import tempfile
 import tomllib
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
 
-from brill_brain import SCHEMA_VERSION, __version__
+from brill_brain import BrillBrainError, SCHEMA_VERSION, __version__
 from brill_brain.config import (
     BrainConfig,
     default_ledger_name,
@@ -31,7 +30,7 @@ DB_FILENAME = "brain.sqlite3"
 SESSIONS_FILENAME = "sessions.sqlite3"
 
 
-class StoreError(Exception):
+class StoreError(BrillBrainError):
     """Raised on database initialization, migration, or integrity errors."""
 
 
@@ -1390,6 +1389,8 @@ def backup_instance(
         }
         manifest_path = stage / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        import tarfile
 
         bundle_path = out / f"{cfg.name}-{stamp}-seq{last_seq}-{clean_label}.tar.gz"
         with tarfile.open(bundle_path, "w:gz") as tar:

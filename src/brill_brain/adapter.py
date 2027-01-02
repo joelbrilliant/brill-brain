@@ -238,7 +238,7 @@ def _live_session_texts_from_con(
     ).fetchall()
     fgt_local = {str(r[0]) for r in scon.execute("SELECT id FROM forgotten_sessions").fetchall()}
     suppressed_sids = fgt_sessions | fgt_local
-    live: dict[str, str] = {}
+    allowed_rows: dict[str, sqlite3.Row] = {}
     for sr in sess_rows:
         sid = str(sr["id"])
         if sid in suppressed_sids:
@@ -252,10 +252,22 @@ def _live_session_texts_from_con(
             has_cwds_col=has_cwds,
         ):
             continue
-        mrows = scon.execute(
-            "SELECT seq, msg_key, role, content, timestamp FROM messages WHERE session_fk = ? ORDER BY seq ASC",
-            (sid,),
-        ).fetchall()
+        allowed_rows[sid] = sr
+
+    if not allowed_rows:
+        return {}
+
+    msgs_by_sid: dict[str, list[sqlite3.Row]] = {}
+    for mr in scon.execute(
+        "SELECT session_fk, seq, msg_key, role, content, timestamp FROM messages ORDER BY session_fk ASC, seq ASC"
+    ).fetchall():
+        sid_m = str(mr["session_fk"])
+        if sid_m in allowed_rows:
+            msgs_by_sid.setdefault(sid_m, []).append(mr)
+
+    live: dict[str, str] = {}
+    for sid, sr in allowed_rows.items():
+        mrows = msgs_by_sid.get(sid)
         if not mrows:
             continue
         tombs = turn_tombs_by_sid.get(sid) or []
@@ -527,32 +539,37 @@ def train_vault_potion_adapter(
             f"need at least 2 valid live feedback pairs to adapt (found {len(clean_pairs)}; record pairs with `brill-brain sessions feedback` or pass --pairs-file)"
         )
 
-    # Phase 2: Pure-NumPy CPU training outside locks (~60 ms).
+    # Phase 2: Pure-NumPy CPU training outside locks (~15-60 ms).
     tok = _load_hf_tokenizer(model_dir / "tokenizer.json")
     with safe_open(str(model_dir / "model.safetensors"), framework="numpy") as fh:
-        emb = fh.get_tensor("embeddings").astype(np.float32)
+        emb = fh.get_tensor("embeddings").astype(np.float32, copy=False)
     dim = int(emb.shape[1])
 
-    def _norm(vec):
-        n = float(np.linalg.norm(vec))
-        return vec / n if n > 1e-12 else np.zeros(dim, dtype=np.float32)
+    def _encode_norm_batch(texts: list[str]) -> tuple[Any, list[bool]]:
+        mat = np.zeros((len(texts), dim), dtype=np.float32)
+        non_empty: list[bool] = []
+        add_reduce = np.add.reduce
+        for idx, enc in enumerate(tok.encode_batch(texts, add_special_tokens=False)):
+            ids = enc.ids
+            if ids:
+                add_reduce(emb[ids], axis=0, out=mat[idx])
+                non_empty.append(True)
+            else:
+                non_empty.append(False)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        np.divide(mat, norms, out=mat, where=norms > 1e-12)
+        return mat, non_empty
 
     all_sids = sorted(live_sessions.keys())
     sid_to_idx = {sid: i for i, sid in enumerate(all_sids)}
-    doc_mat = np.zeros((len(all_sids), dim), dtype=np.float32)
-    doc_encs = tok.encode_batch([live_sessions[s] for s in all_sids], add_special_tokens=False)
-    for idx, enc in enumerate(doc_encs):
-        if enc.ids:
-            doc_mat[idx] = _norm(emb[enc.ids].mean(axis=0))
+    doc_mat, _ = _encode_norm_batch([live_sessions[s] for s in all_sids])
 
-    train_vecs: list[tuple[Any, int]] = []
-    q_encs = tok.encode_batch([q for q, _ in clean_pairs], add_special_tokens=False)
-    for enc, (_q, sid) in zip(q_encs, clean_pairs):
-        if enc.ids:
-            train_vecs.append((_norm(emb[enc.ids].mean(axis=0)), sid_to_idx[sid]))
-
-    if len(train_vecs) < 2:
+    q_mat_all, q_non_empty = _encode_norm_batch([q for q, _ in clean_pairs])
+    valid_q_indices = [i for i, ok in enumerate(q_non_empty) if ok]
+    if len(valid_q_indices) < 2:
         raise ValueError("too few tokenisable feedback pairs to train adapter")
+    q_mat = np.ascontiguousarray(q_mat_all[valid_q_indices])
+    gold_arr = np.array([sid_to_idx[clean_pairs[i][1]] for i in valid_q_indices], dtype=np.int64)
 
     t0 = time.perf_counter()
     rng = np.random.default_rng(int(seed))
@@ -561,28 +578,31 @@ def train_vault_potion_adapter(
     m = np.zeros_like(W)
     v = np.zeros_like(W)
     step = 0
-    order = np.arange(len(train_vecs))
-    batch_size = min(16, max(1, len(train_vecs)))
+    n_train = len(valid_q_indices)
+    order = np.arange(n_train)
+    batch_size = min(16, max(1, n_train))
+    inv_temp = np.float32(1.0 / float(temperature))
+    l2_f = np.float32(float(l2))
+    lr_f = np.float32(float(lr))
 
     for _ in range(int(epochs)):
         rng.shuffle(order)
-        for start in range(0, len(order), batch_size):
+        for start in range(0, n_train, batch_size):
             batch = order[start : start + batch_size]
-            grad = np.zeros_like(W)
-            for idx in batch:
-                qv, gold_idx = train_vecs[int(idx)]
-                qp = qv @ W
-                logits = (doc_mat @ qp) / float(temperature)
-                logits -= float(np.max(logits))
-                exps = np.exp(logits)
-                probs = exps / float(np.sum(exps))
-                probs[gold_idx] -= 1.0
-                grad += np.outer(qv, (doc_mat.T @ probs) / float(temperature))
-            grad = (grad / max(1, len(batch))) + float(l2) * (W - identity)
+            qb = q_mat[batch]
+            gb = gold_arr[batch]
+            qp = qb @ W
+            logits = (qp @ doc_mat.T) * inv_temp
+            logits -= np.max(logits, axis=1, keepdims=True)
+            exps = np.exp(logits)
+            probs = exps / np.sum(exps, axis=1, keepdims=True)
+            probs[np.arange(len(batch)), gb] -= 1.0
+            dqp = (probs @ doc_mat) * inv_temp
+            grad = (qb.T @ dqp) / np.float32(max(1, len(batch))) + l2_f * (W - identity)
             step += 1
-            m = 0.9 * m + 0.1 * grad
-            v = 0.999 * v + 0.001 * (grad * grad)
-            W -= float(lr) * (m / (1.0 - 0.9**step)) / (np.sqrt(v / (1.0 - 0.999**step)) + 1e-8)
+            m = np.float32(0.9) * m + np.float32(0.1) * grad
+            v = np.float32(0.999) * v + np.float32(0.001) * (grad * grad)
+            W -= lr_f * (m / np.float32(1.0 - 0.9**step)) / (np.sqrt(v / np.float32(1.0 - 0.999**step)) + np.float32(1e-8))
 
     if W.shape != (dim, dim) or not bool(np.isfinite(W).all()):
         raise SemanticPluginError("trained adapter produced non-finite weights")
@@ -674,7 +694,7 @@ def train_vault_potion_adapter(
         "adapter_bytes": adapter_bytes,
         "dim": dim,
         "sessions_indexed": len(all_sids),
-        "pairs_used": len(train_vecs),
+        "pairs_used": n_train,
         "pairs_skipped": skipped_pairs,
         "l2": float(l2),
         "epochs": int(epochs),
