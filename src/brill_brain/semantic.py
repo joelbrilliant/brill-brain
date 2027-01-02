@@ -66,19 +66,6 @@ class SemanticHook(Protocol):
     ) -> list[tuple[str, float]]:
         return []
 
-    def rank_cached_if_hit(
-        self,
-        vault_key: str,
-        write_seq: int,
-        query: str,
-        top_k: int,
-        *,
-        cache_tag: str,
-    ) -> list[tuple[str, float]] | None:
-        if self._embedder is None or not hasattr(self._embedder, "rank_cached_if_hit"):
-            return None
-        return self._embedder.rank_cached_if_hit(vault_key, write_seq, query, top_k, cache_tag=cache_tag)
-
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
         return None
 
@@ -124,19 +111,6 @@ class NoOpSemanticHook:
         cache_tag: str | None = None,
     ) -> list[tuple[str, float]]:
         return []
-
-    def rank_cached_if_hit(
-        self,
-        vault_key: str,
-        write_seq: int,
-        query: str,
-        top_k: int,
-        *,
-        cache_tag: str,
-    ) -> list[tuple[str, float]] | None:
-        if self._embedder is None or not hasattr(self._embedder, "rank_cached_if_hit"):
-            return None
-        return self._embedder.rank_cached_if_hit(vault_key, write_seq, query, top_k, cache_tag=cache_tag)
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
         return None
@@ -509,12 +483,15 @@ class PotionEmbedder:
     def _encode_batch(self, texts: list[str]) -> Any:
         np = self._np
         out = np.zeros((len(texts), self._dim), dtype=np.float32)
+        counts = np.ones((len(texts), 1), dtype=np.float32)
         emb = self._emb
         add_reduce = np.add.reduce
         for idx, enc in enumerate(self._tok.encode_batch([str(t or "") for t in texts], add_special_tokens=False)):
             ids = enc.ids
             if ids:
                 add_reduce(emb[ids], axis=0, out=out[idx])
+                counts[idx, 0] = len(ids)
+        out /= counts
         norms = np.linalg.norm(out, axis=1, keepdims=True)
         np.divide(out, norms, out=out, where=norms > 1e-12)
         return out
@@ -536,34 +513,24 @@ class PotionEmbedder:
             if pnorm > 1e-12:
                 qv = proj / pnorm
         sims = mat @ qv
-        if top_k < len(sims) and hasattr(np, "argpartition"):
-            part = np.argpartition(-sims, top_k - 1)[:top_k]
-            order = sorted((int(i) for i in part), key=lambda idx: (-float(sims[idx]), idx))
+        if (
+            top_k < len(sims)
+            and hasattr(np, "partition")
+            and hasattr(np, "flatnonzero")
+            and hasattr(np, "concatenate")
+        ):
+            neg = -sims
+            kth = float(np.partition(neg, top_k - 1)[top_k - 1])
+            strict = np.flatnonzero(neg < kth)
+            if len(strict) < top_k:
+                tied = np.flatnonzero(neg == kth)[: top_k - len(strict)]
+                cand = np.concatenate((strict, tied))
+            else:
+                cand = strict[:top_k]
+            order = cand[np.argsort(neg[cand], kind="stable")]
         else:
-            order = [int(i) for i in np.argsort(-sims)[:top_k]]
-        return [(ids[i], float(sims[i])) for i in order]
-
-    def rank_cached_if_hit(
-        self,
-        vault_key: str,
-        write_seq: int,
-        query: str,
-        top_k: int,
-        *,
-        cache_tag: str,
-    ) -> list[tuple[str, float]] | None:
-        """Score directly against the cached matrix on exact key match without rebuilding item payloads."""
-        if top_k <= 0 or not cache_tag:
-            return None
-        ckey = (vault_key, write_seq, cache_tag)
-        with self._lock:
-            cached = self._cache.get(ckey)
-        if cached is None:
-            return None
-        ids, mat = cached
-        if not ids:
-            return []
-        return self._score_matrix(vault_key, query, ids, mat, min(top_k, len(ids)))
+            order = np.argsort(-sims, kind="stable")[:top_k] if hasattr(np, "partition") else np.argsort(-sims)[:top_k]
+        return [(ids[int(i)], float(sims[int(i)])) for i in order]
 
     def rank_scored(
         self,
@@ -795,19 +762,6 @@ class ConfiguredSemanticHook:
             return self._embedder.rank_scored(vault_key, write_seq, query, items, top_k, cache_tag=cache_tag)
         ranked_ids = self._embedder.rank(vault_key, write_seq, query, items, top_k)
         return [(cid, None) for cid in ranked_ids]
-
-    def rank_cached_if_hit(
-        self,
-        vault_key: str,
-        write_seq: int,
-        query: str,
-        top_k: int,
-        *,
-        cache_tag: str,
-    ) -> list[tuple[str, float]] | None:
-        if self._embedder is None or not hasattr(self._embedder, "rank_cached_if_hit"):
-            return None
-        return self._embedder.rank_cached_if_hit(vault_key, write_seq, query, top_k, cache_tag=cache_tag)
 
     def clear_vault_cache(self, vault_key: str | None = None) -> None:
         if self._embedder is not None and hasattr(self._embedder, "clear_vault_cache"):

@@ -10,9 +10,8 @@ import shlex
 import sys
 from pathlib import Path
 
-from brill_brain import __version__, search
+from brill_brain import __version__
 from brill_brain.config import load_config
-from brill_brain.sessions.store import sessions_query
 
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_VERSION = "2025-11-25"
@@ -196,6 +195,13 @@ def _server_instructions(instance_dir: Path) -> str:
 
 def run_tool(instance_dir: Path, name: str, args: dict) -> tuple[str, bool]:
     try:
+        if name == "sessions_query":
+            from brill_brain.sessions.store import sessions_query
+
+            res = sessions_query(instance_dir, str(args.get("sql") or ""), limit=int(args.get("limit") or 50))
+            return json.dumps(res, indent=2), False
+        from brill_brain import search
+
         if name == "recall":
             res = search.recall(
                 instance_dir,
@@ -261,9 +267,6 @@ def run_tool(instance_dir: Path, name: str, args: dict) -> tuple[str, bool]:
                 str(args.get("id") or ""),
                 space=args.get("space"),
             )
-            return json.dumps(res, indent=2), False
-        if name == "sessions_query":
-            res = sessions_query(instance_dir, str(args.get("sql") or ""), limit=int(args.get("limit") or 50))
             return json.dumps(res, indent=2), False
         return json.dumps({"error": f"unknown tool: {name}"}), True
     except Exception as exc:

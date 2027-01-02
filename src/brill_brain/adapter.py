@@ -547,15 +547,18 @@ def train_vault_potion_adapter(
 
     def _encode_norm_batch(texts: list[str]) -> tuple[Any, list[bool]]:
         mat = np.zeros((len(texts), dim), dtype=np.float32)
+        counts = np.ones((len(texts), 1), dtype=np.float32)
         non_empty: list[bool] = []
         add_reduce = np.add.reduce
         for idx, enc in enumerate(tok.encode_batch(texts, add_special_tokens=False)):
             ids = enc.ids
             if ids:
                 add_reduce(emb[ids], axis=0, out=mat[idx])
+                counts[idx, 0] = len(ids)
                 non_empty.append(True)
             else:
                 non_empty.append(False)
+        mat /= counts
         norms = np.linalg.norm(mat, axis=1, keepdims=True)
         np.divide(mat, norms, out=mat, where=norms > 1e-12)
         return mat, non_empty

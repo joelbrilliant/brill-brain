@@ -736,8 +736,8 @@ def _json_list(raw: object) -> list[str]:
     return []
 
 
-def row_to_truth_record(row: sqlite3.Row) -> TruthRecord:
-    keys = set(row.keys())
+def row_to_truth_record(row: sqlite3.Row, *, keys: set[str] | frozenset[str] | None = None) -> TruthRecord:
+    keys = set(row.keys()) if keys is None else keys
     return TruthRecord(
         id=str(row["id"]),
         space=str(row["space"] if "space" in keys else "general"),  # type: ignore[arg-type]
@@ -785,7 +785,8 @@ def load_truth_snapshot(con: sqlite3.Connection, *, space: Space | None = None) 
         rec_rows = con.execute("SELECT * FROM records WHERE space = ?", (space,)).fetchall()
     else:
         rec_rows = con.execute("SELECT * FROM records").fetchall()
-    records = [row_to_truth_record(r) for r in rec_rows]
+    rec_keys = frozenset(rec_rows[0].keys()) if rec_rows else frozenset()
+    records = [row_to_truth_record(r, keys=rec_keys) for r in rec_rows]
 
     tomb_ids: set[str] = set()
     tomb_hashes: set[str] = set()

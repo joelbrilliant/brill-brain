@@ -640,19 +640,17 @@ class _VaultStats:
     acronym_phrases: dict[str, tuple[str, ...]]
     fts_vocab: frozenset[str]
     vault_anchor_pool: frozenset[str] = frozenset()
-    vault_hmac_key: bytes | None = None
     alias_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
     surfaces_cache: dict[tuple[str, str, str, str, bool], CandidateSurfaces] = field(default_factory=dict)
 
-    def idf(self, term: str) -> float:
-        t = wording.fold(term)
+    def idf_folded(self, t: str) -> float:
         if not t:
             return 0.0
         if " " in t:
             parts = [p for p in t.split() if len(p) >= 2 and p not in wording.ASKING]
             if not parts:
                 return 1.0
-            return max(self.idf(p) for p in parts)
+            return max(self.idf_folded(p) for p in parts)
         n_eff = max(self.n_docs, 20)
         d = self.df.get(t, self.df.get(wording.singular(t), 0))
         if (
@@ -664,8 +662,10 @@ class _VaultStats:
             return 0.15
         return math.log(1.0 + (n_eff - d + 0.5) / (d + 0.5))
 
-    def is_flood_generic(self, term: str) -> bool:
-        t = wording.fold(term)
+    def idf(self, term: str) -> float:
+        return self.idf_folded(wording.fold(term))
+
+    def is_flood_generic_folded(self, t: str) -> bool:
         if not t or " " in t:
             return False
         if t in self.project_tokens or t in self.key_prefixes:
@@ -674,6 +674,9 @@ class _VaultStats:
             return False
         d = self.df.get(t, self.df.get(wording.singular(t), 0))
         return (d / max(1, self.n_docs)) > 0.35
+
+    def is_flood_generic(self, term: str) -> bool:
+        return self.is_flood_generic_folded(wording.fold(term))
 
 
 _IDF_CACHE_LOCK = threading.Lock()
@@ -805,7 +808,15 @@ def _get_vault_stats(
     except sqlite3.Error:
         sig = (0, 0, 0, 0, 0, 0, 0, 0, 1)
 
-    cache_key = (db_id, scope, space_filter or "*", sig, bool(include_tentative))
+    hmac_tag = ""
+    if schema_ver >= 2 and sig[6] > 0:
+        cur_hmac = read_vault_hmac_key(con)
+        if cur_hmac is not None:
+            import hashlib as _hl
+
+            hmac_tag = _hl.sha256(cur_hmac).hexdigest()[:16]
+
+    cache_key = (db_id, scope, space_filter or "*", sig, hmac_tag, bool(include_tentative))
     with _IDF_CACHE_LOCK:
         build_epoch = _IDF_CACHE_EPOCH
         cached = _IDF_CACHE.get(cache_key)
@@ -1311,7 +1322,6 @@ def _build_vault_stats(
         acronym_phrases={k: tuple(v) for k, v in acronym_map.items()},
         fts_vocab=frozenset(fts_vocab),
         vault_anchor_pool=frozen_project_tokens | frozen_key_prefixes,
-        vault_hmac_key=hmac_key_stats,
         alias_map={k: tuple(v) for k, v in alias_raw_map.items()},
     )
 
@@ -2164,7 +2174,7 @@ def _hydrate_and_evaluate_refs(
     tomb_space_ids: set[tuple[str, str]] = set()
     tomb_space_hashes: set[tuple[str, str]] = set()
     sup_rec_ids_by_space: dict[str, set[str]] = defaultdict(set)
-    hmac_key_eval = stats.vault_hmac_key if stats.has_v2_tables else None
+    hmac_key_eval = read_vault_hmac_key(con) if (stats.has_v2_tables and stats.has_tombstones) else None
     if stats.has_v2_tables and (stats.has_tombstones or stats.has_superseded_tombstones):
         if stats.has_tombstones and (rec_rows_by_id or fact_rows):
             all_ids_lower = sorted({
@@ -2838,8 +2848,8 @@ def _build_query_eval_context(
         query_all_forms_set.add(g.term)
         query_all_forms_set.update(g.lit)
         query_all_forms_set.update(g.syns)
-        group_idf[g.index] = stats.idf(g.term)
-        group_flood[g.index] = stats.is_flood_generic(g.term)
+        group_idf[g.index] = stats.idf_folded(g.term)
+        group_flood[g.index] = stats.is_flood_generic_folded(g.term)
 
     head_tok = q_analysis.wh_focus.head_token
     wh_head_forms: frozenset[str] = (
@@ -3757,7 +3767,7 @@ def _evaluate_candidate(
     generic_matched_count = 0
 
     for g in asked_pred_groups:
-        g_idf = q_ctx.group_idf.get(g.index, stats.idf(g.term))
+        g_idf = q_ctx.group_idf.get(g.index, stats.idf_folded(g.term))
         focus_mult = 1.0
         if wh.focus_type == "who" and (g.term in wh.focus_tokens or bool(set(g.lit) & wh.focus_tokens)):
             focus_mult = 2.5
@@ -3791,7 +3801,7 @@ def _evaluate_candidate(
         else 1.0
     )
 
-    anchor_idf_unit = max((stats.idf(t) for t in anchor_matched_terms), default=0.0)
+    anchor_idf_unit = max((stats.idf_folded(t) for t in anchor_matched_terms), default=0.0)
     matched_total_idf = raw_matched_pred_idf + anchor_idf_unit
 
     # 8. Internal ranking score (never exposed in preview!).
