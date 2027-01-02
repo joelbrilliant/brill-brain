@@ -39,22 +39,33 @@ except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
 from brill_brain.config import FACT_KEY_RE, BrainConfig, load_config, sanitize_name
+from brill_brain.erasure import (
+    _finalize_forget_everywhere,
+    _redact_fact_in_tx,
+    _redact_record_in_tx,
+    queue_forget_session_scrub_in_tx,
+    seal_ledger_forget_in_tx,
+    upgrade_legacy_session_seq_refs,
+)
+from brill_brain.ledger_tx import (
+    _delete_fts,
+    _ensure_project,
+    _insert_source,
+    _log_write,
+    _sync_fact_fts,
+    _sync_record_fts,
+    _unique_change_id,
+    _unique_source_id,
+    detach_disputed_peers_in_tx,
+    validate_batch_slot_cutoffs,
+)
 from brill_brain.store import (
     StoreError,
-    add_pending_session_scrub_in_tx,
     complete_pending_physical_scrub,
-    compute_canary_hmacs_in_tx,
     connect_ro,
     connect_rw,
-    get_or_create_vault_hmac_key,
-    make_tombstone_content_hash_in_tx,
     make_unlinked_hint_key_in_tx,
-    mark_pending_physical_scrub_in_tx,
-    migrate_legacy_unlinked_hints_in_tx,
     read_vault_hmac_key,
-    record_erased_phrase_tombstones_in_tx,
-    slot_stem_token_macs_in_tx,
-    slot_token_macs_in_tx,
     tombstone_content_hashes_for_lookup,
     utc_now,
 )
@@ -74,7 +85,6 @@ from brill_brain.truth import (
     content_matches_tombstones,
     evaluate_effective_truth,
     evaluate_fact_truth,
-    fact_slot_tombstone_hash,
     format_iso_utc,
     is_single_valued_slot,
     is_trivial_scalar_value,
@@ -85,8 +95,6 @@ from brill_brain.truth import (
     parse_iso_utc,
     row_to_truth_record,
     sanitize_reason_code,
-    slot_bag_tombstone_hash,
-    slot_tombstone_hash,
     validate_record_id,
     validate_standing_triggers,
     validate_strict_enum,
@@ -1870,6 +1878,309 @@ def _check_record_commit_barrier(state: dict[str, Any], cfg: BrainConfig, *, is_
                 raise TruthValidationError(f"secret material detected in record ({list_field})")
 
 
+
+def _make_diff(before_lines: list[str], after_lines: list[str], fromfile: str, tofile: str) -> str:
+    return "\n".join(
+        difflib.unified_diff(before_lines, after_lines, fromfile=fromfile, tofile=tofile, lineterm="")
+    )
+
+
+def _plan_fact_block(
+    con: sqlite3.Connection,
+    cfg: BrainConfig,
+    *,
+    idx: int,
+    meta: dict[str, Any],
+    body: str,
+    action: str,
+    fact_tombs: set[tuple[str, str]],
+    content_hash_tombs: set[tuple[str, str]],
+    seen_fact_targets: set[tuple[str, str]],
+    creates: list[dict[str, Any]],
+    updates: list[dict[str, Any]],
+    retracts: list[dict[str, Any]],
+    forgets: list[dict[str, Any]],
+    diff_chunks: list[str],
+) -> int:
+    """Validate and classify a single fact Markdown block. Returns 1 if unchanged, else 0."""
+    fkey = str(meta.get("key") or "").strip()
+    if not fkey:
+        raise TruthValidationError(f"item block #{idx}: fact key is required")
+    project_id = sanitize_name(str(meta.get("project_id") or "general"))
+    space = str(meta.get("space") or _default_space(cfg, project_id)).strip().lower()
+    _check_space_allowed(cfg, space)
+
+    target_key = (space, fkey)
+    if target_key in seen_fact_targets:
+        raise TruthValidationError(f"duplicate fact block for {space}:{fkey}")
+    seen_fact_targets.add(target_key)
+
+    if action == "create":
+        raw_ver = meta.get("version", 0)
+        if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 0:
+            raise TruthValidationError(f"fact {space}:{fkey}: action='create' requires integer version = 0")
+        vf_norm, ex_norm = _validate_time_window(meta.get("valid_from"), meta.get("expires_at"))
+        state = _fact_state_dict(
+            space=space, key=fkey, project_id=project_id, value=body.strip(),
+            unit=str(meta.get("unit") or "").strip(),
+            status=str(meta.get("status") or "current").strip(),
+            epistemic=str(meta.get("epistemic") or "settled").strip(),
+            confidence="user_confirmed", valid_from=vf_norm, expires_at=ex_norm,
+        )
+        _check_fact_commit_barrier(state, cfg)
+        if (space, fkey.lower()) in fact_tombs:
+            raise EditConflictError(f"fact {space}:{fkey} is tombstoned and cannot be recreated")
+        if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, state["value"])):
+            raise EditConflictError(f"fact {space}:{fkey} contains previously forgotten content in space {space!r}")
+        existing = con.execute("SELECT status FROM facts WHERE space = ? AND key = ?", (space, fkey)).fetchone()
+        if existing is not None:
+            raise EditConflictError(
+                f"fact {space}:{fkey} already exists (status={existing['status']}); "
+                "edit the existing block instead of action='create'"
+            )
+        creates.append({"entity": "fact", "space": space, "key": fkey, "after": state})
+        if diff := _make_diff([], _render_state_lines(state), "/dev/null", f"create:fact:{space}:{fkey}"):
+            diff_chunks.append(diff)
+        return 0
+
+    if "version" not in meta or not isinstance(meta["version"], int) or isinstance(meta["version"], bool):
+        raise TruthValidationError(f"fact {space}:{fkey}: integer version is required")
+    block_version = int(meta["version"])
+    block_base_sha = str(meta.get("base_sha256") or "").strip()
+    if not block_base_sha:
+        raise TruthValidationError(f"fact {space}:{fkey}: base_sha256 is required")
+
+    def _load_checked_live_fact() -> tuple[dict[str, Any], str]:
+        live = con.execute("SELECT * FROM facts WHERE space = ? AND key = ?", (space, fkey)).fetchone()
+        if live is None:
+            raise EditConflictError(f"fact {space}:{fkey} no longer exists")
+        if str(live["status"]) == "forgotten" or (space, fkey.lower()) in fact_tombs:
+            raise EditConflictError(f"fact {space}:{fkey} was already forgotten" if action in ("retract", "forget") else f"fact {space}:{fkey} was forgotten")
+        lstate = _fact_state_from_row(live)
+        lsha = _sha256_canonical(lstate)
+        if int(live["version"]) != block_version or lsha != block_base_sha:
+            raise EditConflictError(
+                f"conflict on fact {space}:{fkey}: expected v{block_version} ({block_base_sha[:12]}), "
+                f"live is v{live['version']} ({lsha[:12]})"
+            )
+        return lstate, lsha
+
+    if action in ("retract", "forget"):
+        live_state, _ = _load_checked_live_fact()
+        op_entry = {
+            "entity": "fact", "space": space, "key": fkey,
+            "expected_version": block_version, "base_sha256": block_base_sha, "before": live_state,
+        }
+        (retracts if action == "retract" else forgets).append(op_entry)
+        after_lines = ["status = retracted"] if action == "retract" else []
+        if diff := _make_diff(_render_state_lines(live_state), after_lines, f"live:fact:{space}:{fkey}@v{block_version}", f"{action}:fact:{space}:{fkey}"):
+            diff_chunks.append(diff)
+        return 0
+
+    vf_norm, ex_norm = _validate_time_window(meta.get("valid_from"), meta.get("expires_at"))
+    parsed_state = _fact_state_dict(
+        space=space, key=fkey, project_id=project_id, value=body.strip(),
+        unit=str(meta.get("unit") or "").strip(),
+        status=str(meta.get("status") or "current").strip(),
+        epistemic=str(meta.get("epistemic") or "settled").strip(),
+        confidence=str(meta.get("confidence") or "user_confirmed").strip(),
+        valid_from=vf_norm, expires_at=ex_norm,
+    )
+    parsed_sha = _sha256_canonical(parsed_state)
+    if action == "keep" and parsed_sha == block_base_sha:
+        return 1
+
+    live_state, _ = _load_checked_live_fact()
+    if parsed_sha == block_base_sha:
+        return 1
+
+    applied_state = {**parsed_state, "confidence": "user_confirmed"}
+    _check_fact_commit_barrier(applied_state, cfg)
+    if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, applied_state["value"])):
+        raise EditConflictError(f"fact {space}:{fkey} contains previously forgotten content in space {space!r}")
+    updates.append({
+        "entity": "fact", "space": space, "key": fkey,
+        "expected_version": block_version, "base_sha256": block_base_sha,
+        "before": live_state, "after": applied_state,
+    })
+    if diff := _make_diff(
+        _render_state_lines(live_state),
+        _render_state_lines(applied_state),
+        f"live:fact:{space}:{fkey}@v{block_version}",
+        f"edit:fact:{space}:{fkey}@v{block_version + 1}",
+    ):
+        diff_chunks.append(diff)
+    return 0
+
+
+def _plan_record_block(
+    con: sqlite3.Connection,
+    cfg: BrainConfig,
+    *,
+    idx: int,
+    meta: dict[str, Any],
+    body: str,
+    action: str,
+    rec_space_tombs: set[tuple[str, str]],
+    rec_tombs_lower: set[str],
+    content_hash_tombs: set[tuple[str, str]],
+    seen_record_targets: set[str],
+    creates: list[dict[str, Any]],
+    updates: list[dict[str, Any]],
+    retracts: list[dict[str, Any]],
+    forgets: list[dict[str, Any]],
+    diff_chunks: list[str],
+) -> int:
+    """Validate and classify a single record Markdown block. Returns 1 if unchanged, else 0."""
+    rid = str(meta.get("id") or "").strip()
+    project_id = sanitize_name(str(meta.get("project_id") or "general"))
+    space = str(meta.get("space") or _default_space(cfg, project_id)).strip().lower()
+    _check_space_allowed(cfg, space)
+
+    if rid:
+        rid_lower = rid.lower()
+        if rid_lower in seen_record_targets:
+            raise TruthValidationError(f"duplicate record block for id {rid!r}")
+        seen_record_targets.add(rid_lower)
+
+    if action == "create":
+        raw_ver = meta.get("version", 0)
+        if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 0:
+            raise TruthValidationError(f"record block #{idx}: action='create' requires integer version = 0")
+        if rid:
+            validate_record_id(rid)
+            if rid.lower() in rec_tombs_lower:
+                raise EditConflictError(f"record id {rid!r} is tombstoned and cannot be reused")
+            if con.execute("SELECT id FROM records WHERE lower(id) = lower(?)", (rid,)).fetchone() is not None:
+                raise EditConflictError(f"record id {rid!r} already exists")
+        kind = str(meta.get("kind") or "note").strip()
+        raw_standing = meta.get("standing", False)
+        if not isinstance(raw_standing, bool):
+            raise TruthValidationError(f"record block #{idx}: standing must be a TOML boolean")
+        vf_norm, ex_norm = _validate_time_window(meta.get("valid_from"), meta.get("expires_at"))
+        raw_subj = normalize_slug(str(meta.get("subject") or "").strip()) or ""
+        rec_body = body.strip()
+        raw_title = str(meta.get("title") or "").strip()
+        rec_title = raw_title if raw_title else _one_line(rec_body)
+        tags = _require_str_list(meta.get("tags"), "tags")
+        if raw_subj and not is_single_valued_slot(raw_subj) and raw_subj not in tags:
+            tags.append(raw_subj)
+        state = _record_state_dict(
+            record_id=rid, space=space, kind=kind, project_id=project_id, subject=raw_subj,
+            title=rec_title, body=rec_body,
+            status=str(meta.get("status") or ("open" if kind == "action" else "active")).strip(),
+            epistemic=str(meta.get("epistemic") or "settled").strip(),
+            confidence="user_confirmed", standing=raw_standing,
+            triggers=_require_str_list(meta.get("triggers"), "triggers"),
+            keys=_require_str_list(meta.get("keys"), "keys"), tags=tags,
+            valid_from=vf_norm, expires_at=ex_norm,
+            next_step=str(meta.get("next_step") or "").strip(),
+            due_date=str(meta.get("due_date") or "").strip(),
+            owner=str(meta.get("owner") or "").strip(),
+        )
+        _check_record_commit_barrier(state, cfg, is_create=True)
+        if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, state["body"])):
+            raise EditConflictError(f"record contains previously forgotten content in space {space!r}")
+        creates.append({"entity": "record", "id": rid, "space": space, "after": state})
+        label = rid or f"new-{kind}-{len(creates)}"
+        if diff := _make_diff([], _render_state_lines(state), "/dev/null", f"create:record:{label}"):
+            diff_chunks.append(diff)
+        return 0
+
+    if not rid:
+        raise TruthValidationError(f"item block #{idx}: record id is required for action={action!r}")
+    if "version" not in meta or not isinstance(meta["version"], int) or isinstance(meta["version"], bool):
+        raise TruthValidationError(f"record {rid}: integer version is required")
+    block_version = int(meta["version"])
+    block_base_sha = str(meta.get("base_sha256") or "").strip()
+    if not block_base_sha:
+        raise TruthValidationError(f"record {rid}: base_sha256 is required")
+
+    def _load_checked_live_record() -> tuple[dict[str, Any], str]:
+        live = con.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
+        if live is None:
+            raise EditConflictError(f"record {rid} no longer exists")
+        if str(live["status"]) == "forgotten" or (str(live["space"]), rid.lower()) in rec_space_tombs:
+            raise EditConflictError(f"record {rid} was already forgotten" if action in ("retract", "forget") else f"record {rid} was forgotten")
+        lstate = _record_state_from_row(live)
+        lsha = _sha256_canonical(lstate)
+        if int(live["version"]) != block_version or lsha != block_base_sha:
+            raise EditConflictError(
+                f"conflict on record {rid}: expected v{block_version} ({block_base_sha[:12]}), "
+                f"live is v{live['version']} ({lsha[:12]})"
+            )
+        return lstate, lsha
+
+    if action in ("retract", "forget"):
+        live_state, _ = _load_checked_live_record()
+        op_entry = {
+            "entity": "record", "id": rid, "space": live_state["space"],
+            "expected_version": block_version, "base_sha256": block_base_sha, "before": live_state,
+        }
+        (retracts if action == "retract" else forgets).append(op_entry)
+        after_lines = ["status = retracted"] if action == "retract" else []
+        if diff := _make_diff(_render_state_lines(live_state), after_lines, f"live:record:{rid}@v{block_version}", f"{action}:record:{rid}"):
+            diff_chunks.append(diff)
+        return 0
+
+    raw_standing = meta.get("standing", False)
+    if not isinstance(raw_standing, bool):
+        raise TruthValidationError(f"record {rid}: standing must be a TOML boolean")
+    vf_norm, ex_norm = _validate_time_window(meta.get("valid_from"), meta.get("expires_at"))
+    parsed_state = _record_state_dict(
+        record_id=rid, space=space, kind=str(meta.get("kind") or "note").strip(),
+        project_id=project_id, subject=str(meta.get("subject") or "").strip(),
+        title=str(meta.get("title") or "").strip(), body=body.strip(),
+        status=str(meta.get("status") or "active").strip(),
+        epistemic=str(meta.get("epistemic") or "settled").strip(),
+        confidence=str(meta.get("confidence") or "user_confirmed").strip(),
+        standing=raw_standing,
+        triggers=_require_str_list(meta.get("triggers"), "triggers"),
+        keys=_require_str_list(meta.get("keys"), "keys"),
+        tags=_require_str_list(meta.get("tags"), "tags"),
+        valid_from=vf_norm, expires_at=ex_norm,
+        next_step=str(meta.get("next_step") or "").strip(),
+        due_date=str(meta.get("due_date") or "").strip(),
+        owner=str(meta.get("owner") or "").strip(),
+    )
+    parsed_sha = _sha256_canonical(parsed_state)
+    if action == "keep" and parsed_sha == block_base_sha:
+        return 1
+
+    live_state, _ = _load_checked_live_record()
+    if parsed_sha == block_base_sha:
+        return 1
+
+    applied_state = {**parsed_state, "confidence": "user_confirmed"}
+    if not applied_state["title"] or (
+        applied_state["body"] != live_state["body"]
+        and applied_state["title"] == live_state["title"]
+        and live_state["title"] == _one_line(live_state["body"])
+    ):
+        applied_state["title"] = _one_line(applied_state["body"])
+    norm_subj = normalize_slug(applied_state["subject"]) or ""
+    applied_state["subject"] = norm_subj
+    if norm_subj and not is_single_valued_slot(norm_subj) and norm_subj not in applied_state["tags"]:
+        applied_state["tags"] = [*applied_state["tags"], norm_subj]
+    _check_record_commit_barrier(applied_state, cfg, is_create=False)
+    if any((applied_state["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, applied_state["body"])):
+        raise EditConflictError(f"record {rid} contains previously forgotten content in space {applied_state['space']!r}")
+
+    updates.append({
+        "entity": "record", "id": rid, "space": applied_state["space"],
+        "expected_version": block_version, "base_sha256": block_base_sha,
+        "before": live_state, "after": applied_state,
+    })
+    if diff := _make_diff(
+        _render_state_lines(live_state),
+        _render_state_lines(applied_state),
+        f"live:record:{rid}@v{block_version}",
+        f"edit:record:{rid}@v{block_version + 1}",
+    ):
+        diff_chunks.append(diff)
+    return 0
+
+
 def plan_edit_apply(
     instance_dir: str | Path,
     edited_path: str | Path,
@@ -1877,7 +2188,7 @@ def plan_edit_apply(
     actor: str = "human",
 ) -> EditPlan:
     """Validate an edited Markdown file against live SQLite and build a zero-write diff plan."""
-    del actor  # Kept in signature for caller symmetry; human_md validates uniformly.
+    del actor
     root = Path(instance_dir).expanduser().resolve()
     cfg: BrainConfig = load_config(root)
 
@@ -1887,8 +2198,7 @@ def plan_edit_apply(
     if not raw_edited.is_file():
         raise FileNotFoundError(f"edit file not found: {raw_edited}")
 
-    text = raw_edited.read_text(encoding="utf-8")
-    header, blocks = _parse_edit_document(text)
+    header, blocks = _parse_edit_document(raw_edited.read_text(encoding="utf-8"))
     export_seq = int(header.get("export_seq", 0))
     hdr_scope = str(header.get("vault_scope") or "").strip().lower()
     if hdr_scope and cfg.scope in ("personal", "work") and hdr_scope != cfg.scope:
@@ -1902,7 +2212,6 @@ def plan_edit_apply(
     forgets: list[dict[str, Any]] = []
     diff_chunks: list[str] = []
     unchanged_count = 0
-
     seen_fact_targets: set[tuple[str, str]] = set()
     seen_record_targets: set[str] = set()
 
@@ -1921,565 +2230,30 @@ def plan_edit_apply(
                 raise TruthValidationError(
                     f"item block #{idx}: invalid action {action!r}; expected one of {sorted(_EDIT_ACTIONS)}"
                 )
-
             if entity == "fact":
-                fkey = str(meta.get("key") or "").strip()
-                if not fkey:
-                    raise TruthValidationError(f"item block #{idx}: fact key is required")
-                project_id = sanitize_name(str(meta.get("project_id") or "general"))
-                space = str(meta.get("space") or _default_space(cfg, project_id)).strip().lower()
-                _check_space_allowed(cfg, space)
-
-                target_key = (space, fkey)
-                if target_key in seen_fact_targets:
-                    raise TruthValidationError(f"duplicate fact block for {space}:{fkey}")
-                seen_fact_targets.add(target_key)
-
-                if action == "create":
-                    raw_ver = meta.get("version", 0)
-                    if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 0:
-                        raise TruthValidationError(f"fact {space}:{fkey}: action='create' requires integer version = 0")
-                    vf_norm, ex_norm = _validate_time_window(meta.get("valid_from"), meta.get("expires_at"))
-                    state = _fact_state_dict(
-                        space=space,
-                        key=fkey,
-                        project_id=project_id,
-                        value=body.strip(),
-                        unit=str(meta.get("unit") or "").strip(),
-                        status=str(meta.get("status") or "current").strip(),
-                        epistemic=str(meta.get("epistemic") or "settled").strip(),
-                        confidence="user_confirmed",
-                        valid_from=vf_norm,
-                        expires_at=ex_norm,
-                    )
-                    _check_fact_commit_barrier(state, cfg)
-                    if (space, fkey.lower()) in fact_tombs:
-                        raise EditConflictError(f"fact {space}:{fkey} is tombstoned and cannot be recreated")
-                    if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, state["value"])):
-                        raise EditConflictError(f"fact {space}:{fkey} contains previously forgotten content in space {space!r}")
-                    existing = con.execute(
-                        "SELECT status FROM facts WHERE space = ? AND key = ?",
-                        (space, fkey),
-                    ).fetchone()
-                    if existing is not None:
-                        raise EditConflictError(
-                            f"fact {space}:{fkey} already exists (status={existing['status']}); "
-                            "edit the existing block instead of action='create'"
-                        )
-                    creates.append({"entity": "fact", "space": space, "key": fkey, "after": state})
-                    diff = "\n".join(
-                        difflib.unified_diff(
-                            [],
-                            _render_state_lines(state),
-                            fromfile="/dev/null",
-                            tofile=f"create:fact:{space}:{fkey}",
-                            lineterm="",
-                        )
-                    )
-                    if diff:
-                        diff_chunks.append(diff)
-                    continue
-
-                # Existing fact: keep, update, retract, or forget.
-                if "version" not in meta or not isinstance(meta["version"], int) or isinstance(meta["version"], bool):
-                    raise TruthValidationError(f"fact {space}:{fkey}: integer version is required")
-                block_version = int(meta["version"])
-                block_base_sha = str(meta.get("base_sha256") or "").strip()
-                if not block_base_sha:
-                    raise TruthValidationError(f"fact {space}:{fkey}: base_sha256 is required")
-
-                if action in ("retract", "forget"):
-                    live = con.execute(
-                        "SELECT * FROM facts WHERE space = ? AND key = ?",
-                        (space, fkey),
-                    ).fetchone()
-                    if live is None:
-                        raise EditConflictError(f"fact {space}:{fkey} no longer exists")
-                    if str(live["status"]) == "forgotten" or (space, fkey.lower()) in fact_tombs:
-                        raise EditConflictError(f"fact {space}:{fkey} was already forgotten")
-                    live_state = _fact_state_from_row(live)
-                    live_sha = _sha256_canonical(live_state)
-                    if int(live["version"]) != block_version or live_sha != block_base_sha:
-                        raise EditConflictError(
-                            f"conflict on fact {space}:{fkey}: expected v{block_version} ({block_base_sha[:12]}), "
-                            f"live is v{live['version']} ({live_sha[:12]})"
-                        )
-                    op_entry = {
-                        "entity": "fact",
-                        "space": space,
-                        "key": fkey,
-                        "expected_version": block_version,
-                        "base_sha256": block_base_sha,
-                        "before": live_state,
-                    }
-                    if action == "retract":
-                        retracts.append(op_entry)
-                        after_lines = ["status = retracted"]
-                        tofile = f"retract:fact:{space}:{fkey}"
-                    else:
-                        forgets.append(op_entry)
-                        after_lines = []
-                        tofile = f"forget:fact:{space}:{fkey}"
-                    diff = "\n".join(
-                        difflib.unified_diff(
-                            _render_state_lines(live_state),
-                            after_lines,
-                            fromfile=f"live:fact:{space}:{fkey}@v{block_version}",
-                            tofile=tofile,
-                            lineterm="",
-                        )
-                    )
-                    if diff:
-                        diff_chunks.append(diff)
-                    continue
-
-                # action is "keep" or "update"
-                vf_norm, ex_norm = _validate_time_window(meta.get("valid_from"), meta.get("expires_at"))
-                parsed_state = _fact_state_dict(
-                    space=space,
-                    key=fkey,
-                    project_id=project_id,
-                    value=body.strip(),
-                    unit=str(meta.get("unit") or "").strip(),
-                    status=str(meta.get("status") or "current").strip(),
-                    epistemic=str(meta.get("epistemic") or "settled").strip(),
-                    confidence=str(meta.get("confidence") or "user_confirmed").strip(),
-                    valid_from=vf_norm,
-                    expires_at=ex_norm,
+                unchanged_count += _plan_fact_block(
+                    con, cfg, idx=idx, meta=meta, body=body, action=action,
+                    fact_tombs=fact_tombs, content_hash_tombs=content_hash_tombs,
+                    seen_fact_targets=seen_fact_targets,
+                    creates=creates, updates=updates, retracts=retracts, forgets=forgets, diff_chunks=diff_chunks,
                 )
-                parsed_sha = _sha256_canonical(parsed_state)
-                if action == "keep" and parsed_sha == block_base_sha:
-                    unchanged_count += 1
-                    continue
-
-                live = con.execute(
-                    "SELECT * FROM facts WHERE space = ? AND key = ?",
-                    (space, fkey),
-                ).fetchone()
-                if live is None:
-                    raise EditConflictError(f"fact {space}:{fkey} no longer exists")
-                if str(live["status"]) == "forgotten" or (space, fkey.lower()) in fact_tombs:
-                    raise EditConflictError(f"fact {space}:{fkey} was forgotten")
-                live_state = _fact_state_from_row(live)
-                live_sha = _sha256_canonical(live_state)
-                if int(live["version"]) != block_version or live_sha != block_base_sha:
-                    raise EditConflictError(
-                        f"conflict on fact {space}:{fkey}: expected v{block_version} ({block_base_sha[:12]}), "
-                        f"live is v{live['version']} ({live_sha[:12]})"
-                    )
-                if parsed_sha == block_base_sha:
-                    unchanged_count += 1
-                    continue
-
-                applied_state = dict(parsed_state)
-                applied_state["confidence"] = "user_confirmed"
-                _check_fact_commit_barrier(applied_state, cfg)
-                if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, applied_state["value"])):
-                    raise EditConflictError(f"fact {space}:{fkey} contains previously forgotten content in space {space!r}")
-                updates.append({
-                    "entity": "fact",
-                    "space": space,
-                    "key": fkey,
-                    "expected_version": block_version,
-                    "base_sha256": block_base_sha,
-                    "before": live_state,
-                    "after": applied_state,
-                })
-                diff = "\n".join(
-                    difflib.unified_diff(
-                        _render_state_lines(live_state),
-                        _render_state_lines(applied_state),
-                        fromfile=f"live:fact:{space}:{fkey}@v{block_version}",
-                        tofile=f"edit:fact:{space}:{fkey}@v{block_version + 1}",
-                        lineterm="",
-                    )
-                )
-                if diff:
-                    diff_chunks.append(diff)
-                continue
-
-            # Record block
-            rid = str(meta.get("id") or "").strip()
-            project_id = sanitize_name(str(meta.get("project_id") or "general"))
-            space = str(meta.get("space") or _default_space(cfg, project_id)).strip().lower()
-            _check_space_allowed(cfg, space)
-
-            if rid:
-                rid_lower = rid.lower()
-                if rid_lower in seen_record_targets:
-                    raise TruthValidationError(f"duplicate record block for id {rid!r}")
-                seen_record_targets.add(rid_lower)
-
-            if action == "create":
-                raw_ver = meta.get("version", 0)
-                if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 0:
-                    raise TruthValidationError(f"record block #{idx}: action='create' requires integer version = 0")
-                if rid:
-                    validate_record_id(rid)
-                    if rid.lower() in rec_tombs_lower:
-                        raise EditConflictError(f"record id {rid!r} is tombstoned and cannot be reused")
-                    existing = con.execute(
-                        "SELECT id FROM records WHERE lower(id) = lower(?)",
-                        (rid,),
-                    ).fetchone()
-                    if existing is not None:
-                        raise EditConflictError(f"record id {rid!r} already exists")
-                kind = str(meta.get("kind") or "note").strip()
-                raw_standing = meta.get("standing", False)
-                if not isinstance(raw_standing, bool):
-                    raise TruthValidationError(f"record block #{idx}: standing must be a TOML boolean")
-                vf_norm, ex_norm = _validate_time_window(meta.get("valid_from"), meta.get("expires_at"))
-                raw_subj = normalize_slug(str(meta.get("subject") or "").strip()) or ""
-                rec_body = body.strip()
-                raw_title = str(meta.get("title") or "").strip()
-                rec_title = raw_title if raw_title else _one_line(rec_body)
-                default_status = "open" if kind == "action" else "active"
-                tags = _require_str_list(meta.get("tags"), "tags")
-                if raw_subj and not is_single_valued_slot(raw_subj) and raw_subj not in tags:
-                    tags.append(raw_subj)
-                state = _record_state_dict(
-                    record_id=rid,
-                    space=space,
-                    kind=kind,
-                    project_id=project_id,
-                    subject=raw_subj,
-                    title=rec_title,
-                    body=rec_body,
-                    status=str(meta.get("status") or default_status).strip(),
-                    epistemic=str(meta.get("epistemic") or "settled").strip(),
-                    confidence="user_confirmed",
-                    standing=raw_standing,
-                    triggers=_require_str_list(meta.get("triggers"), "triggers"),
-                    keys=_require_str_list(meta.get("keys"), "keys"),
-                    tags=tags,
-                    valid_from=vf_norm,
-                    expires_at=ex_norm,
-                    next_step=str(meta.get("next_step") or "").strip(),
-                    due_date=str(meta.get("due_date") or "").strip(),
-                    owner=str(meta.get("owner") or "").strip(),
-                )
-                _check_record_commit_barrier(state, cfg, is_create=True)
-                if any((space, h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, state["body"])):
-                    raise EditConflictError(f"record contains previously forgotten content in space {space!r}")
-                creates.append({"entity": "record", "id": rid, "space": space, "after": state})
-                label = rid or f"new-{kind}-{len(creates)}"
-                diff = "\n".join(
-                    difflib.unified_diff(
-                        [],
-                        _render_state_lines(state),
-                        fromfile="/dev/null",
-                        tofile=f"create:record:{label}",
-                        lineterm="",
-                    )
-                )
-                if diff:
-                    diff_chunks.append(diff)
-                continue
-
-            # Existing record: keep, update, retract, or forget.
-            if not rid:
-                raise TruthValidationError(f"item block #{idx}: record id is required for action={action!r}")
-            if "version" not in meta or not isinstance(meta["version"], int) or isinstance(meta["version"], bool):
-                raise TruthValidationError(f"record {rid}: integer version is required")
-            block_version = int(meta["version"])
-            block_base_sha = str(meta.get("base_sha256") or "").strip()
-            if not block_base_sha:
-                raise TruthValidationError(f"record {rid}: base_sha256 is required")
-
-            if action in ("retract", "forget"):
-                live = con.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
-                if live is None:
-                    raise EditConflictError(f"record {rid} no longer exists")
-                if str(live["status"]) == "forgotten" or (str(live["space"]), rid.lower()) in rec_space_tombs:
-                    raise EditConflictError(f"record {rid} was already forgotten")
-                live_state = _record_state_from_row(live)
-                live_sha = _sha256_canonical(live_state)
-                if int(live["version"]) != block_version or live_sha != block_base_sha:
-                    raise EditConflictError(
-                        f"conflict on record {rid}: expected v{block_version} ({block_base_sha[:12]}), "
-                        f"live is v{live['version']} ({live_sha[:12]})"
-                    )
-                op_entry = {
-                    "entity": "record",
-                    "id": rid,
-                    "space": live_state["space"],
-                    "expected_version": block_version,
-                    "base_sha256": block_base_sha,
-                    "before": live_state,
-                }
-                if action == "retract":
-                    retracts.append(op_entry)
-                    after_lines = ["status = retracted"]
-                    tofile = f"retract:record:{rid}"
-                else:
-                    forgets.append(op_entry)
-                    after_lines = []
-                    tofile = f"forget:record:{rid}"
-                diff = "\n".join(
-                    difflib.unified_diff(
-                        _render_state_lines(live_state),
-                        after_lines,
-                        fromfile=f"live:record:{rid}@v{block_version}",
-                        tofile=tofile,
-                        lineterm="",
-                    )
-                )
-                if diff:
-                    diff_chunks.append(diff)
-                continue
-
-            # action is "keep" or "update"
-            raw_standing = meta.get("standing", False)
-            if not isinstance(raw_standing, bool):
-                raise TruthValidationError(f"record {rid}: standing must be a TOML boolean")
-            vf_norm, ex_norm = _validate_time_window(meta.get("valid_from"), meta.get("expires_at"))
-            parsed_state = _record_state_dict(
-                record_id=rid,
-                space=space,
-                kind=str(meta.get("kind") or "note").strip(),
-                project_id=project_id,
-                subject=str(meta.get("subject") or "").strip(),
-                title=str(meta.get("title") or "").strip(),
-                body=body.strip(),
-                status=str(meta.get("status") or "active").strip(),
-                epistemic=str(meta.get("epistemic") or "settled").strip(),
-                confidence=str(meta.get("confidence") or "user_confirmed").strip(),
-                standing=raw_standing,
-                triggers=_require_str_list(meta.get("triggers"), "triggers"),
-                keys=_require_str_list(meta.get("keys"), "keys"),
-                tags=_require_str_list(meta.get("tags"), "tags"),
-                valid_from=vf_norm,
-                expires_at=ex_norm,
-                next_step=str(meta.get("next_step") or "").strip(),
-                due_date=str(meta.get("due_date") or "").strip(),
-                owner=str(meta.get("owner") or "").strip(),
-            )
-            parsed_sha = _sha256_canonical(parsed_state)
-            if action == "keep" and parsed_sha == block_base_sha:
-                unchanged_count += 1
-                continue
-
-            live = con.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
-            if live is None:
-                raise EditConflictError(f"record {rid} no longer exists")
-            if str(live["status"]) == "forgotten" or (str(live["space"]), rid.lower()) in rec_space_tombs:
-                raise EditConflictError(f"record {rid} was forgotten")
-            live_state = _record_state_from_row(live)
-            live_sha = _sha256_canonical(live_state)
-            if int(live["version"]) != block_version or live_sha != block_base_sha:
-                raise EditConflictError(
-                    f"conflict on record {rid}: expected v{block_version} ({block_base_sha[:12]}), "
-                    f"live is v{live['version']} ({live_sha[:12]})"
-                )
-            if parsed_sha == block_base_sha:
-                unchanged_count += 1
-                continue
-
-            applied_state = dict(parsed_state)
-            applied_state["confidence"] = "user_confirmed"
-            if not applied_state["title"] or (
-                applied_state["body"] != live_state["body"]
-                and applied_state["title"] == live_state["title"]
-                and live_state["title"] == _one_line(live_state["body"])
-            ):
-                applied_state["title"] = _one_line(applied_state["body"])
-            norm_subj = normalize_slug(applied_state["subject"]) or ""
-            applied_state["subject"] = norm_subj
-            if norm_subj and not is_single_valued_slot(norm_subj) and norm_subj not in applied_state["tags"]:
-                applied_state["tags"] = [*applied_state["tags"], norm_subj]
-            _check_record_commit_barrier(applied_state, cfg, is_create=False)
-            if any((applied_state["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, applied_state["body"])):
-                raise EditConflictError(
-                    f"record {rid} contains previously forgotten content in space {applied_state['space']!r}"
-                )
-
-            updates.append({
-                "entity": "record",
-                "id": rid,
-                "space": applied_state["space"],
-                "expected_version": block_version,
-                "base_sha256": block_base_sha,
-                "before": live_state,
-                "after": applied_state,
-            })
-            diff = "\n".join(
-                difflib.unified_diff(
-                    _render_state_lines(live_state),
-                    _render_state_lines(applied_state),
-                    fromfile=f"live:record:{rid}@v{block_version}",
-                    tofile=f"edit:record:{rid}@v{block_version + 1}",
-                    lineterm="",
-                )
-            )
-            if diff:
-                diff_chunks.append(diff)
-
-        # Verify same-batch forget + slot move, same-batch settle, backdated create, and existing slot deletion cut-offs at plan time too.
-        from brill_brain.ledger import _load_slot_tombstone_cutoff
-
-        plan_now_ts = parse_iso_utc(utc_now()) or 0.0
-        plan_forgotten_slots: set[tuple[str, str, str]] = set()
-        plan_forgotten_facts: set[tuple[str, str]] = set()
-        for fitem in forgets:
-            if fitem["entity"] == "fact":
-                plan_forgotten_facts.add((fitem["space"], fitem["key"].lower()))
             else:
-                flive_p = con.execute("SELECT space, project_id, subject, slot FROM records WHERE id = ?", (fitem["id"],)).fetchone()
-                if flive_p is not None:
-                    fslot_p = flive_p["slot"] or (flive_p["subject"] if is_single_valued_slot(flive_p["subject"]) else None)
-                    if fslot_p:
-                        plan_forgotten_slots.add((str(flive_p["space"]), str(flive_p["project_id"]), str(fslot_p).lower()))
-
-        for item in creates:
-            st_c = item["after"]
-            if item["entity"] == "fact":
-                fk_c = str(st_c["key"])
-                in_batch_f = (
-                    (st_c["space"], fk_c.lower()) in plan_forgotten_facts
-                    or (st_c["space"], st_c["project_id"], fk_c.lower()) in plan_forgotten_slots
+                unchanged_count += _plan_record_block(
+                    con, cfg, idx=idx, meta=meta, body=body, action=action,
+                    rec_space_tombs=rec_space_tombs, rec_tombs_lower=rec_tombs_lower,
+                    content_hash_tombs=content_hash_tombs, seen_record_targets=seen_record_targets,
+                    creates=creates, updates=updates, retracts=retracts, forgets=forgets, diff_chunks=diff_chunks,
                 )
-                _sh1, cutoff_f = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=True)
-                _sh2, cutoff_r = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=False)
-                cutoff_iso = max((c for c in (cutoff_f, cutoff_r) if c), default=None)
-                if st_c.get("valid_from"):
-                    vf_ts = parse_iso_utc(st_c["valid_from"])
-                    if vf_ts is not None:
-                        if in_batch_f and vf_ts <= plan_now_ts:
-                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: created fact {st_c['space']}:{fk_c} valid_from predates same-batch deletion")
-                        if cutoff_iso:
-                            co_ts = parse_iso_utc(cutoff_iso)
-                            if co_ts is not None and vf_ts <= co_ts:
-                                raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: created fact {st_c['space']}:{fk_c} valid_from predates deletion")
-            else:
-                subj_c = st_c.get("subject") or None
-                slot_c = subj_c if (subj_c and is_single_valued_slot(subj_c)) else None
-                if slot_c is not None and st_c.get("valid_from"):
-                    vf_ts = parse_iso_utc(st_c["valid_from"])
-                    if vf_ts is not None:
-                        in_batch_s = (
-                            (st_c["space"], st_c["project_id"], slot_c.lower()) in plan_forgotten_slots
-                            or (st_c["space"], slot_c.lower()) in plan_forgotten_facts
-                        )
-                        if in_batch_s and vf_ts <= plan_now_ts:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: created record for slot {slot_c!r} valid_from predates same-batch deletion"
-                            )
-                        _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], slot_c, is_fact=False)
-                        if cutoff_iso:
-                            co_ts = parse_iso_utc(cutoff_iso)
-                            if co_ts is not None and vf_ts <= co_ts:
-                                raise EditConflictError(
-                                    f"ERR_TOMBSTONED_REPLAY: created record for slot {slot_c!r} valid_from predates slot deletion"
-                                )
 
-        for item in updates:
-            st_u = item["after"]
-            if item["entity"] == "fact":
-                live_fp = con.execute(
-                    "SELECT status, epistemic, observed_at, created_at FROM facts WHERE space = ? AND key = ?",
-                    (item["space"], item["key"]),
-                ).fetchone()
-                in_batch_uf = (
-                    (item["space"], item["key"].lower()) in plan_forgotten_facts
-                    or (item["space"], st_u["project_id"], item["key"].lower()) in plan_forgotten_slots
-                )
-                is_settling_fp = bool(
-                    live_fp is not None
-                    and (str(live_fp["status"]) == "inbox" or str(live_fp["epistemic"]) != "settled")
-                    and str(st_u["status"]) != "inbox"
-                    and str(st_u["epistemic"]) == "settled"
-                )
-                if in_batch_uf:
-                    if is_settling_fp:
-                        raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: pre-forget inbox fact {item['space']}:{item['key']} cannot be settled alongside same-batch deletion")
-                    if st_u.get("valid_from"):
-                        vf_ts = parse_iso_utc(st_u["valid_from"])
-                        if vf_ts is not None and vf_ts <= plan_now_ts:
-                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates same-batch deletion")
-                _sh1, cutoff_f = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
-                _sh2, cutoff_r = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=False)
-                cutoff_iso = max((c for c in (cutoff_f, cutoff_r) if c), default=None)
-                if cutoff_iso:
-                    co_ts = parse_iso_utc(cutoff_iso)
-                    if st_u.get("valid_from"):
-                        vf_ts = parse_iso_utc(st_u["valid_from"])
-                        if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
-                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates deletion")
-                    if is_settling_fp:
-                        obs_ts = parse_iso_utc(live_fp["observed_at"] or live_fp["created_at"])
-                        if obs_ts is not None and co_ts is not None and obs_ts <= co_ts:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: pre-forget inbox fact {item['space']}:{item['key']} cannot be settled"
-                            )
-            else:
-                rid_p = item["id"]
-                live_up = con.execute(
-                    "SELECT space, project_id, subject, slot, status, epistemic, observed_at, created_at FROM records WHERE id = ?",
-                    (rid_p,),
-                ).fetchone()
-                if live_up is None:
-                    continue
-                new_subj_p = st_u.get("subject") or None
-                new_slot_p = new_subj_p if (new_subj_p and is_single_valued_slot(new_subj_p)) else None
-                old_slot_p = live_up["slot"] or (live_up["subject"] if is_single_valued_slot(live_up["subject"]) else None)
-                if new_slot_p is not None:
-                    moved_into_slot_p = (
-                        new_slot_p != old_slot_p
-                        or st_u["project_id"] != str(live_up["project_id"])
-                        or st_u["space"] != str(live_up["space"])
-                    )
-                    in_batch_slot_p = (
-                        (st_u["space"], st_u["project_id"], new_slot_p.lower()) in plan_forgotten_slots
-                        or (st_u["space"], new_slot_p.lower()) in plan_forgotten_facts
-                    )
-                    is_settling_up = bool(
-                        (str(live_up["status"]) == "inbox" or str(live_up["epistemic"]) != "settled")
-                        and str(st_u["status"]) != "inbox"
-                        and str(st_u["epistemic"]) == "settled"
-                    )
-                    if in_batch_slot_p:
-                        if moved_into_slot_p:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: slot {new_slot_p!r} is forgotten in this edit; "
-                                f"cannot move existing record {rid_p} into a forgotten slot"
-                            )
-                        if is_settling_up:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: pre-forget inbox record {rid_p} cannot be settled into slot {new_slot_p!r} forgotten in this edit"
-                            )
-                        if st_u.get("valid_from"):
-                            vf_ts = parse_iso_utc(st_u["valid_from"])
-                            if vf_ts is not None and vf_ts <= plan_now_ts:
-                                raise EditConflictError(
-                                    f"ERR_TOMBSTONED_REPLAY: record {rid_p} valid_from predates same-batch slot deletion"
-                                )
-                    _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_u["space"], st_u["project_id"], new_slot_p, is_fact=False)
-                    if cutoff_iso:
-                        co_ts = parse_iso_utc(cutoff_iso)
-                        if moved_into_slot_p:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: slot {new_slot_p!r} in project {st_u['project_id']!r} was forgotten; "
-                                f"cannot move existing record {rid_p} into a forgotten slot"
-                            )
-                        if is_settling_up:
-                            obs_ts = parse_iso_utc(live_up["observed_at"] or live_up["created_at"])
-                            if obs_ts is not None and co_ts is not None and obs_ts <= co_ts:
-                                raise EditConflictError(
-                                    f"ERR_TOMBSTONED_REPLAY: pre-forget inbox record {rid_p} cannot be settled into forgotten slot {new_slot_p!r}"
-                                )
-                        if st_u.get("valid_from"):
-                            vf_ts = parse_iso_utc(st_u["valid_from"])
-                            if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
-                                raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: record {rid_p} valid_from predates slot deletion")
-
-        # Verify projected standing safety rule cap across the whole batch.
-        _verify_standing_cap(
+        validate_batch_slot_cutoffs(
             con,
             creates=creates,
             updates=updates,
-            retracts=retracts,
             forgets=forgets,
+            now_ts=(parse_iso_utc(utc_now()) or 0.0),
+            error_cls=EditConflictError,
         )
+        _verify_standing_cap(con, creates=creates, updates=updates, retracts=retracts, forgets=forgets)
     finally:
         con.close()
 
@@ -2506,185 +2280,8 @@ def plan_edit_apply(
 
 
 # ---------------------------------------------------------------------------
-# Atomic TOCTOU-safe commit (`commit_edit_apply`)
+# Atomic TOCTOU-safe commit (`commit_edit_apply`) backed by `ledger_tx` + `erasure`
 # ---------------------------------------------------------------------------
-
-
-def _ensure_project_v2(con: sqlite3.Connection, project_id: str, space: str, now: str) -> str:
-    pid = sanitize_name(project_id)
-    row = con.execute("SELECT id FROM projects WHERE id = ?", (pid,)).fetchone()
-    if row is not None:
-        return pid
-    proj_space = pid if pid in ("personal", "work") else space
-    title = pid.replace("-", " ").replace("_", " ").title()
-    con.execute(
-        """
-        INSERT INTO projects (id, title, parent_id, status, description, created_at, updated_at, space)
-        VALUES (?, ?, NULL, 'active', '', ?, ?, ?)
-        """,
-        (pid, title, now, now, proj_space),
-    )
-    con.execute("DELETE FROM search_fts WHERE entity = 'project' AND ref_id = ?", (pid,))
-    con.execute(
-        """
-        INSERT INTO search_fts (entity, ref_id, space, project_id, kind, title, body)
-        VALUES ('project', ?, ?, ?, 'project', ?, '')
-        """,
-        (pid, proj_space, pid, title),
-    )
-    return pid
-
-
-def _insert_user_source(
-    con: sqlite3.Connection,
-    *,
-    author: str,
-    title: str,
-    content: str,
-    space: str,
-    project_id: str,
-    now: str,
-    index_fts: bool,
-) -> str:
-    src_id = f"src-{secrets.token_hex(7)}"
-    con.execute(
-        """
-        INSERT INTO sources (id, kind, author, title, content, location, created_at, source_type)
-        VALUES (?, 'user', ?, ?, ?, '', ?, 'user_direct')
-        """,
-        (src_id, author, title, content, now),
-    )
-    con.execute("DELETE FROM search_fts WHERE entity = 'source' AND ref_id = ?", (src_id,))
-    if index_fts:
-        con.execute(
-            """
-            INSERT INTO search_fts (entity, ref_id, space, project_id, kind, title, body)
-            VALUES ('source', ?, ?, ?, 'user', ?, ?)
-            """,
-            (src_id, space, project_id, title, content),
-        )
-    return src_id
-
-
-def _upsert_fts_fact(
-    con: sqlite3.Connection,
-    *,
-    key: str,
-    space: str,
-    project_id: str,
-    value: str,
-    unit: str,
-    quote: str,
-    status: str,
-    epistemic: str,
-) -> None:
-    con.execute("DELETE FROM search_fts WHERE entity = 'fact' AND ref_id = ? AND space = ?", (key, space))
-    if status in _FTS_LIVE_FACT_STATUSES and epistemic == "settled":
-        con.execute(
-            """
-            INSERT INTO search_fts (entity, ref_id, space, project_id, kind, title, body)
-            VALUES ('fact', ?, ?, ?, 'fact', ?, ?)
-            """,
-            (
-                key,
-                space,
-                project_id,
-                f"{key} {key.replace('.', ' ').replace('_', ' ')}",
-                f"{value} {unit} {quote}".strip(),
-            ),
-        )
-
-
-def _upsert_fts_record(
-    con: sqlite3.Connection,
-    *,
-    record_id: str,
-    space: str,
-    project_id: str,
-    kind: str,
-    title: str,
-    body: str,
-    next_step: str,
-    status: str,
-    epistemic: str,
-) -> None:
-    con.execute("DELETE FROM search_fts WHERE entity = 'record' AND ref_id = ?", (record_id,))
-    if status in _FTS_LIVE_RECORD_STATUSES and epistemic == "settled":
-        con.execute(
-            """
-            INSERT INTO search_fts (entity, ref_id, space, project_id, kind, title, body)
-            VALUES ('record', ?, ?, ?, ?, ?, ?)
-            """,
-            (record_id, space, project_id, kind, title, f"{body} {next_step}".strip()),
-        )
-
-
-def _log_write_v2(
-    con: sqlite3.Connection,
-    *,
-    agent: str,
-    intent: str,
-    op: str,
-    target_type: str,
-    target_id: str,
-    space: str,
-    payload: dict[str, Any],
-    receipt: dict[str, Any],
-    now: str,
-) -> None:
-    cid = f"{sanitize_name(agent)}-edit-{secrets.token_hex(8)}"
-    digest = _sha256_canonical(payload)
-    con.execute(
-        """
-        INSERT INTO write_log (
-            change_id, agent, intent, op, target_type, target_id,
-            payload_sha256, receipt_json, created_at, space
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (cid, agent, intent, op, target_type, target_id, digest, json.dumps(receipt, sort_keys=True), now, space),
-    )
-
-
-def _detach_disputed_peers(con: sqlite3.Connection, removed_id: str, now: str, actor: str) -> None:
-    """Remove a retracted/forgotten record ID from any surviving disputed peer's conflicts_with_json."""
-    rows = con.execute(
-        "SELECT id, space, status, standing, conflicts_with_json FROM records WHERE conflicts_with_json LIKE ?",
-        (f"%{removed_id}%",),
-    ).fetchall()
-    for peer in rows:
-        pid = str(peer["id"])
-        if pid == removed_id:
-            continue
-        peers = _json_str_list(peer["conflicts_with_json"])
-        if removed_id not in peers:
-            continue
-        remaining = [x for x in peers if x != removed_id]
-        new_status = "active" if (not remaining and str(peer["status"]) == "disputed") else str(peer["status"])
-        new_standing = int(peer["standing"])
-        if new_status == "active" and new_standing == 1:
-            active_standing = int(
-                con.execute(
-                    "SELECT count(*) FROM records WHERE space = ? AND standing = 1 AND status = 'active' AND id != ?",
-                    (str(peer["space"]), pid),
-                ).fetchone()[0]
-            )
-            if active_standing >= MAX_STANDING_PER_VAULT:
-                new_standing = 0
-        con.execute(
-            "UPDATE records SET conflicts_with_json = ?, status = ?, standing = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-            (json.dumps(remaining), new_status, new_standing, now, actor, pid),
-        )
-
-
-def _redact_sources_in_tx(con: sqlite3.Connection, source_ids: set[str], now: str) -> None:
-    for sid in source_ids:
-        if not sid:
-            continue
-        con.execute(
-            "UPDATE sources SET author = ?, title = ?, content = ?, location = '', redacted_at = ? WHERE id = ?",
-            (REDACTED_MARKER, REDACTED_MARKER, REDACTED_MARKER, now, sid),
-        )
-        con.execute("DELETE FROM search_fts WHERE entity = 'source' AND ref_id = ?", (sid,))
 
 
 def _unique_opaque_record_id(con: sqlite3.Connection, kind: str, tomb_lower: set[str]) -> str:
@@ -2698,6 +2295,463 @@ def _unique_opaque_record_id(con: sqlite3.Connection, kind: str, tomb_lower: set
     raise StoreError("could not allocate unique opaque record id")
 
 
+def _verify_commit_preconditions_in_tx(
+    con: sqlite3.Connection,
+    plan: EditPlan,
+    now: str,
+) -> tuple[dict[tuple[str, str], sqlite3.Row], dict[str, sqlite3.Row], set[str]]:
+    """TOCTOU-safe re-verification inside BEGIN IMMEDIATE before any mutation."""
+    fact_tombs, rec_space_tombs, rec_tombs_lower, content_hash_tombs = _load_tombstone_sets(con)
+    locked_fact_rows: dict[tuple[str, str], sqlite3.Row] = {}
+    locked_rec_rows: dict[str, sqlite3.Row] = {}
+
+    for bucket in (plan.updates, plan.retracts, plan.forgets):
+        for item in bucket:
+            if item["entity"] == "fact":
+                key_tuple = (item["space"], item["key"])
+                live = con.execute("SELECT * FROM facts WHERE space = ? AND key = ?", key_tuple).fetchone()
+                if live is None:
+                    raise EditConflictError(f"fact {item['space']}:{item['key']} vanished before commit")
+                if str(live["status"]) == "forgotten" or (item["space"], item["key"].lower()) in fact_tombs:
+                    raise EditConflictError(f"fact {item['space']}:{item['key']} was forgotten before commit")
+                live_sha = _sha256_canonical(_fact_state_from_row(live))
+                if int(live["version"]) != item["expected_version"] or live_sha != item["base_sha256"]:
+                    raise EditConflictError(
+                        f"concurrent drift on fact {item['space']}:{item['key']}: "
+                        f"expected v{item['expected_version']} ({item['base_sha256'][:12]}), "
+                        f"live is v{live['version']} ({live_sha[:12]})"
+                    )
+                locked_fact_rows[key_tuple] = live
+            else:
+                rid = item["id"]
+                live = con.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
+                if live is None:
+                    raise EditConflictError(f"record {rid} vanished before commit")
+                if str(live["status"]) == "forgotten" or (str(live["space"]), rid.lower()) in rec_space_tombs:
+                    raise EditConflictError(f"record {rid} was forgotten before commit")
+                live_sha = _sha256_canonical(_record_state_from_row(live))
+                if int(live["version"]) != item["expected_version"] or live_sha != item["base_sha256"]:
+                    raise EditConflictError(
+                        f"concurrent drift on record {rid}: "
+                        f"expected v{item['expected_version']} ({item['base_sha256'][:12]}), "
+                        f"live is v{live['version']} ({live_sha[:12]})"
+                    )
+                locked_rec_rows[rid] = live
+
+    for item in plan.creates:
+        st_c = item["after"]
+        if item["entity"] == "fact":
+            key_tuple = (item["space"], item["key"])
+            if (item["space"], item["key"].lower()) in fact_tombs:
+                raise EditConflictError(f"fact {item['space']}:{item['key']} was tombstoned before commit")
+            if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_c["value"])):
+                raise EditConflictError(f"fact {item['space']}:{item['key']} contains forgotten content in space {item['space']!r}")
+            if con.execute("SELECT 1 FROM facts WHERE space = ? AND key = ?", key_tuple).fetchone() is not None:
+                raise EditConflictError(f"fact {item['space']}:{item['key']} was created concurrently")
+        else:
+            rid = item["id"]
+            if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_c["body"])):
+                raise EditConflictError(f"record contains forgotten content in space {item['space']!r}")
+            if rid:
+                if rid.lower() in rec_tombs_lower:
+                    raise EditConflictError(f"record id {rid!r} was tombstoned before commit")
+                if con.execute("SELECT 1 FROM records WHERE lower(id) = lower(?)", (rid,)).fetchone() is not None:
+                    raise EditConflictError(f"record id {rid!r} was created concurrently")
+
+    for item in plan.updates:
+        st_u = item["after"]
+        if item["entity"] == "fact":
+            if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_u["value"])):
+                raise EditConflictError(f"fact {item['space']}:{item['key']} contains forgotten content in space {item['space']!r}")
+        else:
+            if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_u["body"])):
+                raise EditConflictError(f"record {item['id']} contains forgotten content in space {item['space']!r}")
+
+    validate_batch_slot_cutoffs(
+        con,
+        creates=plan.creates,
+        updates=plan.updates,
+        forgets=plan.forgets,
+        now_ts=(parse_iso_utc(now) or 0.0),
+        error_cls=EditConflictError,
+        locked_fact_rows=locked_fact_rows,
+        locked_rec_rows=locked_rec_rows,
+    )
+    _verify_standing_cap(con, creates=plan.creates, updates=plan.updates, retracts=plan.retracts, forgets=plan.forgets)
+    return locked_fact_rows, locked_rec_rows, rec_tombs_lower
+
+
+def _apply_creates_in_tx(
+    con: sqlite3.Connection,
+    creates: list[dict[str, Any]],
+    *,
+    rec_tombs_lower: set[str],
+    src_author: str,
+    clean_actor: str,
+    now: str,
+) -> list[str]:
+    created_ids: list[str] = []
+    for item in creates:
+        st = item["after"]
+        sp = st["space"]
+        pid = _ensure_project(con, st["project_id"], space=sp, now=now)
+        vf_db = st["valid_from"] or None
+        ex_db = st["expires_at"] or None
+        if item["entity"] == "fact":
+            fkey = st["key"]
+            quote = f"{fkey} = {st['value']} {st['unit']}".strip()
+            src_id = _insert_source(
+                con, source_id=_unique_source_id(), kind="user", author=src_author,
+                title=f"Human edit create fact {fkey}", content=quote, location="",
+                project_id=pid, space=sp, now=now, source_type="user_direct",
+                index_fts=(st["epistemic"] == "settled" and st["status"] in _FTS_LIVE_FACT_STATUSES),
+            )
+            con.execute(
+                """
+                INSERT INTO facts (
+                    key, value, unit, status, confidence, project_id, source_id, quote, version,
+                    created_at, updated_at, updated_by, space, epistemic, source_type,
+                    applicability, observed_at, valid_from, expires_at, inbox_expires_at, content_sha256
+                ) VALUES (?, ?, ?, ?, 'user_confirmed', ?, ?, ?, 1, ?, ?, ?, ?, ?, 'user_direct',
+                          'project', ?, ?, ?, NULL, ?)
+                """,
+                (
+                    fkey, st["value"], st["unit"], st["status"], pid, src_id, quote,
+                    now, now, clean_actor, sp, st["epistemic"], now, vf_db, ex_db, normalize_content_hash(st["value"]),
+                ),
+            )
+            _sync_fact_fts(
+                con, key=fkey, space=sp, project_id=pid, value=st["value"], unit=st["unit"],
+                quote=quote, status=st["status"], epistemic=st["epistemic"],
+            )
+            _log_write(
+                con, change_id=_unique_change_id(clean_actor, "edit"), agent=clean_actor,
+                intent=f"Edit-apply create fact {fkey}", op="edit_create_fact",
+                target_type="fact", target_id=fkey, space=sp, now=now,
+                payload={"op": "edit_create_fact", "space": sp, "key": fkey, "version": 1},
+                receipt={"status": "applied", "action": "created", "entity": "fact", "space": sp, "id": fkey, "version": 1},
+            )
+            created_ids.append(f"{sp}:{fkey}")
+        else:
+            rid = st["id"] or _unique_opaque_record_id(con, st["kind"], rec_tombs_lower)
+            subj_val = st["subject"] or None
+            slot_val = subj_val if (subj_val and is_single_valued_slot(subj_val)) else None
+            src_id = _insert_source(
+                con, source_id=_unique_source_id(), kind="user", author=src_author,
+                title=f"Human edit create {st['kind']} {rid}", content=st["body"], location="",
+                project_id=pid, space=sp, now=now, source_type="user_direct",
+                index_fts=(st["epistemic"] == "settled" and st["status"] in LIVE_RECORD_STATUSES),
+            )
+            con.execute(
+                """
+                INSERT INTO records (
+                    id, kind, title, body, status, confidence, project_id, source_id,
+                    next_step, due_date, owner, version, created_at, updated_at, updated_by,
+                    space, subject, slot, epistemic, source_type, applicability, harness,
+                    observed_at, valid_from, expires_at, inbox_expires_at,
+                    keys_json, tags_json, standing, triggers_json, content_sha256
+                ) VALUES (?, ?, ?, ?, ?, 'user_confirmed', ?, ?, ?, ?, ?, 1, ?, ?, ?,
+                          ?, ?, ?, ?, 'user_direct', 'project', 'human_md',
+                          ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid, st["kind"], st["title"], st["body"], st["status"], pid, src_id,
+                    st["next_step"], st["due_date"], st["owner"], now, now, clean_actor,
+                    sp, subj_val, slot_val, st["epistemic"], now, vf_db, ex_db,
+                    json.dumps(st["keys"]), json.dumps(st["tags"]),
+                    1 if st["standing"] else 0, json.dumps(st["triggers"]), normalize_content_hash(st["body"]),
+                ),
+            )
+            stored = con.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
+            if stored is not None:
+                _sync_record_fts(con, row_to_truth_record(stored), is_new=True)
+            _log_write(
+                con, change_id=_unique_change_id(clean_actor, "edit"), agent=clean_actor,
+                intent=f"Edit-apply create {st['kind']} {rid}", op="edit_create_record",
+                target_type="record", target_id=rid, space=sp, now=now,
+                payload={"op": "edit_create_record", "space": sp, "id": rid, "version": 1},
+                receipt={"status": "applied", "action": "created", "entity": "record", "kind": st["kind"], "id": rid, "version": 1},
+            )
+            created_ids.append(rid)
+    return created_ids
+
+
+def _apply_updates_in_tx(
+    con: sqlite3.Connection,
+    updates: list[dict[str, Any]],
+    *,
+    locked_fact_rows: dict[tuple[str, str], sqlite3.Row],
+    locked_rec_rows: dict[str, sqlite3.Row],
+    src_author: str,
+    clean_actor: str,
+    edit_reason: str,
+    now: str,
+) -> list[str]:
+    updated_ids: list[str] = []
+    for item in updates:
+        st = item["after"]
+        sp = st["space"]
+        pid = _ensure_project(con, st["project_id"], space=sp, now=now)
+        vf_db = st["valid_from"] or None
+        ex_db = st["expires_at"] or None
+        if item["entity"] == "fact":
+            fkey = item["key"]
+            live = locked_fact_rows[(sp, fkey)]
+            new_ver = int(live["version"]) + 1
+            quote = f"{fkey} = {st['value']} {st['unit']}".strip()
+            src_id = _insert_source(
+                con, source_id=_unique_source_id(), kind="user", author=src_author,
+                title=f"Human edit update fact {fkey}", content=quote, location="",
+                project_id=pid, space=sp, now=now, source_type="user_direct",
+                index_fts=(st["epistemic"] == "settled" and st["status"] in _FTS_LIVE_FACT_STATUSES),
+            )
+            con.execute(
+                "INSERT INTO fact_history (fact_key, version, old_value, new_value, reason, source_id, changed_by, changed_at, space) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (fkey, new_ver, live["value"], st["value"], edit_reason, live["source_id"], clean_actor, now, sp),
+            )
+            inb_ex = live["inbox_expires_at"] if st["status"] == "inbox" else None
+            con.execute(
+                """
+                UPDATE facts
+                SET value = ?, unit = ?, status = ?, confidence = 'user_confirmed', project_id = ?,
+                    source_id = ?, quote = ?, version = ?, updated_at = ?, updated_by = ?,
+                    epistemic = ?, source_type = 'user_direct',
+                    valid_from = ?, expires_at = ?, inbox_expires_at = ?, content_sha256 = ?
+                WHERE space = ? AND key = ?
+                """,
+                (
+                    st["value"], st["unit"], st["status"], pid, src_id, quote, new_ver, now, clean_actor,
+                    st["epistemic"], vf_db, ex_db, inb_ex, normalize_content_hash(st["value"]), sp, fkey,
+                ),
+            )
+            _sync_fact_fts(
+                con, key=fkey, space=sp, project_id=pid, value=st["value"], unit=st["unit"],
+                quote=quote, status=st["status"], epistemic=st["epistemic"],
+            )
+            _log_write(
+                con, change_id=_unique_change_id(clean_actor, "edit"), agent=clean_actor,
+                intent=f"Edit-apply update fact {fkey}", op="edit_update_fact",
+                target_type="fact", target_id=fkey, space=sp, now=now,
+                payload={"op": "edit_update_fact", "space": sp, "key": fkey, "version": new_ver},
+                receipt={"status": "applied", "action": "updated", "entity": "fact", "space": sp, "id": fkey, "version": new_ver},
+            )
+            updated_ids.append(f"{sp}:{fkey}")
+        else:
+            rid = item["id"]
+            live = locked_rec_rows[rid]
+            new_ver = int(live["version"]) + 1
+            subj_val = st["subject"] or None
+            slot_val = subj_val if (subj_val and is_single_valued_slot(subj_val)) else None
+            src_id = _insert_source(
+                con, source_id=_unique_source_id(), kind="user", author=src_author,
+                title=f"Human edit update {st['kind']} {rid}", content=st["body"], location="",
+                project_id=pid, space=sp, now=now, source_type="user_direct",
+                index_fts=(st["epistemic"] == "settled" and st["status"] in LIVE_RECORD_STATUSES),
+            )
+            con.execute(
+                "INSERT INTO record_history (record_id, version, old_title, old_body, reason, source_id, changed_by, changed_at, space) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (rid, new_ver, live["title"], live["body"], edit_reason, live["source_id"], clean_actor, now, sp),
+            )
+            inb_ex = live["inbox_expires_at"] if st["status"] == "inbox" else None
+            con.execute(
+                """
+                UPDATE records
+                SET kind = ?, title = ?, body = ?, status = ?, confidence = 'user_confirmed',
+                    project_id = ?, source_id = ?, next_step = ?, due_date = ?, owner = ?,
+                    version = ?, updated_at = ?, updated_by = ?, space = ?, subject = ?, slot = ?,
+                    epistemic = ?, source_type = 'user_direct',
+                    valid_from = ?, expires_at = ?, inbox_expires_at = ?,
+                    keys_json = ?, tags_json = ?, standing = ?, triggers_json = ?, content_sha256 = ?
+                WHERE id = ?
+                """,
+                (
+                    st["kind"], st["title"], st["body"], st["status"], pid, src_id,
+                    st["next_step"], st["due_date"], st["owner"], new_ver, now, clean_actor,
+                    sp, subj_val, slot_val, st["epistemic"], vf_db, ex_db, inb_ex,
+                    json.dumps(st["keys"]), json.dumps(st["tags"]),
+                    1 if st["standing"] else 0, json.dumps(st["triggers"]), normalize_content_hash(st["body"]), rid,
+                ),
+            )
+            stored = con.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
+            if stored is not None:
+                _sync_record_fts(con, row_to_truth_record(stored))
+            _log_write(
+                con, change_id=_unique_change_id(clean_actor, "edit"), agent=clean_actor,
+                intent=f"Edit-apply update {st['kind']} {rid}", op="edit_update_record",
+                target_type="record", target_id=rid, space=sp, now=now,
+                payload={"op": "edit_update_record", "space": sp, "id": rid, "version": new_ver},
+                receipt={"status": "applied", "action": "updated", "entity": "record", "kind": st["kind"], "id": rid, "version": new_ver},
+            )
+            updated_ids.append(rid)
+    return updated_ids
+
+
+def _apply_retracts_in_tx(
+    con: sqlite3.Connection,
+    retracts: list[dict[str, Any]],
+    *,
+    locked_fact_rows: dict[tuple[str, str], sqlite3.Row],
+    locked_rec_rows: dict[str, sqlite3.Row],
+    clean_actor: str,
+    now: str,
+) -> list[str]:
+    retracted_ids: list[str] = []
+    for item in retracts:
+        if item["entity"] == "fact":
+            sp, fkey = item["space"], item["key"]
+            new_ver = int(locked_fact_rows[(sp, fkey)]["version"]) + 1
+            con.execute(
+                "UPDATE facts SET status = 'retracted', version = ?, updated_at = ?, updated_by = ? WHERE space = ? AND key = ?",
+                (new_ver, now, clean_actor, sp, fkey),
+            )
+            con.execute(
+                "UPDATE fact_overrides SET status = 'retracted', updated_at = ?, updated_by = ? WHERE space = ? AND fact_key = ? AND status = 'active'",
+                (now, clean_actor, sp, fkey),
+            )
+            _delete_fts(con, "fact", fkey, sp)
+            _log_write(
+                con, change_id=_unique_change_id(clean_actor, "edit"), agent=clean_actor,
+                intent=f"Edit-apply retract fact {fkey}", op="edit_retract_fact",
+                target_type="fact", target_id=fkey, space=sp, now=now,
+                payload={"op": "edit_retract_fact", "space": sp, "key": fkey, "version": new_ver},
+                receipt={"status": "applied", "action": "retracted", "entity": "fact", "space": sp, "id": fkey, "version": new_ver},
+            )
+            retracted_ids.append(f"{sp}:{fkey}")
+        else:
+            rid = item["id"]
+            live = locked_rec_rows[rid]
+            sp = str(live["space"])
+            new_ver = int(live["version"]) + 1
+            try:
+                seed_peers = json.loads(str(live["conflicts_with_json"] or "[]"))
+            except ValueError:
+                seed_peers = []
+            con.execute(
+                "UPDATE records SET status = 'retracted', standing = 0, conflicts_with_json = '[]', version = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                (new_ver, now, clean_actor, rid),
+            )
+            detach_disputed_peers_in_tx(con, rid, space=sp, now=now, actor=clean_actor, seed_peers=seed_peers)
+            _delete_fts(con, "record", rid)
+            _log_write(
+                con, change_id=_unique_change_id(clean_actor, "edit"), agent=clean_actor,
+                intent=f"Edit-apply retract record {rid}", op="edit_retract_record",
+                target_type="record", target_id=rid, space=sp, now=now,
+                payload={"op": "edit_retract_record", "space": sp, "id": rid, "version": new_ver},
+                receipt={"status": "applied", "action": "retracted", "entity": "record", "id": rid, "version": new_ver},
+            )
+            retracted_ids.append(rid)
+    return retracted_ids
+
+
+def _apply_forgets_in_tx(
+    con: sqlite3.Connection,
+    forgets: list[dict[str, Any]],
+    *,
+    cfg: BrainConfig,
+    locked_fact_rows: dict[tuple[str, str], sqlite3.Row],
+    locked_rec_rows: dict[str, sqlite3.Row],
+    clean_actor: str,
+    forget_reason_code: str,
+    purge_mode: str,
+    has_sessions_archive: bool,
+    now: str,
+) -> dict[str, Any]:
+    forgotten_ids: list[str] = []
+    forget_links: list[str] = []
+    forget_canaries: list[str] = []
+    forget_canaries_by_hint: dict[str, list[str]] = {}
+    forget_whole_by_sid: dict[str, list[str]] = {}
+    forget_legacy_seq_by_ref: dict[str, list[str]] = {}
+    forget_digit_by_sid: dict[str, list[str]] = {}
+    forget_any_trivial = False
+    forget_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
+
+    for item in forgets:
+        is_fact = item["entity"] == "fact"
+        item_cans: list[str] = []
+        if is_fact:
+            sp, fkey = item["space"], item["key"]
+            live = locked_fact_rows[(sp, fkey)]
+            if is_trivial_scalar_value(str(live["value"] or "")):
+                forget_any_trivial = True
+            new_ver = _redact_fact_in_tx(
+                con, live, reason_code=forget_reason_code, actor=clean_actor, now=now,
+                out_links=forget_links, out_canaries=item_cans,
+                out_whole_by_sid=forget_whole_by_sid,
+                out_legacy_seq_by_ref=forget_legacy_seq_by_ref,
+                out_digit_by_sid=forget_digit_by_sid,
+            )
+            _log_write(
+                con, change_id=_unique_change_id(clean_actor, "edit"), agent=clean_actor,
+                intent="Forget fact", op="edit_forget_fact",
+                target_type="fact", target_id=fkey, space=sp, now=now,
+                payload={"op": "edit_forget_fact", "space": sp, "key": fkey, "version": new_ver},
+                receipt={"status": "applied", "action": "forgotten", "entity": "fact", "space": sp, "id": fkey, "version": new_ver},
+            )
+            target_id_val = fkey
+            forgotten_ids.append(f"{sp}:{fkey}")
+        else:
+            rid = item["id"]
+            live = locked_rec_rows[rid]
+            sp = str(live["space"])
+            if is_trivial_scalar_value(str(live["body"] or "")):
+                forget_any_trivial = True
+            new_ver = _redact_record_in_tx(
+                con, live, reason_code=forget_reason_code, actor=clean_actor, now=now,
+                out_links=forget_links, out_canaries=item_cans,
+                out_whole_by_sid=forget_whole_by_sid,
+                out_legacy_seq_by_ref=forget_legacy_seq_by_ref,
+                out_digit_by_sid=forget_digit_by_sid,
+            )
+            _log_write(
+                con, change_id=_unique_change_id(clean_actor, "edit"), agent=clean_actor,
+                intent="Forget record", op="edit_forget_record",
+                target_type="record", target_id=rid, space=sp, now=now,
+                payload={"op": "edit_forget_record", "space": sp, "id": rid, "version": new_ver},
+                receipt={"status": "applied", "action": "forgotten", "entity": "record", "id": rid, "version": new_ver},
+            )
+            target_id_val = rid
+            forgotten_ids.append(rid)
+
+        forget_space = sp
+        forget_canaries.extend(item_cans)
+        if cfg.scope in ("personal", "work") and item_cans:
+            forget_canaries_by_hint[make_unlinked_hint_key_in_tx(con, space=sp, target_id=target_id_val)] = item_cans
+
+    pending_sess_gen, _fu, _ch = queue_forget_session_scrub_in_tx(
+        con,
+        cfg=cfg,
+        space=forget_space,
+        purge_mode=purge_mode,
+        has_sessions_archive=has_sessions_archive,
+        linked_refs=forget_links,
+        raw_canaries=forget_canaries,
+        reason_code=forget_reason_code,
+        actor=clean_actor,
+        now=now,
+        whole_by_sid=forget_whole_by_sid,
+        legacy_seq_by_ref=forget_legacy_seq_by_ref,
+        digit_by_sid=forget_digit_by_sid,
+        has_unverifiable_trivial=forget_any_trivial,
+        hint_canaries_by_key=(forget_canaries_by_hint if purge_mode == "linked" else None),
+        queue_empty_matching=True,
+    )
+    scrub_gen = seal_ledger_forget_in_tx(con, reason_label="pending edit_apply physical scrub")
+    return {
+        "forgotten_ids": forgotten_ids,
+        "links": forget_links,
+        "canaries": forget_canaries,
+        "canaries_by_hint": forget_canaries_by_hint,
+        "whole_by_sid": forget_whole_by_sid,
+        "legacy_seq_by_ref": forget_legacy_seq_by_ref,
+        "digit_by_sid": forget_digit_by_sid,
+        "any_trivial": forget_any_trivial,
+        "space": forget_space,
+        "pending_sess_gen": pending_sess_gen,
+        "scrub_gen": scrub_gen,
+    }
+
+
 def commit_edit_apply(
     instance_dir: str | Path,
     edited_path: str | Path,
@@ -2709,14 +2763,6 @@ def commit_edit_apply(
     purge_sessions: str = "linked",
 ) -> dict[str, Any]:
     """Atomically apply an edited Markdown file inside ONE BEGIN IMMEDIATE transaction (TOCTOU-safe)."""
-    from brill_brain.ledger import (
-        _collect_source_links_and_canaries,
-        _filter_erasure_canaries,
-        _finalize_forget_everywhere,
-        _load_slot_tombstone_cutoff,
-        _mirror_linked_turn_tombstones_in_tx,
-    )
-
     root = Path(instance_dir).expanduser().resolve()
     cfg: BrainConfig = load_config(root)
     purge_mode = str(purge_sessions or "linked").strip().lower()
@@ -2757,1052 +2803,40 @@ def commit_edit_apply(
     edit_reason = str(reason or "human_edit").strip() or "human_edit"
     now = utc_now()
 
-    created_ids: list[str] = []
-    updated_ids: list[str] = []
-    retracted_ids: list[str] = []
-    forgotten_ids: list[str] = []
-    forget_links: list[str] = []
-    forget_canaries: list[str] = []
-    forget_canaries_by_hint: dict[str, list[str]] = {}
-    forget_whole_link_canaries_by_sid: dict[str, list[str]] = {}
-    forget_legacy_seq_by_ref: dict[str, list[str]] = {}
-    forget_digit_by_sid: dict[str, list[str]] = {}
-    forget_any_trivial = False
-    forget_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
-    had_forgets = False
-    scrub_gen: str | None = None
-    pending_sess_gen: str | None = None
     has_sessions_archive = (root / "sessions.sqlite3").is_file()
+    if plan.forgets and has_sessions_archive:
+        upgrade_legacy_session_seq_refs(root)
+
     phys_ok = True
     phys_warning: str | None = None
+    forget_ctx: dict[str, Any] | None = None
 
     con = connect_rw(root)
     try:
         con.execute("BEGIN IMMEDIATE")
-
-        # 1. TOCTOU-safe re-verification inside the write lock BEFORE any mutation.
-        fact_tombs, rec_space_tombs, rec_tombs_lower, content_hash_tombs = _load_tombstone_sets(con)
-
-        locked_fact_rows: dict[tuple[str, str], sqlite3.Row] = {}
-        locked_rec_rows: dict[str, sqlite3.Row] = {}
-
-        for bucket in (plan.updates, plan.retracts, plan.forgets):
-            for item in bucket:
-                if item["entity"] == "fact":
-                    key_tuple = (item["space"], item["key"])
-                    live = con.execute(
-                        "SELECT * FROM facts WHERE space = ? AND key = ?",
-                        key_tuple,
-                    ).fetchone()
-                    if live is None:
-                        raise EditConflictError(f"fact {item['space']}:{item['key']} vanished before commit")
-                    if str(live["status"]) == "forgotten" or (item["space"], item["key"].lower()) in fact_tombs:
-                        raise EditConflictError(f"fact {item['space']}:{item['key']} was forgotten before commit")
-                    live_sha = _sha256_canonical(_fact_state_from_row(live))
-                    if int(live["version"]) != item["expected_version"] or live_sha != item["base_sha256"]:
-                        raise EditConflictError(
-                            f"concurrent drift on fact {item['space']}:{item['key']}: "
-                            f"expected v{item['expected_version']} ({item['base_sha256'][:12]}), "
-                            f"live is v{live['version']} ({live_sha[:12]})"
-                        )
-                    locked_fact_rows[key_tuple] = live
-                else:
-                    rid = item["id"]
-                    live = con.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
-                    if live is None:
-                        raise EditConflictError(f"record {rid} vanished before commit")
-                    if str(live["status"]) == "forgotten" or (str(live["space"]), rid.lower()) in rec_space_tombs:
-                        raise EditConflictError(f"record {rid} was forgotten before commit")
-                    live_sha = _sha256_canonical(_record_state_from_row(live))
-                    if int(live["version"]) != item["expected_version"] or live_sha != item["base_sha256"]:
-                        raise EditConflictError(
-                            f"concurrent drift on record {rid}: "
-                            f"expected v{item['expected_version']} ({item['base_sha256'][:12]}), "
-                            f"live is v{live['version']} ({live_sha[:12]})"
-                        )
-                    locked_rec_rows[rid] = live
-
-        for item in plan.creates:
-            st_c = item["after"]
-            if item["entity"] == "fact":
-                key_tuple = (item["space"], item["key"])
-                if (item["space"], item["key"].lower()) in fact_tombs:
-                    raise EditConflictError(f"fact {item['space']}:{item['key']} was tombstoned before commit")
-                if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_c["value"])):
-                    raise EditConflictError(f"fact {item['space']}:{item['key']} contains forgotten content in space {item['space']!r}")
-                _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_c["project_id"], item["key"], is_fact=True)
-                if cutoff_iso and st_c.get("valid_from"):
-                    vf_ts = parse_iso_utc(st_c["valid_from"])
-                    co_ts = parse_iso_utc(cutoff_iso)
-                    if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
-                        raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates deletion")
-                if con.execute("SELECT 1 FROM facts WHERE space = ? AND key = ?", key_tuple).fetchone() is not None:
-                    raise EditConflictError(f"fact {item['space']}:{item['key']} was created concurrently")
-            else:
-                rid = item["id"]
-                if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_c["body"])):
-                    raise EditConflictError(f"record contains forgotten content in space {item['space']!r}")
-                subj_c = st_c.get("subject") or None
-                slot_c = subj_c if (subj_c and is_single_valued_slot(subj_c)) else None
-                if slot_c is not None:
-                    _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, item["space"], st_c["project_id"], slot_c, is_fact=False)
-                    if cutoff_iso and st_c.get("valid_from"):
-                        vf_ts = parse_iso_utc(st_c["valid_from"])
-                        co_ts = parse_iso_utc(cutoff_iso)
-                        if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
-                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: record slot {slot_c!r} valid_from predates deletion")
-                if rid:
-                    if rid.lower() in rec_tombs_lower:
-                        raise EditConflictError(f"record id {rid!r} was tombstoned before commit")
-                    if con.execute("SELECT 1 FROM records WHERE lower(id) = lower(?)", (rid,)).fetchone() is not None:
-                        raise EditConflictError(f"record id {rid!r} was created concurrently")
-
-        # Collect slots/facts being forgotten in this same batch so an update/create in the same edit cannot
-        # move, settle, or backdate a record into a simultaneously forgotten slot!
-        commit_now_ts = parse_iso_utc(now) or 0.0
-        same_batch_forgotten_slots: set[tuple[str, str, str]] = set()
-        same_batch_forgotten_facts: set[tuple[str, str]] = set()
-        for fitem in plan.forgets:
-            if fitem["entity"] == "fact":
-                same_batch_forgotten_facts.add((fitem["space"], fitem["key"].lower()))
-            else:
-                flive = locked_rec_rows[fitem["id"]]
-                fslot = flive["slot"] or (flive["subject"] if is_single_valued_slot(flive["subject"]) else None)
-                if fslot:
-                    same_batch_forgotten_slots.add((str(flive["space"]), str(flive["project_id"]), str(fslot).lower()))
-
-        for item in plan.creates:
-            st_c = item["after"]
-            if item["entity"] == "fact":
-                fk_c = str(st_c["key"])
-                in_batch_cf = (
-                    (st_c["space"], fk_c.lower()) in same_batch_forgotten_facts
-                    or (st_c["space"], st_c["project_id"], fk_c.lower()) in same_batch_forgotten_slots
-                )
-                _sh1, cutoff_f = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=True)
-                _sh2, cutoff_r = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], fk_c, is_fact=False)
-                cutoff_iso = max((c for c in (cutoff_f, cutoff_r) if c), default=None)
-                if st_c.get("valid_from"):
-                    vf_ts = parse_iso_utc(st_c["valid_from"])
-                    if vf_ts is not None:
-                        if in_batch_cf and vf_ts <= commit_now_ts:
-                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: created fact {st_c['space']}:{fk_c} valid_from predates same-batch deletion")
-                        if cutoff_iso:
-                            co_ts = parse_iso_utc(cutoff_iso)
-                            if co_ts is not None and vf_ts <= co_ts:
-                                raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: created fact {st_c['space']}:{fk_c} valid_from predates deletion")
-            else:
-                subj_c = st_c.get("subject") or None
-                slot_c = subj_c if (subj_c and is_single_valued_slot(subj_c)) else None
-                if slot_c is not None and st_c.get("valid_from"):
-                    vf_ts = parse_iso_utc(st_c["valid_from"])
-                    if vf_ts is not None:
-                        in_batch_cs = (
-                            (st_c["space"], st_c["project_id"], slot_c.lower()) in same_batch_forgotten_slots
-                            or (st_c["space"], slot_c.lower()) in same_batch_forgotten_facts
-                        )
-                        if in_batch_cs and vf_ts <= commit_now_ts:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: created record for slot {slot_c!r} valid_from predates same-batch deletion"
-                            )
-                        _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_c["space"], st_c["project_id"], slot_c, is_fact=False)
-                        if cutoff_iso:
-                            co_ts = parse_iso_utc(cutoff_iso)
-                            if co_ts is not None and vf_ts <= co_ts:
-                                raise EditConflictError(
-                                    f"ERR_TOMBSTONED_REPLAY: created record for slot {slot_c!r} valid_from predates slot deletion"
-                                )
-
-        for item in plan.updates:
-            st_u = item["after"]
-            if item["entity"] == "fact":
-                if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_u["value"])):
-                    raise EditConflictError(f"fact {item['space']}:{item['key']} contains forgotten content in space {item['space']!r}")
-                live_f = locked_fact_rows[(item["space"], item["key"])]
-                in_batch_uf = (
-                    (item["space"], item["key"].lower()) in same_batch_forgotten_facts
-                    or (item["space"], st_u["project_id"], item["key"].lower()) in same_batch_forgotten_slots
-                )
-                is_settling_f = bool(
-                    (str(live_f["status"]) == "inbox" or str(live_f["epistemic"]) != "settled")
-                    and str(st_u["status"]) != "inbox"
-                    and str(st_u["epistemic"]) == "settled"
-                )
-                if in_batch_uf:
-                    if is_settling_f:
-                        raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: pre-forget inbox fact {item['space']}:{item['key']} cannot be settled alongside same-batch deletion")
-                    if st_u.get("valid_from"):
-                        vf_ts = parse_iso_utc(st_u["valid_from"])
-                        if vf_ts is not None and vf_ts <= commit_now_ts:
-                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates same-batch deletion")
-                _sh1, cutoff_f = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=True)
-                _sh2, cutoff_r = _load_slot_tombstone_cutoff(con, item["space"], st_u["project_id"], item["key"], is_fact=False)
-                cutoff_iso = max((c for c in (cutoff_f, cutoff_r) if c), default=None)
-                if cutoff_iso:
-                    co_ts = parse_iso_utc(cutoff_iso)
-                    if st_u.get("valid_from"):
-                        vf_ts = parse_iso_utc(st_u["valid_from"])
-                        if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
-                            raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: fact {item['space']}:{item['key']} valid_from predates deletion")
-                    if is_settling_f:
-                        obs_ts = parse_iso_utc(live_f["observed_at"] or live_f["created_at"])
-                        if obs_ts is not None and co_ts is not None and obs_ts <= co_ts:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: pre-forget inbox fact {item['space']}:{item['key']} cannot be settled"
-                            )
-            else:
-                rid = item["id"]
-                live_u = locked_rec_rows[rid]
-                if any((item["space"], h) in content_hash_tombs for h in tombstone_content_hashes_for_lookup(con, st_u["body"])):
-                    raise EditConflictError(f"record {rid} contains forgotten content in space {item['space']!r}")
-                new_subj_u = st_u.get("subject") or None
-                new_slot_u = new_subj_u if (new_subj_u and is_single_valued_slot(new_subj_u)) else None
-                old_slot_u = live_u["slot"] or (live_u["subject"] if is_single_valued_slot(live_u["subject"]) else None)
-                if new_slot_u is not None:
-                    moved_into_slot = (
-                        new_slot_u != old_slot_u
-                        or st_u["project_id"] != str(live_u["project_id"])
-                        or st_u["space"] != str(live_u["space"])
-                    )
-                    in_batch_slot_u = (
-                        (st_u["space"], st_u["project_id"], new_slot_u.lower()) in same_batch_forgotten_slots
-                        or (st_u["space"], new_slot_u.lower()) in same_batch_forgotten_facts
-                    )
-                    is_settling_u = bool(
-                        (str(live_u["status"]) == "inbox" or str(live_u["epistemic"]) != "settled")
-                        and str(st_u["status"]) != "inbox"
-                        and str(st_u["epistemic"]) == "settled"
-                    )
-                    if in_batch_slot_u:
-                        if moved_into_slot:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: slot {new_slot_u!r} is forgotten in this edit; "
-                                f"cannot move existing record {rid} into a forgotten slot"
-                            )
-                        if is_settling_u:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: pre-forget inbox record {rid} cannot be settled into slot {new_slot_u!r} forgotten in this edit"
-                            )
-                        if st_u.get("valid_from"):
-                            vf_ts = parse_iso_utc(st_u["valid_from"])
-                            if vf_ts is not None and vf_ts <= commit_now_ts:
-                                raise EditConflictError(
-                                    f"ERR_TOMBSTONED_REPLAY: record {rid} valid_from predates same-batch slot deletion"
-                                )
-                    _sh, cutoff_iso = _load_slot_tombstone_cutoff(con, st_u["space"], st_u["project_id"], new_slot_u, is_fact=False)
-                    if cutoff_iso:
-                        co_ts = parse_iso_utc(cutoff_iso)
-                        if moved_into_slot:
-                            raise EditConflictError(
-                                f"ERR_TOMBSTONED_REPLAY: slot {new_slot_u!r} in project {st_u['project_id']!r} was forgotten; "
-                                f"cannot move existing record {rid} into a forgotten slot"
-                            )
-                        if is_settling_u:
-                            obs_ts = parse_iso_utc(live_u["observed_at"] or live_u["created_at"])
-                            if obs_ts is not None and co_ts is not None and obs_ts <= co_ts:
-                                raise EditConflictError(
-                                    f"ERR_TOMBSTONED_REPLAY: pre-forget inbox record {rid} cannot be settled into forgotten slot {new_slot_u!r}"
-                                )
-                        if st_u.get("valid_from"):
-                            vf_ts = parse_iso_utc(st_u["valid_from"])
-                            if vf_ts is not None and co_ts is not None and vf_ts <= co_ts:
-                                raise EditConflictError(f"ERR_TOMBSTONED_REPLAY: record {rid} valid_from predates slot deletion")
-
-        _verify_standing_cap(
-            con,
-            creates=plan.creates,
-            updates=plan.updates,
-            retracts=plan.retracts,
-            forgets=plan.forgets,
+        locked_fact_rows, locked_rec_rows, rec_tombs_lower = _verify_commit_preconditions_in_tx(con, plan, now)
+        created_ids = _apply_creates_in_tx(
+            con, plan.creates, rec_tombs_lower=rec_tombs_lower,
+            src_author=src_author, clean_actor=clean_actor, now=now,
         )
-
-        # 2. Apply creates
-        for item in plan.creates:
-            st = item["after"]
-            if item["entity"] == "fact":
-                sp = st["space"]
-                fkey = st["key"]
-                pid = _ensure_project_v2(con, st["project_id"], sp, now)
-                quote = f"{fkey} = {st['value']} {st['unit']}".strip()
-                src_id = _insert_user_source(
-                    con,
-                    author=src_author,
-                    title=f"Human edit create fact {fkey}",
-                    content=quote,
-                    space=sp,
-                    project_id=pid,
-                    now=now,
-                    index_fts=(st["epistemic"] == "settled" and st["status"] in _FTS_LIVE_FACT_STATUSES),
-                )
-                chash = normalize_content_hash(st["value"])
-                vf_db = st["valid_from"] or None
-                ex_db = st["expires_at"] or None
-                con.execute(
-                    """
-                    INSERT INTO facts (
-                        key, value, unit, status, confidence, project_id, source_id, quote, version,
-                        created_at, updated_at, updated_by, space, epistemic, source_type,
-                        applicability, observed_at, valid_from, expires_at, inbox_expires_at, content_sha256
-                    ) VALUES (?, ?, ?, ?, 'user_confirmed', ?, ?, ?, 1, ?, ?, ?, ?, ?, 'user_direct',
-                              'project', ?, ?, ?, NULL, ?)
-                    """,
-                    (
-                        fkey, st["value"], st["unit"], st["status"], pid, src_id, quote,
-                        now, now, clean_actor, sp, st["epistemic"], now, vf_db, ex_db, chash,
-                    ),
-                )
-                _upsert_fts_fact(
-                    con,
-                    key=fkey,
-                    space=sp,
-                    project_id=pid,
-                    value=st["value"],
-                    unit=st["unit"],
-                    quote=quote,
-                    status=st["status"],
-                    epistemic=st["epistemic"],
-                )
-                _log_write_v2(
-                    con,
-                    agent=clean_actor,
-                    intent=f"Edit-apply create fact {fkey}",
-                    op="edit_create_fact",
-                    target_type="fact",
-                    target_id=fkey,
-                    space=sp,
-                    payload={"op": "edit_create_fact", "space": sp, "key": fkey, "version": 1},
-                    receipt={"status": "applied", "action": "created", "entity": "fact", "space": sp, "id": fkey, "version": 1},
-                    now=now,
-                )
-                created_ids.append(f"{sp}:{fkey}")
-            else:
-                sp = st["space"]
-                pid = _ensure_project_v2(con, st["project_id"], sp, now)
-                rid = st["id"] or _unique_opaque_record_id(con, st["kind"], rec_tombs_lower)
-                subj_val = st["subject"] or None
-                slot_val = subj_val if (subj_val and is_single_valued_slot(subj_val)) else None
-                src_id = _insert_user_source(
-                    con,
-                    author=src_author,
-                    title=f"Human edit create {st['kind']} {rid}",
-                    content=st["body"],
-                    space=sp,
-                    project_id=pid,
-                    now=now,
-                    index_fts=(st["epistemic"] == "settled" and st["status"] in LIVE_RECORD_STATUSES),
-                )
-                chash = normalize_content_hash(st["body"])
-                vf_db = st["valid_from"] or None
-                ex_db = st["expires_at"] or None
-                con.execute(
-                    """
-                    INSERT INTO records (
-                        id, kind, title, body, status, confidence, project_id, source_id,
-                        next_step, due_date, owner, version, created_at, updated_at, updated_by,
-                        space, subject, slot, epistemic, source_type, applicability, harness,
-                        observed_at, valid_from, expires_at, inbox_expires_at,
-                        keys_json, tags_json, standing, triggers_json, content_sha256
-                    ) VALUES (?, ?, ?, ?, ?, 'user_confirmed', ?, ?, ?, ?, ?, 1, ?, ?, ?,
-                              ?, ?, ?, ?, 'user_direct', 'project', 'human_md',
-                              ?, ?, ?, NULL, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        rid, st["kind"], st["title"], st["body"], st["status"], pid, src_id,
-                        st["next_step"], st["due_date"], st["owner"], now, now, clean_actor,
-                        sp, subj_val, slot_val, st["epistemic"], now, vf_db, ex_db,
-                        json.dumps(st["keys"]), json.dumps(st["tags"]),
-                        1 if st["standing"] else 0, json.dumps(st["triggers"]), chash,
-                    ),
-                )
-                _upsert_fts_record(
-                    con,
-                    record_id=rid,
-                    space=sp,
-                    project_id=pid,
-                    kind=st["kind"],
-                    title=st["title"],
-                    body=st["body"],
-                    next_step=st["next_step"],
-                    status=st["status"],
-                    epistemic=st["epistemic"],
-                )
-                _log_write_v2(
-                    con,
-                    agent=clean_actor,
-                    intent=f"Edit-apply create {st['kind']} {rid}",
-                    op="edit_create_record",
-                    target_type="record",
-                    target_id=rid,
-                    space=sp,
-                    payload={"op": "edit_create_record", "space": sp, "id": rid, "version": 1},
-                    receipt={"status": "applied", "action": "created", "entity": "record", "kind": st["kind"], "id": rid, "version": 1},
-                    now=now,
-                )
-                created_ids.append(rid)
-
-        # 3. Apply updates
-        for item in plan.updates:
-            st = item["after"]
-            if item["entity"] == "fact":
-                key_tuple = (item["space"], item["key"])
-                live = locked_fact_rows[key_tuple]
-                sp, fkey = key_tuple
-                pid = _ensure_project_v2(con, st["project_id"], sp, now)
-                new_ver = int(live["version"]) + 1
-                quote = f"{fkey} = {st['value']} {st['unit']}".strip()
-                src_id = _insert_user_source(
-                    con,
-                    author=src_author,
-                    title=f"Human edit update fact {fkey}",
-                    content=quote,
-                    space=sp,
-                    project_id=pid,
-                    now=now,
-                    index_fts=(st["epistemic"] == "settled" and st["status"] in _FTS_LIVE_FACT_STATUSES),
-                )
-                con.execute(
-                    """
-                    INSERT INTO fact_history (
-                        fact_key, version, old_value, new_value, reason, source_id, changed_by, changed_at, space
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (fkey, new_ver, live["value"], st["value"], edit_reason, live["source_id"], clean_actor, now, sp),
-                )
-                chash = normalize_content_hash(st["value"])
-                vf_db = st["valid_from"] or None
-                ex_db = st["expires_at"] or None
-                inb_ex = live["inbox_expires_at"] if st["status"] == "inbox" else None
-                con.execute(
-                    """
-                    UPDATE facts
-                    SET value = ?, unit = ?, status = ?, confidence = 'user_confirmed', project_id = ?,
-                        source_id = ?, quote = ?, version = ?, updated_at = ?, updated_by = ?,
-                        epistemic = ?, source_type = 'user_direct',
-                        valid_from = ?, expires_at = ?, inbox_expires_at = ?, content_sha256 = ?
-                    WHERE space = ? AND key = ?
-                    """,
-                    (
-                        st["value"], st["unit"], st["status"], pid, src_id, quote, new_ver, now, clean_actor,
-                        st["epistemic"], vf_db, ex_db, inb_ex, chash, sp, fkey,
-                    ),
-                )
-                _upsert_fts_fact(
-                    con,
-                    key=fkey,
-                    space=sp,
-                    project_id=pid,
-                    value=st["value"],
-                    unit=st["unit"],
-                    quote=quote,
-                    status=st["status"],
-                    epistemic=st["epistemic"],
-                )
-                _log_write_v2(
-                    con,
-                    agent=clean_actor,
-                    intent=f"Edit-apply update fact {fkey}",
-                    op="edit_update_fact",
-                    target_type="fact",
-                    target_id=fkey,
-                    space=sp,
-                    payload={"op": "edit_update_fact", "space": sp, "key": fkey, "version": new_ver},
-                    receipt={"status": "applied", "action": "updated", "entity": "fact", "space": sp, "id": fkey, "version": new_ver},
-                    now=now,
-                )
-                updated_ids.append(f"{sp}:{fkey}")
-            else:
-                rid = item["id"]
-                live = locked_rec_rows[rid]
-                sp = st["space"]
-                pid = _ensure_project_v2(con, st["project_id"], sp, now)
-                new_ver = int(live["version"]) + 1
-                subj_val = st["subject"] or None
-                slot_val = subj_val if (subj_val and is_single_valued_slot(subj_val)) else None
-                src_id = _insert_user_source(
-                    con,
-                    author=src_author,
-                    title=f"Human edit update {st['kind']} {rid}",
-                    content=st["body"],
-                    space=sp,
-                    project_id=pid,
-                    now=now,
-                    index_fts=(st["epistemic"] == "settled" and st["status"] in LIVE_RECORD_STATUSES),
-                )
-                con.execute(
-                    """
-                    INSERT INTO record_history (
-                        record_id, version, old_title, old_body, reason, source_id, changed_by, changed_at, space
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (rid, new_ver, live["title"], live["body"], edit_reason, live["source_id"], clean_actor, now, sp),
-                )
-                chash = normalize_content_hash(st["body"])
-                vf_db = st["valid_from"] or None
-                ex_db = st["expires_at"] or None
-                inb_ex = live["inbox_expires_at"] if st["status"] == "inbox" else None
-                con.execute(
-                    """
-                    UPDATE records
-                    SET kind = ?, title = ?, body = ?, status = ?, confidence = 'user_confirmed',
-                        project_id = ?, source_id = ?, next_step = ?, due_date = ?, owner = ?,
-                        version = ?, updated_at = ?, updated_by = ?, space = ?, subject = ?, slot = ?,
-                        epistemic = ?, source_type = 'user_direct',
-                        valid_from = ?, expires_at = ?, inbox_expires_at = ?,
-                        keys_json = ?, tags_json = ?, standing = ?, triggers_json = ?, content_sha256 = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        st["kind"], st["title"], st["body"], st["status"], pid, src_id,
-                        st["next_step"], st["due_date"], st["owner"], new_ver, now, clean_actor,
-                        sp, subj_val, slot_val, st["epistemic"], vf_db, ex_db, inb_ex,
-                        json.dumps(st["keys"]), json.dumps(st["tags"]),
-                        1 if st["standing"] else 0, json.dumps(st["triggers"]), chash, rid,
-                    ),
-                )
-                _upsert_fts_record(
-                    con,
-                    record_id=rid,
-                    space=sp,
-                    project_id=pid,
-                    kind=st["kind"],
-                    title=st["title"],
-                    body=st["body"],
-                    next_step=st["next_step"],
-                    status=st["status"],
-                    epistemic=st["epistemic"],
-                )
-                _log_write_v2(
-                    con,
-                    agent=clean_actor,
-                    intent=f"Edit-apply update {st['kind']} {rid}",
-                    op="edit_update_record",
-                    target_type="record",
-                    target_id=rid,
-                    space=sp,
-                    payload={"op": "edit_update_record", "space": sp, "id": rid, "version": new_ver},
-                    receipt={"status": "applied", "action": "updated", "entity": "record", "kind": st["kind"], "id": rid, "version": new_ver},
-                    now=now,
-                )
-                updated_ids.append(rid)
-
-        # 4. Apply retracts
-        for item in plan.retracts:
-            if item["entity"] == "fact":
-                key_tuple = (item["space"], item["key"])
-                live = locked_fact_rows[key_tuple]
-                sp, fkey = key_tuple
-                new_ver = int(live["version"]) + 1
-                con.execute(
-                    """
-                    UPDATE facts
-                    SET status = 'retracted', version = ?, updated_at = ?, updated_by = ?
-                    WHERE space = ? AND key = ?
-                    """,
-                    (new_ver, now, clean_actor, sp, fkey),
-                )
-                con.execute(
-                    """
-                    UPDATE fact_overrides
-                    SET status = 'retracted', updated_at = ?, updated_by = ?
-                    WHERE space = ? AND fact_key = ? AND status = 'active'
-                    """,
-                    (now, clean_actor, sp, fkey),
-                )
-                con.execute("DELETE FROM search_fts WHERE entity = 'fact' AND ref_id = ? AND space = ?", (fkey, sp))
-                _log_write_v2(
-                    con,
-                    agent=clean_actor,
-                    intent=f"Edit-apply retract fact {fkey}",
-                    op="edit_retract_fact",
-                    target_type="fact",
-                    target_id=fkey,
-                    space=sp,
-                    payload={"op": "edit_retract_fact", "space": sp, "key": fkey, "version": new_ver},
-                    receipt={"status": "applied", "action": "retracted", "entity": "fact", "space": sp, "id": fkey, "version": new_ver},
-                    now=now,
-                )
-                retracted_ids.append(f"{sp}:{fkey}")
-            else:
-                rid = item["id"]
-                live = locked_rec_rows[rid]
-                sp = str(live["space"])
-                new_ver = int(live["version"]) + 1
-                con.execute(
-                    """
-                    UPDATE records
-                    SET status = 'retracted', standing = 0, conflicts_with_json = '[]',
-                        version = ?, updated_at = ?, updated_by = ?
-                    WHERE id = ?
-                    """,
-                    (new_ver, now, clean_actor, rid),
-                )
-                _detach_disputed_peers(con, rid, now, clean_actor)
-                con.execute("DELETE FROM search_fts WHERE entity = 'record' AND ref_id = ?", (rid,))
-                _log_write_v2(
-                    con,
-                    agent=clean_actor,
-                    intent=f"Edit-apply retract record {rid}",
-                    op="edit_retract_record",
-                    target_type="record",
-                    target_id=rid,
-                    space=sp,
-                    payload={"op": "edit_retract_record", "space": sp, "id": rid, "version": new_ver},
-                    receipt={"status": "applied", "action": "retracted", "entity": "record", "id": rid, "version": new_ver},
-                    now=now,
-                )
-                retracted_ids.append(rid)
-
-        # 5. Apply forgets (tombstone-first hard redaction + FTS5 rebuild + CAS physical scrub mark)
-        for item in plan.forgets:
-            had_forgets = True
-            if item["entity"] == "fact":
-                key_tuple = (item["space"], item["key"])
-                live = locked_fact_rows[key_tuple]
-                sp, fkey = key_tuple
-                forget_space = sp
-                new_ver = int(live["version"]) + 1
-                live_val = str(live["value"] or "")
-                if is_trivial_scalar_value(live_val):
-                    forget_any_trivial = True
-                live_quote = str(live["quote"] or "")
-                chash = make_tombstone_content_hash_in_tx(con, live_val)
-                hist_rows_f = con.execute(
-                    "SELECT old_value, new_value, source_id FROM fact_history WHERE space = ? AND fact_key = ?",
-                    (sp, fkey),
-                ).fetchall()
-                ov_rows_f = con.execute(
-                    "SELECT value, quote, source_id FROM fact_overrides WHERE space = ? AND fact_key = ?",
-                    (sp, fkey),
-                ).fetchall()
-                extra_f_hashes: set[str] = set()
-                phrase_vals_f: list[str] = [live_val] if live_val and live_val != REDACTED_MARKER else []
-                item_f_cans: list[str] = [live_val, live_quote]
-                forget_canaries.extend([live_val, live_quote])
-                for hr in hist_rows_f:
-                    for vs in (str(hr["old_value"] or ""), str(hr["new_value"] or "")):
-                        if vs:
-                            forget_canaries.append(vs)
-                            item_f_cans.append(vs)
-                        if vs and vs != REDACTED_MARKER and not is_trivial_scalar_value(vs):
-                            phrase_vals_f.append(vs)
-                            h = make_tombstone_content_hash_in_tx(con, vs)
-                            if h and h != chash:
-                                extra_f_hashes.add(h)
-                for ovr in ov_rows_f:
-                    vs = str(ovr["value"] or "")
-                    qs = str(ovr["quote"] or "")
-                    if vs:
-                        forget_canaries.append(vs)
-                        item_f_cans.append(vs)
-                    if qs:
-                        forget_canaries.append(qs)
-                        item_f_cans.append(qs)
-                    if vs and vs != REDACTED_MARKER and not is_trivial_scalar_value(vs):
-                        phrase_vals_f.append(vs)
-                        h = make_tombstone_content_hash_in_tx(con, vs)
-                        if h and h != chash:
-                            extra_f_hashes.add(h)
-
-                fact_subj_hash = fact_slot_tombstone_hash(fkey)
-                con.execute(
-                    """
-                    INSERT INTO content_tombstones (
-                        space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                    ) VALUES (?, 'fact', ?, ?, ?, ?, ?, ?)
-                    """,
-                    (sp, fkey, chash, fact_subj_hash, forget_reason_code, clean_actor, now),
-                )
-                bag_f_md = slot_bag_tombstone_hash(fkey)
-                if bag_f_md:
-                    con.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        ) VALUES (?, 'fact', ?, '', ?, ?, ?, ?)
-                        """,
-                        (sp, f"__slotbag__:{fkey}", bag_f_md, forget_reason_code, clean_actor, now),
-                    )
-                sm_f_md = slot_token_macs_in_tx(con, fkey)
-                if sm_f_md:
-                    con.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        ) VALUES (?, 'fact', ?, '', ?, ?, ?, ?)
-                        """,
-                        (sp, f"__slotmacs__:{fkey}", sm_f_md, forget_reason_code, clean_actor, now),
-                    )
-                sm_f_stem_md = slot_stem_token_macs_in_tx(con, fkey)
-                if sm_f_stem_md:
-                    con.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        ) VALUES (?, 'fact', ?, '', ?, ?, ?, ?)
-                        """,
-                        (sp, f"__slotmacs_stem__:{fkey}", sm_f_stem_md, forget_reason_code, clean_actor, now),
-                    )
-                for eh in sorted(extra_f_hashes):
-                    con.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        ) VALUES (?, 'fact', ?, ?, NULL, ?, ?, ?)
-                        """,
-                        (sp, f"__hist__:{fkey}", eh, forget_reason_code, clean_actor, now),
-                    )
-                con.execute(
-                    """
-                    INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
-                    VALUES ('fact', ?, ?, ?, ?, ?)
-                    """,
-                    (fkey, forget_reason_code, clean_actor, now, sp),
-                )
-
-                wl_sources_f: set[str] = set()
-                for wrow in con.execute(
-                    "SELECT receipt_json FROM write_log WHERE space = ? AND target_type = 'fact' AND target_id = ?",
-                    (sp, fkey),
-                ).fetchall():
-                    try:
-                        robj = json.loads(str(wrow["receipt_json"] or "{}"))
-                        sid_w = str(robj.get("source_id") or "")
-                        if sid_w:
-                            wl_sources_f.add(sid_w)
-                    except (ValueError, TypeError):
-                        pass
-                hist_sources = {str(r["source_id"]) for r in hist_rows_f if r["source_id"]}
-                ov_sources = {str(r["source_id"]) for r in ov_rows_f if r["source_id"]}
-                all_sources = {str(live["source_id"]), *hist_sources, *ov_sources, *wl_sources_f}
-                md_vals_by_src_f: dict[str, list[str]] = {}
-                cur_sid_mf = str(live["source_id"] or "")
-                if cur_sid_mf:
-                    md_vals_by_src_f.setdefault(cur_sid_mf, []).extend([v for v in (live_val, live_quote) if v and v != REDACTED_MARKER])
-                for hr in hist_rows_f:
-                    hs_f = str(hr["source_id"] or "")
-                    ov_mf = str(hr["old_value"] or "")
-                    if hs_f and ov_mf and ov_mf != REDACTED_MARKER:
-                        md_vals_by_src_f.setdefault(hs_f, []).append(ov_mf)
-                for ovr in ov_rows_f:
-                    os_f = str(ovr["source_id"] or "")
-                    if os_f:
-                        md_vals_by_src_f.setdefault(os_f, []).extend(
-                            [v for v in (str(ovr["value"] or ""), str(ovr["quote"] or "")) if v and v != REDACTED_MARKER]
-                        )
-                f_links, f_src_canaries = _collect_source_links_and_canaries(
-                    con,
-                    all_sources,
-                    values_by_source_id=md_vals_by_src_f,
-                    out_whole_by_sid=forget_whole_link_canaries_by_sid,
-                    out_legacy_seq_by_ref=forget_legacy_seq_by_ref,
-                    out_digit_by_sid=forget_digit_by_sid,
-                )
-                forget_links.extend(f_links)
-                forget_canaries.extend(f_src_canaries)
-                item_f_cans.extend(f_src_canaries)
-                if cfg.scope in ("personal", "work") and item_f_cans:
-                    forget_canaries_by_hint[make_unlinked_hint_key_in_tx(con, space=sp, target_id=fkey)] = item_f_cans
-
-                con.execute(
-                    """
-                    UPDATE facts
-                    SET value = ?, unit = '', quote = '', content_sha256 = '',
-                        valid_from = NULL, expires_at = NULL, inbox_expires_at = NULL,
-                        status = 'forgotten', version = ?, updated_at = ?, updated_by = ?
-                    WHERE space = ? AND key = ?
-                    """,
-                    (REDACTED_MARKER, new_ver, now, clean_actor, sp, fkey),
-                )
-                con.execute(
-                    """
-                    UPDATE fact_history
-                    SET old_value = ?, new_value = ?, reason = ?
-                    WHERE space = ? AND fact_key = ?
-                    """,
-                    (REDACTED_MARKER, REDACTED_MARKER, REDACTED_MARKER, sp, fkey),
-                )
-                con.execute(
-                    """
-                    UPDATE fact_overrides
-                    SET value = ?, unit = '', quote = '', status = 'forgotten', updated_at = ?, updated_by = ?
-                    WHERE space = ? AND fact_key = ?
-                    """,
-                    (REDACTED_MARKER, now, clean_actor, sp, fkey),
-                )
-                _redact_sources_in_tx(con, all_sources, now)
-                con.execute(
-                    """
-                    UPDATE write_log
-                    SET intent = 'redacted', receipt_json = ?
-                    WHERE space = ? AND target_type = 'fact' AND target_id = ?
-                    """,
-                    (json.dumps({"status": "redacted", "entity": "fact", "space": sp, "id": fkey}, sort_keys=True), sp, fkey),
-                )
-                con.execute(
-                    "DELETE FROM idempotency_keys WHERE (actor LIKE ? OR actor NOT LIKE '%:%') AND result_json LIKE ?",
-                    (f"{sp}:%", f'%"{fkey}"%'),
-                )
-                con.execute("DELETE FROM search_fts WHERE entity = 'fact' AND ref_id = ? AND space = ?", (fkey, sp))
-                _log_write_v2(
-                    con,
-                    agent=clean_actor,
-                    intent="Forget fact",
-                    op="edit_forget_fact",
-                    target_type="fact",
-                    target_id=fkey,
-                    space=sp,
-                    payload={"op": "edit_forget_fact", "space": sp, "key": fkey, "version": new_ver},
-                    receipt={"status": "applied", "action": "forgotten", "entity": "fact", "space": sp, "id": fkey, "version": new_ver},
-                    now=now,
-                )
-                forgotten_ids.append(f"{sp}:{fkey}")
-            else:
-                rid = item["id"]
-                live = locked_rec_rows[rid]
-                sp = str(live["space"])
-                forget_space = sp
-                new_ver = int(live["version"]) + 1
-                raw_body_r = str(live["body"] or "")
-                if is_trivial_scalar_value(raw_body_r):
-                    forget_any_trivial = True
-                raw_title_r = str(live["title"] or "")
-                chash = make_tombstone_content_hash_in_tx(con, raw_body_r)
-                eff_slot_r = live["slot"] or (
-                    live["subject"] if is_single_valued_slot(live["subject"]) else None
-                )
-                subj_hash = slot_tombstone_hash(str(live["project_id"]), eff_slot_r)
-                item_r_cans: list[str] = [raw_body_r, raw_title_r]
-                forget_canaries.extend([raw_body_r, raw_title_r])
-                phrase_vals_r: list[str] = [v for v in (raw_body_r, raw_title_r) if v and v != REDACTED_MARKER]
-
-                con.execute(
-                    """
-                    INSERT INTO content_tombstones (
-                        space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                    ) VALUES (?, 'record', ?, ?, ?, ?, ?, ?)
-                    """,
-                    (sp, rid, chash, subj_hash, forget_reason_code, clean_actor, now),
-                )
-                bag_r_md = slot_bag_tombstone_hash(eff_slot_r)
-                if bag_r_md:
-                    con.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        ) VALUES (?, 'record', ?, '', ?, ?, ?, ?)
-                        """,
-                        (sp, f"__slotbag__:{rid}", bag_r_md, forget_reason_code, clean_actor, now),
-                    )
-                sm_r_md = slot_token_macs_in_tx(con, eff_slot_r)
-                if sm_r_md:
-                    con.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        ) VALUES (?, 'record', ?, '', ?, ?, ?, ?)
-                        """,
-                        (sp, f"__slotmacs__:{rid}", sm_r_md, forget_reason_code, clean_actor, now),
-                    )
-                sm_r_stem_md = slot_stem_token_macs_in_tx(con, eff_slot_r)
-                if sm_r_stem_md:
-                    con.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        ) VALUES (?, 'record', ?, '', ?, ?, ?, ?)
-                        """,
-                        (sp, f"__slotmacs_stem__:{rid}", sm_r_stem_md, forget_reason_code, clean_actor, now),
-                    )
-                con.execute(
-                    """
-                    INSERT INTO redactions (target_type, target_id, reason, redacted_by, redacted_at, space)
-                    VALUES ('record', ?, ?, ?, ?, ?)
-                    """,
-                    (rid, forget_reason_code, clean_actor, now, sp),
-                )
-
-                hist_rows_r = con.execute(
-                    "SELECT old_title, old_body, source_id FROM record_history WHERE record_id = ?",
-                    (rid,),
-                ).fetchall()
-                extra_r_hashes: set[str] = set()
-                for hr in hist_rows_r:
-                    ob = str(hr["old_body"] or "")
-                    ot = str(hr["old_title"] or "")
-                    if ob:
-                        forget_canaries.append(ob)
-                        item_r_cans.append(ob)
-                    if ot:
-                        forget_canaries.append(ot)
-                        item_r_cans.append(ot)
-                    if ob and ob != REDACTED_MARKER:
-                        phrase_vals_r.append(ob)
-                        h = make_tombstone_content_hash_in_tx(con, ob)
-                        if h and h != chash:
-                            extra_r_hashes.add(h)
-                for eh in sorted(extra_r_hashes):
-                    con.execute(
-                        """
-                        INSERT INTO content_tombstones (
-                            space, target_type, target_id, content_sha256, subject_hash, reason_code, actor, forgotten_at
-                        ) VALUES (?, 'record', ?, ?, NULL, ?, ?, ?)
-                        """,
-                        (sp, f"__hist__:{rid}", eh, forget_reason_code, clean_actor, now),
-                    )
-                wl_sources_r: set[str] = set()
-                for wrow in con.execute(
-                    "SELECT receipt_json FROM write_log WHERE space = ? AND target_type = 'record' AND target_id = ?",
-                    (sp, rid),
-                ).fetchall():
-                    try:
-                        robj = json.loads(str(wrow["receipt_json"] or "{}"))
-                        sid_w = str(robj.get("source_id") or "")
-                        if sid_w:
-                            wl_sources_r.add(sid_w)
-                    except (ValueError, TypeError):
-                        pass
-                hist_sources = {str(r["source_id"]) for r in hist_rows_r if r["source_id"]}
-                all_sources = {str(live["source_id"]), *hist_sources, *wl_sources_r}
-                md_vals_by_src_r: dict[str, list[str]] = {}
-                cur_sid_mr = str(live["source_id"] or "")
-                if cur_sid_mr:
-                    md_vals_by_src_r.setdefault(cur_sid_mr, []).extend([v for v in (raw_body_r, raw_title_r) if v and v != REDACTED_MARKER])
-                for hr in hist_rows_r:
-                    hs_r = str(hr["source_id"] or "")
-                    if hs_r:
-                        md_vals_by_src_r.setdefault(hs_r, []).extend(
-                            [v for v in (str(hr["old_body"] or ""), str(hr["old_title"] or "")) if v and v != REDACTED_MARKER]
-                        )
-                r_links, r_src_canaries = _collect_source_links_and_canaries(
-                    con,
-                    all_sources,
-                    values_by_source_id=md_vals_by_src_r,
-                    out_whole_by_sid=forget_whole_link_canaries_by_sid,
-                    out_legacy_seq_by_ref=forget_legacy_seq_by_ref,
-                    out_digit_by_sid=forget_digit_by_sid,
-                )
-                forget_links.extend(r_links)
-                forget_canaries.extend(r_src_canaries)
-                item_r_cans.extend(r_src_canaries)
-                if cfg.scope in ("personal", "work") and item_r_cans:
-                    forget_canaries_by_hint[make_unlinked_hint_key_in_tx(con, space=sp, target_id=rid)] = item_r_cans
-
-                con.execute(
-                    """
-                    UPDATE records
-                    SET title = ?, body = ?, next_step = '', owner = '', due_date = '',
-                        subject = NULL, slot = NULL, keys_json = '[]', tags_json = '[]',
-                        triggers_json = '[]', deictic_anchor = NULL, content_sha256 = '',
-                        conflicts_with_json = '[]', valid_from = NULL, expires_at = NULL,
-                        inbox_expires_at = NULL, standing = 0, status = 'forgotten',
-                        version = ?, updated_at = ?, updated_by = ?
-                    WHERE id = ?
-                    """,
-                    (REDACTED_MARKER, REDACTED_MARKER, new_ver, now, clean_actor, rid),
-                )
-                _detach_disputed_peers(con, rid, now, clean_actor)
-                con.execute(
-                    """
-                    UPDATE record_history
-                    SET old_title = ?, old_body = ?, reason = ?
-                    WHERE record_id = ?
-                    """,
-                    (REDACTED_MARKER, REDACTED_MARKER, REDACTED_MARKER, rid),
-                )
-                _redact_sources_in_tx(con, all_sources, now)
-                con.execute(
-                    """
-                    UPDATE write_log
-                    SET intent = 'redacted', receipt_json = ?
-                    WHERE space = ? AND target_type = 'record' AND target_id = ?
-                    """,
-                    (json.dumps({"status": "redacted", "entity": "record", "space": sp, "id": rid}, sort_keys=True), sp, rid),
-                )
-                con.execute(
-                    "DELETE FROM idempotency_keys WHERE (actor LIKE ? OR actor NOT LIKE '%:%') AND result_json LIKE ?",
-                    (f"{sp}:%", f'%"{rid}"%'),
-                )
-                con.execute("DELETE FROM search_fts WHERE entity = 'record' AND ref_id = ?", (rid,))
-                _log_write_v2(
-                    con,
-                    agent=clean_actor,
-                    intent="Forget record",
-                    op="edit_forget_record",
-                    target_type="record",
-                    target_id=rid,
-                    space=sp,
-                    payload={"op": "edit_forget_record", "space": sp, "id": rid, "version": new_ver},
-                    receipt={"status": "applied", "action": "forgotten", "entity": "record", "id": rid, "version": new_ver},
-                    now=now,
-                )
-                forgotten_ids.append(rid)
-
-        if had_forgets:
-            if cfg.scope in ("personal", "work"):
-                get_or_create_vault_hmac_key(con)
-                migrate_legacy_unlinked_hints_in_tx(con)
-                if forget_links:
-                    _mirror_linked_turn_tombstones_in_tx(
-                        con,
-                        space=forget_space,
-                        linked_refs=forget_links,
-                        reason_code=forget_reason_code,
-                        actor=clean_actor,
-                        now=now,
-                    )
-                if purge_mode == "matching" and forget_canaries:
-                    record_erased_phrase_tombstones_in_tx(
-                        con,
-                        space=forget_space,
-                        values=_filter_erasure_canaries(forget_canaries),
-                        now=now,
-                        include_plain_single_words=True,
-                        session_fk="",
-                    )
-                if has_sessions_archive and (forget_links or purge_mode != "linked"):
-                    md_pending_hints: dict[str, list[list[object]]] = {}
-                    if purge_mode == "linked" and forget_canaries_by_hint:
-                        for hk_m, hvals_m in forget_canaries_by_hint.items():
-                            fh_m = _filter_erasure_canaries(hvals_m)
-                            if hk_m and fh_m:
-                                md_pending_hints[hk_m] = compute_canary_hmacs_in_tx(con, fh_m)
-                    md_whole_hmacs: dict[str, list[list[object]]] = {
-                        wsid_m: compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(wcans_m))
-                        for wsid_m, wcans_m in forget_whole_link_canaries_by_sid.items()
-                        if wsid_m
-                    }
-                    md_legacy_seq_hmacs: dict[str, list[list[object]]] = {
-                        lref_m: compute_canary_hmacs_in_tx(con, _filter_erasure_canaries(lcans_m))
-                        for lref_m, lcans_m in forget_legacy_seq_by_ref.items()
-                        if lref_m
-                    }
-                    filt_md_cans = _filter_erasure_canaries(forget_canaries)
-                    md_digit_by_sid: dict[str, list[list[object]]] = {}
-                    if purge_mode == "linked":
-                        for dsid_m, dcans_m in forget_digit_by_sid.items():
-                            d_only_m = [v for v in _filter_erasure_canaries(dcans_m) if len(v) >= 4 and any(ch.isdigit() for ch in v)]
-                            if dsid_m and d_only_m:
-                                md_digit_by_sid[dsid_m] = compute_canary_hmacs_in_tx(con, d_only_m)
-                    pending_sess_gen = add_pending_session_scrub_in_tx(
-                        con,
-                        linked_refs=list(forget_links),
-                        purge_mode=purge_mode,
-                        needs_substring_scan=(purge_mode == "matching" and bool(filt_md_cans)),
-                        canary_hmacs=compute_canary_hmacs_in_tx(con, filt_md_cans),
-                        hint_entries=md_pending_hints or None,
-                        whole_link_hmacs_by_sid=md_whole_hmacs or None,
-                        legacy_seq_hmacs_by_ref=md_legacy_seq_hmacs or None,
-                        digit_echo_hmacs_by_sid=md_digit_by_sid or None,
-                        has_unverifiable_trivial=forget_any_trivial,
-                    )
-            con.execute("INSERT INTO search_fts(search_fts) VALUES('rebuild')")
-            con.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
-            scrub_gen = mark_pending_physical_scrub_in_tx(con, "pending edit_apply physical scrub")
-
+        updated_ids = _apply_updates_in_tx(
+            con, plan.updates, locked_fact_rows=locked_fact_rows, locked_rec_rows=locked_rec_rows,
+            src_author=src_author, clean_actor=clean_actor, edit_reason=edit_reason, now=now,
+        )
+        retracted_ids = _apply_retracts_in_tx(
+            con, plan.retracts, locked_fact_rows=locked_fact_rows, locked_rec_rows=locked_rec_rows,
+            clean_actor=clean_actor, now=now,
+        )
+        if plan.forgets:
+            forget_ctx = _apply_forgets_in_tx(
+                con, plan.forgets, cfg=cfg, locked_fact_rows=locked_fact_rows, locked_rec_rows=locked_rec_rows,
+                clean_actor=clean_actor, forget_reason_code=forget_reason_code,
+                purge_mode=purge_mode, has_sessions_archive=has_sessions_archive, now=now,
+            )
         con.commit()
 
-        if had_forgets and scrub_gen is not None:
-            phys_ok, phys_detail = complete_pending_physical_scrub(con, expected_gen=scrub_gen)
+        if forget_ctx is not None:
+            phys_ok, phys_detail = complete_pending_physical_scrub(con, expected_gen=forget_ctx["scrub_gen"])
             if not phys_ok:
                 phys_warning = f"logical deletion committed, but physical compaction deferred: {phys_detail}"
     except Exception:
@@ -3813,27 +2847,29 @@ def commit_edit_apply(
         con.close()
 
     erasure_proof: dict[str, Any] | None = None
-    if had_forgets:
+    forgotten_ids: list[str] = forget_ctx["forgotten_ids"] if forget_ctx is not None else []
+    if forget_ctx is not None:
         erasure_proof = _finalize_forget_everywhere(
             root,
-            linked_refs=forget_links,
-            raw_canaries=forget_canaries,
+            linked_refs=forget_ctx["links"],
+            raw_canaries=forget_ctx["canaries"],
             ledger_scrub_ok=phys_ok,
             reason_code=forget_reason_code,
             actor=clean_actor,
             now=now,
-            space=forget_space,
+            space=forget_ctx["space"],
             purge_sessions=purge_mode,
-            current_pending_gen=pending_sess_gen,
-            has_unverifiable_trivial=forget_any_trivial,
-            hint_canaries_by_key=forget_canaries_by_hint if purge_mode == "linked" else None,
-            whole_link_canaries_by_sid=forget_whole_link_canaries_by_sid or None,
-            legacy_seq_canaries_by_ref=forget_legacy_seq_by_ref or None,
-            digit_echo_canaries_by_sid=forget_digit_by_sid or None,
+            current_pending_gen=forget_ctx["pending_sess_gen"],
+            has_unverifiable_trivial=forget_ctx["any_trivial"],
+            hint_canaries_by_key=(forget_ctx["canaries_by_hint"] if purge_mode == "linked" else None),
+            whole_link_canaries_by_sid=(forget_ctx["whole_by_sid"] or None),
+            legacy_seq_canaries_by_ref=(forget_ctx["legacy_seq_by_ref"] or None),
+            digit_echo_canaries_by_sid=(forget_ctx["digit_by_sid"] or None),
         )
         overview_path = root / "OVERVIEW.md"
     else:
         overview_path = write_overview_md(root)
+
     cleaned = False
     if cleanup_file:
         raw_ed = Path(edited_path).expanduser()

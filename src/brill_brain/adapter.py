@@ -45,15 +45,16 @@ from brill_brain.sessions.store import (
     reconcile_turn_tombstones,
 )
 from brill_brain.store import (
+    ADAPTER_FILENAME,
     StoreError,
     connect_ro as connect_ledger_ro,
     connect_rw as connect_ledger_rw,
     db_path as ledger_db_path,
     reject_vault_symlinks,
+    remove_vault_adapter,
     utc_now,
 )
 
-ADAPTER_FILENAME = "potion_adapter.npy"
 ADAPTER_WS_SIG_KEY = "potion_adapter_ws_sig"
 MAX_FEEDBACK_QUERY_CHARS = 2000
 
@@ -100,15 +101,12 @@ def adapter_path(instance_dir: str | Path) -> Path:
 
 def remove_vault_potion_adapter(instance_dir: str | Path) -> bool:
     """Safely delete `<vault>/potion_adapter.npy` (never following symlinks) and clear cache."""
-    root = Path(instance_dir).expanduser().resolve()
-    raw_path = root / ADAPTER_FILENAME
-    removed = False
-    if raw_path.is_symlink():
-        raise StoreError(f"refusing symlinked vault adapter: {raw_path}")
-    if raw_path.is_file():
-        raw_path.unlink()
-        removed = True
-    clear_semantic_cache(f"sessions:{root}")
+    _ok, removed = remove_vault_adapter(
+        instance_dir,
+        lock_ledger=False,
+        strict_symlink=True,
+        clear_caches=True,
+    )
     return removed
 
 

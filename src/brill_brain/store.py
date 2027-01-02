@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import tempfile
 import tomllib
 from datetime import datetime, timezone
@@ -28,6 +29,7 @@ from brill_brain.migrations import MigrationError, migrate_instance, migrate_v1_
 
 DB_FILENAME = "brain.sqlite3"
 SESSIONS_FILENAME = "sessions.sqlite3"
+ADAPTER_FILENAME = "potion_adapter.npy"
 
 
 class StoreError(BrillBrainError):
@@ -60,6 +62,73 @@ def reject_vault_symlinks(instance_dir: str | Path, filename: str) -> Path:
         if cand.is_symlink():
             raise StoreError(f"refusing symlinked database file: {cand}")
     return root / filename
+
+
+def invalidate_vault_caches(instance_dir: str | Path) -> bool:
+    """Purge in-process semantic and gate IDF caches for a vault."""
+    root = Path(instance_dir).expanduser().resolve()
+    db_resolved = str(db_path(root))
+    sem_mod = sys.modules.get("brill_brain.semantic")
+    if sem_mod is not None and hasattr(sem_mod, "clear_semantic_cache"):
+        sem_mod.clear_semantic_cache(f"sessions:{root}")
+        sem_mod.clear_semantic_cache(db_resolved)
+    gate_mod = sys.modules.get("brill_brain.gate")
+    if gate_mod is not None and hasattr(gate_mod, "clear_idf_cache"):
+        gate_mod.clear_idf_cache()
+    return True
+
+
+def remove_vault_adapter(
+    instance_dir: str | Path,
+    *,
+    lock_ledger: bool = False,
+    strict_symlink: bool = False,
+    clear_caches: bool = True,
+) -> tuple[bool, bool]:
+    """Safely unlink `<vault>/potion_adapter.npy` (never following symlinks).
+
+    Returns `(ok, removed)`: `ok=True` when no adapter remains on disk (or none existed),
+    `removed=True` when an existing adapter file was unlinked.
+    Callers that already hold a `brain.sqlite3` write lock (or run while `brain.sqlite3` may
+    be locked) must pass `lock_ledger=False`.
+    """
+    raw_dir = Path(instance_dir).expanduser()
+    if raw_dir.is_symlink():
+        if strict_symlink:
+            raise StoreError(f"refusing symlinked vault directory: {raw_dir}")
+        return False, False
+    root = raw_dir.resolve()
+    ap = root / ADAPTER_FILENAME
+    lcon: sqlite3.Connection | None = None
+    removed = False
+    try:
+        if lock_ledger and db_path(root).is_file():
+            lcon = connect_rw(root)
+            lcon.execute("BEGIN IMMEDIATE")
+        if ap.is_symlink():
+            if strict_symlink:
+                raise StoreError(f"refusing symlinked vault adapter: {ap}")
+            return False, False
+        if ap.is_file():
+            ap.unlink()
+            removed = True
+        if clear_caches:
+            invalidate_vault_caches(root)
+        return True, removed
+    except StoreError:
+        if strict_symlink:
+            raise
+        return False, False
+    except (OSError, sqlite3.Error):
+        return False, False
+    finally:
+        if lcon is not None:
+            try:
+                if lcon.in_transaction:
+                    lcon.rollback()
+            except sqlite3.Error:
+                pass
+            lcon.close()
 
 
 DEFAULT_SQLITE_TIMEOUT: float = 5.0
