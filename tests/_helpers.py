@@ -441,8 +441,9 @@ class StubDenseHook:
         query: str,
         items: list[tuple[str, str]],
         top_k: int = 8,
+        cache_tag: str | None = None,
     ) -> list[tuple[str, float]]:
-        del vault_key, write_seq
+        del vault_key, write_seq, cache_tag
         if self.record_docs:
             self.seen_docs.extend(items)
             q_terms = {w.lower() for w in query.split() if len(w) >= 3}
@@ -468,3 +469,133 @@ def assert_erased_bytes(
         fpath = inst / fname
         if fpath.is_file():
             assert needle not in fpath.read_bytes().lower(), f"{canary!r} leaked in {fname}"
+
+
+_IMPORT_SEQ = 0
+
+
+def import_session(
+    inst: Path,
+    tmp_path: Path,
+    messages: list[dict[str, Any]],
+    *,
+    session_id: object = "s1",
+    harness: str = "import",
+    started_at: str = "2026-09-01T10:00:00Z",
+    title: str | None = None,
+    cwd: str | None = None,
+    cwds: list[str] | None = None,
+    filename: str | None = None,
+    **import_kwargs: Any,
+) -> dict[str, Any]:
+    """Write a single-session JSONL payload and import it into `inst`."""
+    global _IMPORT_SEQ
+    from brill_brain.sessions.store import import_sessions_jsonl
+
+    _IMPORT_SEQ += 1
+    row: dict[str, Any] = {
+        "harness": harness,
+        "session_id": session_id,
+        "started_at": started_at,
+        "messages": messages,
+    }
+    if title is not None:
+        row["title"] = title
+    if cwd is not None:
+        row["cwd"] = cwd
+    if cwds is not None:
+        row["cwds"] = cwds
+    jpath = tmp_path / (filename or f"_imp_{_IMPORT_SEQ}.jsonl")
+    write_jsonl(jpath, [row])
+    return import_sessions_jsonl(inst, jpath, **import_kwargs)
+
+
+def restore_sessions_db(dst_inst: Path, src: Path) -> None:
+    """Restore a saved sessions.sqlite3 file (or another vault's sessions.sqlite3) into `dst_inst` cleanly."""
+    remove_sessions_archive(dst_inst)
+    src_file = src / "sessions.sqlite3" if src.is_dir() else src
+    shutil.copy2(src_file, dst_inst / "sessions.sqlite3")
+
+
+def write_native_turns(
+    harness: str,
+    root: Path,
+    session_id: object,
+    turns: list[tuple[object, str]],
+    *,
+    filename: str | None = None,
+    cwd: str | None = None,
+    timestamps: list[str] | None = None,
+) -> Path:
+    """Write a Claude or Codex native transcript JSONL under `root` and return its file path."""
+    if harness == "claude":
+        p = root / "-tmp-c" / (filename or f"{session_id}.jsonl")
+        return write_claude_turns(p, session_id, turns, cwd=cwd or "/tmp/c", timestamps=timestamps)
+    p = root / (filename or f"{session_id}.jsonl")
+    return write_codex_turns(p, session_id, turns, cwd=cwd or "/tmp/x", timestamps=timestamps)
+
+
+def seed_rev_vault(
+    rev_src: Path,
+    inst: Path,
+    *,
+    roots: SessionRoots | None = None,
+    remembers: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    forgets: list[tuple[str, dict[str, Any]]] | tuple[tuple[str, dict[str, Any]], ...] = (),
+    name: str = "rev",
+    scope: str = "personal",
+    record_sessions: bool = True,
+    extra_code: str = "",
+) -> str:
+    """Initialise a vault on a historical git revision, optionally sync sessions, remember, and forget."""
+    lines = [
+        "from pathlib import Path",
+        "from brill_brain import ledger, store",
+        "from brill_brain.sessions.adapters import SessionRoots",
+        "from brill_brain.sessions.store import sync_sessions",
+        f"inst = Path({str(inst)!r})",
+        f"store.init_instance(inst, name={name!r}, scope={scope!r}, record_sessions={record_sessions!r})",
+    ]
+    if roots is not None:
+        lines.append(
+            f"roots = SessionRoots(Path({str(roots.claude_root)!r}), Path({str(roots.codex_root)!r}), "
+            f"Path({str(roots.grok_root)!r}), Path({str(roots.hermes_db)!r}), "
+            f"antigravity_root=Path({str(roots.antigravity_root)!r}))"
+        )
+        lines.append("sync_sessions(inst, roots=roots)")
+    for rem in remembers:
+        kw = ", ".join(f"{k}={v!r}" for k, v in rem.items())
+        lines.append(f"ledger.remember(inst, {kw})")
+    for target, fkw in forgets:
+        kw = ", ".join(f"{k}={v!r}" for k, v in fkw.items())
+        lines.append(f"ledger.forget(inst, {target!r}" + (f", {kw}" if kw else "") + ")")
+    if extra_code:
+        lines.append(extra_code)
+    return run_in_rev(rev_src, "\n".join(lines) + "\n")
+
+
+def hermes_cfg_yaml(
+    cli: Path | str,
+    inst: Path | str,
+    *,
+    server_name: str = "brill-brain-my-ledger",
+    enabled: bool = True,
+    extra_lines: tuple[str, ...] | list[str] = (),
+    header: str = "model: default",
+) -> str:
+    """Build a canonical Hermes `config.yaml` snippet for tests."""
+    en_s = "true" if enabled else "false"
+    parts = [
+        header,
+        "mcp_servers:",
+        f"  {server_name}:",
+        f"    command: {json.dumps(str(cli))}",
+        "    args:",
+        "      - serve",
+        "      - --instance",
+        f"      - {json.dumps(str(inst))}",
+        f"    enabled: {en_s}",
+        *extra_lines,
+    ]
+    return "\n".join(parts) + "\n"
+
