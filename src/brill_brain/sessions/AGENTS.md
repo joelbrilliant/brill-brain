@@ -1,6 +1,16 @@
 # Session Archive Subtree Invariants (`src/brill_brain/sessions/`)
 
-Load these rules whenever editing `sessions/store.py` or `sessions/adapters.py`.
+Load these rules whenever editing any module under `src/brill_brain/sessions/` (`adapters.py`, `db.py`, `matching.py`, `reconcile.py`, `guards.py`, `ingest.py`, `erasure.py`, `search.py`, or the compatibility facade `store.py`).
+
+## Module DAG (Keep Strictly Acyclic)
+
+- `adapters.py`: harness discovery, JSONL parsing, secret redaction.
+- `db.py`: SQLite schema, connections (`DEFAULT_SQLITE_TIMEOUT`), reconciled tombstone persistence, shared row deletion & fallback titles.
+- `matching.py`: pure key-spec, twin/sibling, title, HMAC canary, and workspace CWD matchers (no DB calls).
+- `reconcile.py`: pure deterministic turn-tombstone reconciliation and legacy canonicalisation (depends only on `matching`).
+- `guards.py`: ledger-to-session guard loading, mirroring, archive purging, feedback scrubbing, and turn-ref resolution (`db`, `matching`, `reconcile`).
+- `ingest.py`, `erasure.py`, `search.py`: independent leaf pipelines (`db`, `matching`, `reconcile`, `guards`).
+- `store.py`: thin public & legacy compatibility facade re-exporting symbols from the submodules above.
 
 ## Hard Invariants
 

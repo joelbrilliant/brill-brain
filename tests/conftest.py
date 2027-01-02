@@ -1,7 +1,6 @@
 """Pytest configuration, fast SQLite lock timeouts, and session-cached fixtures for brill-brain."""
 from __future__ import annotations
 
-from functools import wraps
 from pathlib import Path
 import sys
 from typing import Any, Callable
@@ -20,7 +19,6 @@ from _helpers import (  # noqa: E402
     run_in_rev as _run_in_rev,
 )
 from brill_brain import store  # noqa: E402
-from brill_brain.sessions import store as sstore  # noqa: E402
 
 _FAST_LOCK_TIMEOUT_S = 0.05
 
@@ -37,16 +35,6 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     cleanup_session_resources()
 
 
-def _wrap_default_timeout(fn: Callable[..., Any], fast_timeout: float) -> Callable[..., Any]:
-    @wraps(fn)
-    def _wrapped(*args: Any, **kwargs: Any) -> Any:
-        if "timeout" not in kwargs:
-            kwargs["timeout"] = fast_timeout
-        return fn(*args, **kwargs)
-
-    return _wrapped
-
-
 @pytest.fixture(autouse=True)
 def _fast_sqlite_busy_timeout(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Use a 50ms default SQLite busy_timeout in tests so locked-DB contention fails fast.
@@ -58,9 +46,6 @@ def _fast_sqlite_busy_timeout(monkeypatch: pytest.MonkeyPatch, request: pytest.F
         return
 
     monkeypatch.setattr(store, "DEFAULT_SQLITE_TIMEOUT", _FAST_LOCK_TIMEOUT_S)
-    for attr in ("_connect_rw", "_connect_ro", "forget_session", "scrub_sessions_for_forget"):
-        orig = getattr(sstore, attr)
-        monkeypatch.setattr(sstore, attr, _wrap_default_timeout(orig, _FAST_LOCK_TIMEOUT_S))
 
 
 @pytest.fixture(scope="session")

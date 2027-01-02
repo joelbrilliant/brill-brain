@@ -53,6 +53,13 @@ PACKAGE_ALLOWLIST = (
     "brill_brain/wording.py",
     "brill_brain/sessions/__init__.py",
     "brill_brain/sessions/adapters.py",
+    "brill_brain/sessions/db.py",
+    "brill_brain/sessions/erasure.py",
+    "brill_brain/sessions/guards.py",
+    "brill_brain/sessions/ingest.py",
+    "brill_brain/sessions/matching.py",
+    "brill_brain/sessions/reconcile.py",
+    "brill_brain/sessions/search.py",
     "brill_brain/sessions/store.py",
 )
 
